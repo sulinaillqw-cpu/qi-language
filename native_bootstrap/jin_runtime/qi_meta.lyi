@@ -49,7 +49,7 @@ export func slot_rt_client_tbl() -> Int
 end
 
 export func version_banner() -> Bytes
-    return "qi 3.2.3-native (0% Rust, 0% Python, 0% CRT, Jin 0.59.0 strict-unsafe, .qicart v3 + 4B AVX2 Teddy AcDfa + DLUT1 + QLIB1 + HZ54/HZ55 + QIOS v7 + Phase 3c-3f ZH DSL, latest artifact v17)"
+    return "qi 3.2.3-native (0% Rust, 0% Python, 0% CRT, Jin 0.59.0 strict-unsafe, .qicart v3 + 4B AVX2 Teddy AcDfa + DLUT1 + QLIB1 + HZ54/HZ55 + QIOS v7 + Phase 3c-3g ZH DSL, latest artifact v17)"
 end
 
 export func spec_summary() -> Bytes

@@ -1,0 +1,760 @@
+module qi_cli_hanzi5 version 1
+
+# =============================================================================
+# qi_cli_hanzi5.lyi — CLI `hanzi5` (bench/lookup/disambig/normalize/fuzzy)
+# and intent label helpers. Extracted from `qi_native_cli_v2.lyi`.
+# =============================================================================
+
+import bu from "./qi_bytes_util.lyi"
+import fm from "std/file_mmap.lyi"
+import fs from "std/fs_os.lyi"
+import rt from "./qi_rt_client.lyi"
+import hsem from "./qi_hanzi5_semantic.lyi"
+import scan from "./qi_hanzi_scan.lyi"
+
+func get_arg(idx: Int) -> Bytes
+    var buf: Buffer = buffer_new(4096)
+    var n: Int = arg(idx, buf)
+    if n < 0 then return "" end
+    return buffer_bytes(buf, 0, n)
+end
+
+func out_s(s: Bytes) -> Unit
+    bu.out_s(s)
+end
+func out_i(v: Int) -> Unit
+    bu.out_i(v)
+end
+func out_kv(k: Bytes, v: Int) -> Unit
+    bu.out_kv(k, v)
+end
+func out_kvl(k: Bytes, v: Int) -> Unit
+    bu.out_kvl(k, v)
+end
+func out_ln(s: Bytes) -> Unit
+    bu.out_ln(s)
+end
+func err_ln(s: Bytes) -> Unit
+    bu.err_ln(s)
+end
+func str_eq(a: Bytes, b: Bytes) -> Bool
+    return bu.str_eq(a, b)
+end
+func concat2(a: Bytes, b: Bytes) -> Bytes
+    return bu.concat2(a, b)
+end
+func concat3(a: Bytes, b: Bytes, c: Bytes) -> Bytes
+    return bu.concat3(a, b, c)
+end
+func parse_int_arg(s: Bytes, def_v: Int) -> Int
+    return bu.parse_int_arg(s, def_v)
+end
+func buf_append_bytes(dst: Buffer, pos: Int, s: Bytes) -> Int
+    return bu.buf_append_bytes(dst, pos, s)
+end
+
+export func parent_dir(path: Bytes) -> Bytes
+    var n: Int = byte_count(path)
+    var i: Int = n - 1
+    while i >= 0 do
+        var c: Int = to_int(byte_at(path, i))
+        if c == 47 or c == 92 then
+            if i == 0 then return "/" end
+            return bu.slice_bytes(path, 0, i)
+        end
+        i = i - 1
+    end
+    return "."
+end
+
+func read_file_buf(path: Bytes, out_len_box: Buffer) -> Buffer
+    var mm: Buffer = fm.mmap_open_ro(path)
+    if not fm.mmap_ok(mm) then
+        store_int(out_len_box, 0, -1)
+        return buffer_new(1)
+    end
+    var fsz: Int = fm.mmap_size(mm)
+    if fsz <= 0 then
+        var _c0: Int = fm.mmap_close(mm)
+        store_int(out_len_box, 0, 0)
+        return buffer_new(1)
+    end
+    var b: Buffer = buffer_new(fsz + 1)
+    var rc: Int = fm.mmap_read_into(mm, 0, b, 0, fsz)
+    var _c1: Int = fm.mmap_close(mm)
+    if rc != 0 then
+        store_int(out_len_box, 0, -1)
+        return buffer_new(1)
+    end
+    store_int(out_len_box, 0, fsz)
+    return b
+end
+
+func read_file_bytes(path: Bytes) -> Bytes
+    var lb: Buffer = buffer_new(8)
+    var b: Buffer = read_file_buf(path, lb)
+    var n: Int = load_int(lb, 0)
+    if n <= 0 then
+        return ""
+    end
+    return buffer_bytes(b, 0, n)
+end
+export func find_hanzi5_hz5_path() -> Bytes
+    var eb: Buffer = buffer_new(2048)
+    var elen: Int = fs.fs_exe_path(eb)
+    if elen > 0 then
+        var edir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+        var sib: Bytes = concat2(edir, "/hanzi5_full.hz5")
+        if fs.fs_exists(sib) then
+            return sib
+        end
+        var up1: Bytes = parent_dir(edir)
+        var up2: Bytes = parent_dir(up1)
+        var installed: Bytes = concat2(up1, "/libraries/qi_ext/hanzi5/data/hanzi5_full.hz5")
+        if fs.fs_exists(installed) then
+            return installed
+        end
+        var repo_p: Bytes = concat2(up2, "/libraries/qi_ext/hanzi5/data/hanzi5_full.hz5")
+        if fs.fs_exists(repo_p) then
+            return repo_p
+        end
+    end
+    if fs.fs_exists("libraries/qi_ext/hanzi5/data/hanzi5_full.hz5") then
+        return "libraries/qi_ext/hanzi5/data/hanzi5_full.hz5"
+    end
+    if fs.fs_exists("hanzi5_full.hz5") then
+        return "hanzi5_full.hz5"
+    end
+    return ""
+end
+
+export func hz5_buf_set_str(dst: Buffer, off: Int, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        buffer_set(dst, off + i, byte_at(s, i))
+        i = i + 1
+    end
+    return n
+end
+
+export func hz5_print_dom(dom: Int) -> Unit
+    if dom == 0 then
+        out_s("general")
+        return
+    end
+    var first: Bool = true
+    if bit_and(dom, 1) != 0 then
+        out_s("code")
+        first = false
+    end
+    if bit_and(dom, 2) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("math")
+        first = false
+    end
+    if bit_and(dom, 4) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("hw")
+        first = false
+    end
+    if bit_and(dom, 8) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("finance")
+        first = false
+    end
+    if bit_and(dom, 16) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("food")
+        first = false
+    end
+    if bit_and(dom, 32) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("tech")
+        first = false
+    end
+    if bit_and(dom, 64) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("law")
+        first = false
+    end
+    if bit_and(dom, 128) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("med")
+        first = false
+    end
+    if bit_and(dom, 256) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("action")
+        first = false
+    end
+    if bit_and(dom, 512) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("arts")
+        first = false
+    end
+    if first then
+        out_s("general")
+    end
+end
+
+export func hz5_print_cp_hex(cp: Int) -> Unit
+    out_s("U+")
+    var dig: Buffer = buffer_new(8)
+    var v: Int = cp
+    var n: Int = 0
+    if v == 0 then
+        out_s("0000")
+        return
+    end
+    while v > 0 and n < 8 do
+        var nib: Int = bit_and(v, 15)
+        if nib < 10 then
+            buffer_set(dig, n, to_byte(48 + nib))
+        else
+            buffer_set(dig, n, to_byte(55 + nib))
+        end
+        v = bit_shr(v, 4)
+        n = n + 1
+    end
+    while n < 4 do
+        buffer_set(dig, n, to_byte(48))
+        n = n + 1
+    end
+    var rev: Buffer = buffer_new(8)
+    var i: Int = 0
+    while i < n do
+        buffer_set(rev, i, buffer_get(dig, n - 1 - i))
+        i = i + 1
+    end
+    out_s(buffer_bytes(rev, 0, n))
+end
+
+export func cmd_hanzi5_bench() -> Int
+    # Live Pure-Jin hardware benchmark backed by REAL 3-tier `hanzi5_full.hz5` (73,566 CJK chars + 104,794 CC-CEDICT words)!
+    var hz_path: Bytes = find_hanzi5_hz5_path()
+    var hz_buf: Buffer = rt.hz5_load_file(hz_path)
+    var use_real: Bool = rt.hz5_ok(hz_buf)
+    var crc_ok: Int = 0
+    var l1_cnt: Int = 0
+    var l2_cnt: Int = 0
+    var l3_cnt: Int = 0
+    var ver_hz: Int = 0
+    var l2b_cnt: Int = 0
+    var sha_ok: Int = 0
+    if use_real then
+        if rt.hz5_verify_crc(hz_buf) then
+            crc_ok = 1
+        end
+        ver_hz = rt.hz5_version(hz_buf)
+        l1_cnt = rt.hz5_l1_count(hz_buf)
+        l2_cnt = rt.hz5_l2_word_count(hz_buf)
+        l3_cnt = rt.hz5_l3_count(hz_buf)
+        l2b_cnt = rt.hz5_l2b_count(hz_buf)
+        if ver_hz >= 4 and rt.hz5_verify_sha256(hz_buf) then
+            sha_ok = 1
+        end
+    end
+    var n_chars: Int = 65536
+    var utf8: Buffer = buffer_new(n_chars * 3 + 16)
+    # Fill stream with real Chinese text ("粒子重力银行行走音乐快乐计算语言") repeated to 65,536 chars
+    var sample: Bytes = "粒子重力银行行走音乐快乐计算语言"
+    var slen: Int = byte_count(sample)
+    var ci: Int = 0
+    while ci < n_chars * 3 do
+        var bi: Int = 0
+        while bi < slen and ci < n_chars * 3 do
+            buffer_set(utf8, ci, byte_at(sample, bi))
+            ci = ci + 1
+            bi = bi + 1
+        end
+    end
+    var c_id: Buffer = buffer_new(n_chars * 2 + 16)
+    var c_py: Buffer = buffer_new(n_chars * 2 + 16)
+    var c_wb: Buffer = buffer_new(n_chars * 4 + 16)
+
+    var enc16_ns: Int = 0
+    var enc_cnt: Int = 0
+    if use_real then
+        # 1. Measure 16-char hot encode against REAL 20,992-char L1 Unihan+Wubi86 table!
+        var te0: Int = monotonic_ns()
+        var r_i: Int = 0
+        while r_i < 10000 do
+            var _e16: Int = rt.hz5_encode_soa_4way_all3(hz_buf, utf8, 16, c_id, c_py, c_wb)
+            r_i = r_i + 1
+        end
+        enc16_ns = (monotonic_ns() - te0) / 10000
+        enc_cnt = rt.hz5_encode_soa_4way_all3(hz_buf, utf8, n_chars, c_id, c_py, c_wb)
+    else
+        var dict_n: Int = 6505
+        var dict_pack: Buffer = rt.build_default_dict_pack(dict_n)
+        var te0f: Int = monotonic_ns()
+        var r_if: Int = 0
+        while r_if < 10000 do
+            var _e16f: Int = rt.encode_soa_4way_all3(utf8, 16, dict_pack, dict_n, c_id, c_py, c_wb)
+            r_if = r_if + 1
+        end
+        enc16_ns = (monotonic_ns() - te0f) / 10000
+        enc_cnt = rt.encode_soa_4way_all3(utf8, n_chars, dict_pack, dict_n, c_id, c_py, c_wb)
+    end
+
+    var target_py: Int = to_int(buffer_get(c_py, 0)) + to_int(buffer_get(c_py, 1)) * 256
+    var target_wb: Int = to_int(buffer_get(c_wb, 0)) + to_int(buffer_get(c_wb, 1)) * 256 + to_int(buffer_get(c_wb, 2)) * 65536 + to_int(buffer_get(c_wb, 3)) * 16777216
+
+    var tq1: Int = monotonic_ns()
+    var hits_q1: Int = 0
+    var rq1: Int = 0
+    while rq1 < 200 do
+        hits_q1 = scan.count(c_py,c_wb,enc_cnt,target_py,0,false)
+        rq1 = rq1 + 1
+    end
+    var q1_total: Int = monotonic_ns() - tq1
+    var q1_ps_per_char: Int = q1_total * 1000 / (200 * enc_cnt)
+
+    var tq2: Int = monotonic_ns()
+    var hits_q2: Int = 0
+    var rq2: Int = 0
+    while rq2 < 200 do
+        hits_q2 = scan.count(c_py,c_wb,enc_cnt,target_py,target_wb,true)
+        rq2 = rq2 + 1
+    end
+    var q2_total: Int = monotonic_ns() - tq2
+    var q2_ps_per_char: Int = q2_total * 1000 / (200 * enc_cnt)
+
+    if hits_q1 != rt.scan_swar_q1_pytone(c_py,enc_cnt,target_py) or hits_q2 != rt.scan_swar_q2_dual(c_py,c_wb,enc_cnt,target_py,target_wb) then
+        err_ln("ERR: scan disagrees with Jin reference")
+        return 5
+    end
+    # 3. 5th-State SenseSpan dynamic resolution
+    var s_fin: Int = rt.resolve_5th_state(100, 103, rt.HANZI_DOM_FIN())
+    var s_riv: Int = rt.resolve_5th_state(100, 102, 0)
+    var s_tie: Int = rt.resolve_5th_state(200, 0, 0)
+    out_kv("HANZI5_OK encoded=", enc_cnt)
+    out_kv(" enc16_ns=", enc16_ns)
+    out_kv(" q1_hits=", hits_q1)
+    out_kv(" q1_ps_per_char=", q1_ps_per_char)
+    out_kv(" q2_hits=", hits_q2)
+    out_kv(" q2_ps_per_char=", q2_ps_per_char)
+    out_kv(" scans=200 q1_total_ns=", q1_total)
+    out_kv(" q2_total_ns=", q2_total)
+    out_kv(" sense_fin=", s_fin)
+    out_kv(" sense_riv=", s_riv)
+    out_kv(" sense_ambig=", s_tie)
+    out_kv(" hz5_l1=", l1_cnt)
+    out_kv(" hz5_l2=", l2_cnt)
+    out_kv(" hz5_l3=", l3_cnt)
+    out_kv(" crc_ok=", crc_ok)
+    out_kv(" ver=", ver_hz)
+    out_kv(" l2b=", l2b_cnt)
+    out_kvl(" sha256_ok=", sha_ok)
+    return 0
+end
+
+export func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
+    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(hz_buf) then
+        err_ln("ERR: hanzi5_full.hz5 not found")
+        return 2
+    end
+    var tlen: Int = byte_count(term)
+    var tbuf: Buffer = buffer_new(tlen + 16)
+    var _tc: Int = hz5_buf_set_str(tbuf, 0, term)
+    # Check hot-mounted custom gloss/dialect pack FIRST when `--pack <file.hz5p>` is provided!
+    if byte_count(pack_opt) > 0 then
+        var pbytes: Bytes = read_file_bytes(pack_opt)
+        var plen: Int = byte_count(pbytes)
+        if plen > 0 then
+            var pbuf: Buffer = buffer_new(plen + 8)
+            var _pc: Int = hz5_buf_set_str(pbuf, 0, pbytes)
+            var sch: Buffer = rt.hz5_schema_new()
+            var _pr: Int = rt.hz5_schema_parse_buf(sch, pbuf, plen)
+            var g32: Buffer = buffer_new(32)
+            if rt.hz5_schema_lookup_gloss(sch, tbuf, 0, tlen, g32) == 1 then
+                out_s("HANZI5_PACK_TERM term=")
+                out_s(term)
+                out_s(" pinyin=")
+                out_s(buffer_bytes(sch, load_int(g32, 0), load_int(g32, 8)))
+                out_s(" gloss=\"")
+                out_s(buffer_bytes(sch, load_int(g32, 16), load_int(g32, 24)))
+                out_ln("\"")
+                return 0
+            end
+        end
+    end
+    var fmt: Buffer = buffer_new(256)
+
+    # Try L2 multi-char word first (2..8 CJK chars in 127K+ CC-CEDICT + Rime Wubi86 words)
+    var w32: Buffer = buffer_new(32)
+    if tlen >= 6 and tlen <= 24 and rt.hz5_lookup_word(hz_buf, tbuf, 0, tlen, w32) == 1 then
+        var p64: Int = load_int(w32, 0)
+        var dom: Int = load_int(w32, 8)
+        var goff: Int = load_int(w32, 16)
+        var glen: Int = load_int(w32, 24)
+        out_s("HANZI5_WORD term=")
+        out_s(term)
+        out_s(" tier=L2 pinyin=")
+        var fp: Int = 0
+        var wi: Int = 0
+        while wi < 4 do
+            var pyt: Int = bit_and(bit_shr(p64, wi * 16), 65535)
+            if pyt == 0 then
+                break
+            end
+            if wi > 0 then
+                buffer_set(fmt, fp, to_byte(32))
+                fp = fp + 1
+            end
+            fp = rt.hz5_format_pyt(hz_buf, pyt, fmt, fp)
+            wi = wi + 1
+        end
+        out_s(buffer_bytes(fmt, 0, fp))
+        out_s(" domain=")
+        hz5_print_dom(dom)
+        out_s(" gloss=\"")
+        if glen > 0 then
+            out_s(buffer_bytes(hz_buf, goff, glen))
+        end
+        out_ln("\"")
+        return 0
+    end
+
+    # Single UTF-8 char (L1 BMP 20,992 chars or L3 Ext A-I 52,574 chars)
+    if tlen < 3 then
+        err_ln("ERR: expected Chinese character or 2-4 char word")
+        return 1
+    end
+    var b0: Int = to_int(byte_at(term, 0))
+    var cp: Int = 0
+    if b0 >= 224 and b0 < 240 and tlen >= 3 then
+        cp = bit_or(bit_shl(bit_and(b0, 15), 12), bit_or(bit_shl(bit_and(to_int(byte_at(term, 1)), 63), 6), bit_and(to_int(byte_at(term, 2)), 63)))
+    else
+        if b0 >= 240 and tlen >= 4 then
+            cp = bit_or(bit_shl(bit_and(b0, 7), 18), bit_or(bit_shl(bit_and(to_int(byte_at(term, 1)), 63), 12), bit_or(bit_shl(bit_and(to_int(byte_at(term, 2)), 63), 6), bit_and(to_int(byte_at(term, 3)), 63))))
+        end
+    end
+    var c32: Buffer = buffer_new(32)
+    var tier: Int = rt.hz5_lookup_cp(hz_buf, cp, c32)
+    if tier == 0 then
+        out_s("HANZI5_NOT_FOUND cp=")
+        hz5_print_cp_hex(cp)
+        out_ln("")
+        return 1
+    end
+    var p64c: Int = load_int(c32, 0)
+    var simp_cp: Int = load_int(c32, 8)
+    var alt1: Int = load_int(c32, 16)
+    var alt2: Int = load_int(c32, 24)
+    var pyt0: Int = bit_and(p64c, 4095)
+    var is_poly: Int = bit_and(bit_shr(p64c, 12), 1)
+    var wb: Int = bit_and(bit_shr(p64c, 16), 1048575)
+    var rad: Int = bit_and(bit_shr(p64c, 48), 255)
+    var stk: Int = bit_and(bit_shr(p64c, 56), 63)
+
+    out_s("HANZI5_CHAR char=")
+    out_s(term)
+    out_s(" cp=")
+    hz5_print_cp_hex(cp)
+    out_kv(" tier=L", tier)
+    out_s(" pinyin=")
+    var p1: Int = rt.hz5_format_pyt(hz_buf, pyt0, fmt, 0)
+    out_s(buffer_bytes(fmt, 0, p1))
+    if is_poly != 0 or alt1 > 0 or alt2 > 0 then
+        out_s(" polyphone=1")
+        if alt1 > 0 then
+            out_s(" alt1=")
+            var pa1: Int = rt.hz5_format_pyt(hz_buf, alt1, fmt, 0)
+            out_s(buffer_bytes(fmt, 0, pa1))
+        end
+        if alt2 > 0 then
+            out_s(" alt2=")
+            var pa2: Int = rt.hz5_format_pyt(hz_buf, alt2, fmt, 0)
+            out_s(buffer_bytes(fmt, 0, pa2))
+        end
+    else
+        out_s(" polyphone=0")
+    end
+    out_s(" wubi86=")
+    var pw: Int = rt.hz5_format_wubi(wb, fmt, 0)
+    out_s(buffer_bytes(fmt, 0, pw))
+    out_kv(" radical=", rad)
+    out_kv(" strokes=", stk)
+    if simp_cp > 0 and simp_cp != cp then
+        out_s(" simp=")
+        hz5_print_cp_hex(simp_cp)
+    end
+    var g16: Buffer = buffer_new(16)
+    if tier == 1 and rt.hz5_lookup_char_gloss(hz_buf, cp, g16) == 1 then
+        out_s(" gloss=\"")
+        out_s(buffer_bytes(hz_buf, load_int(g16, 0), load_int(g16, 8)))
+        out_s("\"")
+    end
+    out_ln("")
+    return 0
+end
+
+export func cmd_hanzi5_disambig(text: Bytes) -> Int
+    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(hz_buf) then
+        err_ln("ERR: hanzi5_full.hz5 not found")
+        return 2
+    end
+    var tlen: Int = byte_count(text)
+    var tbuf: Buffer = buffer_new(tlen + 16)
+    var _tc: Int = hz5_buf_set_str(tbuf, 0, text)
+    var spans: Buffer = buffer_new(256 * 48)
+    var t0: Int = monotonic_ns()
+    var n_sp: Int = rt.hz5_tokenize_and_disambig(hz_buf, tbuf, 0, tlen, spans, 256)
+    var dt_ns: Int = monotonic_ns() - t0
+    var fmt: Buffer = buffer_new(256)
+    out_kv("HANZI5_DISAMBIG spans=", n_sp)
+    out_kvl(" latency_ns=", dt_ns)
+    var i: Int = 0
+    while i < n_sp do
+        var so: Int = i * 48
+        var boff: Int = load_int(spans, so + 0)
+        var blen: Int = load_int(spans, so + 8)
+        var kind: Int = load_int(spans, so + 16)
+        var p64: Int = load_int(spans, so + 24)
+        var dom: Int = load_int(spans, so + 32)
+        var gpack: Int = load_int(spans, so + 40)
+        var goff: Int = bit_and(gpack, 4294967295)
+        var glen: Int = bit_shr(gpack, 32)
+        out_kv("  [", i)
+        out_s("] ")
+        out_s(buffer_bytes(tbuf, boff, blen))
+        if kind == 1 then
+            out_s(" (L2_WORD) pinyin=")
+            var fp: Int = 0
+            var wi: Int = 0
+            while wi < 4 do
+                var pyt: Int = bit_and(bit_shr(p64, wi * 16), 65535)
+                if pyt == 0 then
+                    break
+                end
+                if wi > 0 then
+                    buffer_set(fmt, fp, to_byte(32))
+                    fp = fp + 1
+                end
+                fp = rt.hz5_format_pyt(hz_buf, pyt, fmt, fp)
+                wi = wi + 1
+            end
+            out_s(buffer_bytes(fmt, 0, fp))
+            out_s(" domain=")
+            hz5_print_dom(dom)
+        else
+            if kind == 2 then
+                var is_poly: Int = bit_and(bit_shr(p64, 12), 1)
+                if is_poly != 0 then
+                    out_s(" (L1_CHAR AMBIGUOUS_POLYPHONE) default=")
+                else
+                    out_s(" (L1_CHAR) pinyin=")
+                end
+                var fp1: Int = rt.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
+                out_s(buffer_bytes(fmt, 0, fp1))
+            else
+                if kind == 6 then
+                    out_s(" (L1_CTX_RESOLVED) pinyin=")
+                    var fp6: Int = rt.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
+                    out_s(buffer_bytes(fmt, 0, fp6))
+                else
+                    if kind == 3 then
+                        out_s(" (L3_EXT_CHAR) pinyin=")
+                        var fp3: Int = rt.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
+                        out_s(buffer_bytes(fmt, 0, fp3))
+                    else
+                        if kind == 4 then
+                            out_s(" (ASCII)")
+                        else
+                            out_s(" (PUNCT)")
+                        end
+                    end
+                end
+            end
+        end
+        if glen > 0 then
+            var show_g: Int = glen
+            if show_g > 96 then
+                show_g = 96
+            end
+            out_s(" gloss=\"")
+            out_s(buffer_bytes(hz_buf, goff, show_g))
+            out_s("\"")
+        end
+        out_ln("")
+        i = i + 1
+    end
+    return 0
+end
+
+export func cmd_hanzi5_normalize(text: Bytes) -> Int
+    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(hz_buf) then
+        err_ln("ERR: hanzi5_full.hz5 not found")
+        return 2
+    end
+    var tlen: Int = byte_count(text)
+    var tbuf: Buffer = buffer_new(tlen + 16)
+    var _tc: Int = hz5_buf_set_str(tbuf, 0, text)
+    var out_cap: Int = tlen * 2 + 64
+    var out_b: Buffer = buffer_new(out_cap)
+    var stats: Buffer = buffer_new(32)
+    var olen: Int = 0
+    var t0: Int = monotonic_ns()
+    var ri: Int = 0
+    while ri < 1000 do
+        olen = rt.hz5_security_normalize(hz_buf, tbuf, 0, tlen, out_b, out_cap, stats)
+        ri = ri + 1
+    end
+    var lat_ns: Int = (monotonic_ns() - t0) / 1000
+    out_s("HANZI5_NORM text=\"")
+    out_s(buffer_bytes(out_b, 0, olen))
+    out_s("\" zw_stripped=")
+    out_i(load_int(stats, 0))
+    out_kv(" fw_folded=", load_int(stats, 8))
+    out_kv(" trad_simplified=", load_int(stats, 16))
+    out_kv(" cjk_chars=", load_int(stats, 24))
+    out_kvl(" latency_ns=", lat_ns)
+    return 0
+end
+
+export func intent_decision_label(lvl: Int) -> Bytes
+    if lvl == 0 then
+        return "DENY"
+    end
+    if lvl == 1 then
+        return "ALLOW"
+    end
+    if lvl == 2 then
+        return "CONFIRM"
+    end
+    return "ASK_CLARIFY"
+end
+
+export func intent_action_label(aid: Int) -> Bytes
+    if aid == 1 then
+        return "QUERY"
+    end
+    if aid == 2 then
+        return "START"
+    end
+    if aid == 3 then
+        return "STOP"
+    end
+    if aid == 4 then
+        return "MODIFY"
+    end
+    if aid == 5 then
+        return "DELETE"
+    end
+    if aid == 6 then
+        return "COMPILE"
+    end
+    if aid == 7 then
+        return "AUDIT"
+    end
+    return "UNKNOWN"
+end
+
+export func intent_target_label(tid: Int) -> Bytes
+    if tid == 1 then
+        return "BANK_ACCOUNT"
+    end
+    if tid == 2 then
+        return "PARTICLE_ENGINE"
+    end
+    if tid == 3 then
+        return "DATABASE"
+    end
+    if tid == 4 then
+        return "GPU_COMPUTE"
+    end
+    if tid == 5 then
+        return "SYSTEM_CONFIG"
+    end
+    if tid == 6 then
+        return "QI_PROGRAM"
+    end
+    return "UNKNOWN"
+end
+
+export func cmd_hanzi5_entry(ac: Int) -> Int
+    if ac < 2 then
+        return cmd_hanzi5_bench()
+    end
+    var sub: Bytes = get_arg(1)
+    if str_eq(sub, "bench") then
+        return cmd_hanzi5_bench()
+    end
+    if str_eq(sub, "lookup") and ac >= 3 then
+        var term_l: Bytes = ""
+        var pack_l: Bytes = ""
+        var li_h: Int = 2
+        while li_h < ac do
+            var a: Bytes = get_arg(li_h)
+            if str_eq(a, "--pack") and li_h + 1 < ac then
+                pack_l = get_arg(li_h + 1)
+                li_h = li_h + 2
+            else
+                term_l = a
+                li_h = li_h + 1
+            end
+        end
+        return cmd_hanzi5_lookup(term_l, pack_l)
+    end
+    if str_eq(sub, "disambig") and ac >= 3 then
+        return cmd_hanzi5_disambig(get_arg(2))
+    end
+    if str_eq(sub, "normalize") and ac >= 3 then
+        return cmd_hanzi5_normalize(get_arg(2))
+    end
+    if str_eq(sub, "fuzzy") and ac >= 3 then
+        var hz_f: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+        if not rt.hz5_ok(hz_f) then
+            err_ln("ERR: hanzi5_full.hz5 not found")
+            return 2
+        end
+        var phr: Bytes = get_arg(2)
+        var dom_m: Int = 35
+        if ac >= 4 then
+            dom_m = parse_int_arg(get_arg(3), 35)
+        end
+        var plen: Int = byte_count(phr)
+        var pbuf: Buffer = buffer_new(plen + 8)
+        var _pc: Int = hz5_buf_set_str(pbuf, 0, phr)
+        var obuf: Buffer = buffer_new(128)
+        var m32: Buffer = buffer_new(32)
+        var olen: Int = rt.hz5_l2c_fuzzy_correct(hz_f, pbuf, 0, plen, dom_m, obuf, 120, m32)
+        out_s("HZ54_FUZZY input=")
+        out_s(phr)
+        out_s(" resolved=")
+        if olen > 0 then
+            out_s(buffer_bytes(obuf, 0, olen))
+        else
+            out_s(phr)
+        end
+        out_kv(" corrected=", load_int(m32, 0))
+        out_kv(" score=", load_int(m32, 16))
+        out_kvl(" dom=", load_int(m32, 24))
+        return 0
+    end
+    err_ln("Usage: qi-native hanzi5 [bench | lookup <char/word> [--pack <file.hz5p>] | disambig <sentence> | normalize <text> | fuzzy <phrase> [dom_mask]]")
+    return 1
+end

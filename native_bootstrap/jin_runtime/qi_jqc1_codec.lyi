@@ -104,11 +104,19 @@ export func jqc1_pack_record(
         flags = bit_or(flags, 8)
     end
     var pi: Int = 0
+    while pi + 8 <= p_len do
+        store_int(dst, dst_off + 64 + pi, load_int(prompt_buf, p_off + pi))
+        pi = pi + 8
+    end
     while pi < p_len do
         buffer_set(dst, dst_off + 64 + pi, buffer_get(prompt_buf, p_off + pi))
         pi = pi + 1
     end
     var bi: Int = 0
+    while bi + 8 <= b_len do
+        store_int(dst, dst_off + 64 + p_len + bi, load_int(body_buf, b_off + bi))
+        bi = bi + 8
+    end
     while bi < b_len do
         buffer_set(dst, dst_off + 64 + p_len + bi, buffer_get(body_buf, b_off + bi))
         bi = bi + 1

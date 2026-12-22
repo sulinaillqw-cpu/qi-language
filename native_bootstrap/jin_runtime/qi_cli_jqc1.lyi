@@ -136,7 +136,7 @@ export func cmd_jqc1_dispatch(ac: Int) -> Int
             return 1
         end
         var fsz: Int = fm.mmap_size(mm)
-        var chunk_cap: Int = 16777216
+        var chunk_cap: Int = 1048576
         if fsz < chunk_cap then
             chunk_cap = fsz + 64
         end

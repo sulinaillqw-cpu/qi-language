@@ -46,6 +46,16 @@ try {
     & $CliWin build --no-cache $ZhEx -o $ZhWinLy | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Windows build of zh example failed' }
     $ZhWinSha = (Get-FileHash -LiteralPath $ZhWinLy -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Zh3gEx = Join-Path $Root 'examples\中文枚举匹配与结果.qi'
+    $Zh3gWinLy = Join-Path $Tmp 'zh3g_win.lybc'
+    & $CliWin build --no-cache $Zh3gEx -o $Zh3gWinLy | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Windows build of Phase 3g example failed' }
+    $Zh3gWinSha = (Get-FileHash -LiteralPath $Zh3gWinLy -Algorithm SHA256).Hash.ToLowerInvariant()
+    $MultiQi = Join-Path $Tmp 'multi.qi'
+    $MultiLy = Join-Path $Tmp 'multi.lybc'
+    [IO.File]::WriteAllText($MultiQi, "module m`npub fun g4(a: Int, b: Int, c: Int, d: Int) -> Int { return a*1000+b*100+c*10+d }`npub fun main() -> Int { return 0 }`n", [Text.UTF8Encoding]::new($false))
+    & $CliWin build --no-cache $MultiQi -o $MultiLy | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Windows build of multi.qi failed' }
 
     # 2. Pack `.qicart v3` on Windows for cross-OS Linux verify
     $KPriv = Join-Path $Tmp 'k.priv'
@@ -73,6 +83,7 @@ try {
     $wLy = ConvertTo-WslPath $PodLy
     $wCart = ConvertTo-WslPath $CartV3
     $wPub = ConvertTo-WslPath $KPub
+    $wMultiLy = ConvertTo-WslPath $MultiLy
 
     $BashFile = Join-Path $Tmp 'run.sh'
     $BashTxt = @"
@@ -97,7 +108,7 @@ cp '$wLy' /tmp/qi_so_probe.lybc
 cp '$wProbe' /tmp/qi_so_probe
 cp '$wCli' /tmp/qi-native-linux
 chmod +x /tmp/qi_so_probe /tmp/qi-native-linux
-trap 'rm -rf /tmp/qi_wsl_cache /tmp/qi_so_probe_lib.so /tmp/qic_v2_aot.so /tmp/qi_std.qlib /tmp/qi_so_probe.lybc /tmp/qi_so_probe /tmp/qi-native-linux /tmp/qi_zh_lin.lybc /tmp/qi_bad_lin.qi /tmp/qi_lin.jqcr' EXIT
+trap 'rm -rf /tmp/qi_wsl_cache /tmp/qi_so_probe_lib.so /tmp/qic_v2_aot.so /tmp/qi_std.qlib /tmp/qi_so_probe.lybc /tmp/qi_so_probe /tmp/qi-native-linux /tmp/qi_zh_lin.lybc /tmp/qi_zh3g_lin.lybc /tmp/qi_bad_lin.qi /tmp/qi_lin.jqcr /tmp/qi_lin_bad.jqcr /tmp/qi_lin.jinpcc' EXIT
 export TMPDIR=/tmp/qi_wsl_cache
 mkdir -p "`$TMPDIR"
 /tmp/qi-native-linux --version
@@ -107,6 +118,21 @@ mkdir -p "`$TMPDIR"
 ZH_SHA=`$(sha256sum /tmp/qi_zh_lin.lybc | awk '{print `$1}')
 echo "ZH_BUILD_SHA=`$ZH_SHA"
 test "`$ZH_SHA" = "$ZhWinSha"
+/tmp/qi-native-linux build --no-cache examples/中文枚举匹配与结果.qi -o /tmp/qi_zh3g_lin.lybc
+ZH3G_SHA=`$(sha256sum /tmp/qi_zh3g_lin.lybc | awk '{print `$1}')
+echo "ZH3G_BUILD_SHA=`$ZH3G_SHA"
+test "`$ZH3G_SHA" = "$Zh3gWinSha"
+/tmp/qi-native-linux run-artifact /tmp/qi_zh3g_lin.lybc | grep -q '余额不足'
+echo "LINUX_PHASE3G_RUN=OK"
+RA_OK=`$(/tmp/qi-native-linux run-artifact '$wMultiLy' --fn g4 --args 4,-2,0,7)
+test "`$RA_OK" = "3807"
+set +e
+RA_ERR=`$(/tmp/qi-native-linux run-artifact '$wMultiLy' --fn g4 --arg0 1 --arg1 2 2>&1)
+RA_RC=`$?
+set -e
+test "`$RA_RC" -eq 12
+echo "`$RA_ERR" | grep -q 'expected_args=4 (32 B)'
+echo "LINUX_RUN_ARTIFACT_MULTIARG=OK"
 printf 'pub policy table p(x: Int) -> Int {\n    when x > 5, x < 2 => 1\n    default => 0\n}\n' > /tmp/qi_bad_lin.qi
 CHK_OUT=`$(/tmp/qi-native-linux check /tmp/qi_bad_lin.qi --json || true)
 echo "`$CHK_OUT" | grep -q '"code":"QI4801"'
@@ -118,8 +144,18 @@ echo "LINUX_POLICY_REPORT=OK"
 /tmp/qi-native-linux test libraries/qi_ext/code_lint
 /tmp/qi-native-linux jqc1 pack --modality 2 --domain 2 --quality 9500 --prompt "hi" --body "ok" -o /tmp/qi_lin.jqcr
 /tmp/qi-native-linux jqc1 verify /tmp/qi_lin.jqcr
+cp /tmp/qi_lin.jqcr /tmp/qi_lin_bad.jqcr
+printf '\x01' | dd of=/tmp/qi_lin_bad.jqcr bs=1 seek=64 count=1 conv=notrunc status=none
+set +e
+/tmp/qi-native-linux jqc1 verify /tmp/qi_lin_bad.jqcr >/dev/null 2>&1
+JB_RC=`$?
+set -e
+test "`$JB_RC" -eq 3
+echo "LINUX_JQC1_TAMPER=OK"
 /tmp/qi-native-linux hanzi5 bench
-/tmp/qi-native-linux pcc-bench libraries/qi_ext/rel_query_guard/src/lib.qi --fn 裁决关系查询意图 --items 2048
+/tmp/qi-native-linux pcc-bench libraries/qi_ext/rel_query_guard/src/lib.qi --fn 裁决关系查询意图 --items 2048 --out-pcc /tmp/qi_lin.jinpcc
+test -s /tmp/qi_lin.jinpcc
+echo "LINUX_JINPCC_BYTES=`$(wc -c < /tmp/qi_lin.jinpcc)"
 "@ -replace "`r`n", "`n"
     [IO.File]::WriteAllText($BashFile, $BashTxt, [Text.UTF8Encoding]::new($false))
     $wSh = ConvertTo-WslPath $BashFile
@@ -128,7 +164,7 @@ echo "LINUX_POLICY_REPORT=OK"
     $rc = $LASTEXITCODE
     $out = ($lines | Out-String).Trim()
     Write-Host $out
-    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=123 LEGACY_EXPORTS=72 RT_EXPORTS=51' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK') {
+    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=123 LEGACY_EXPORTS=72 RT_EXPORTS=51' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]') {
         throw "WSL2 Linux verification failed (rc=$rc)"
     }
     Write-Host "`nWSL2_LINUX_VERIFY_OK (bare-metal non-WSL Linux & ARM64 Linux remain unverified)"

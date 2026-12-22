@@ -508,6 +508,52 @@ try {
     [System.IO.File]::WriteAllBytes($badPayP, $badPay)
     $bpOut = (& $QiNative jqc1 verify $badPayP 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 3 -or ($bpOut -notmatch "rc=-3")) { throw "jqc1 payload CRC mismatch MUST return rc=-3 (exit 3), got exit=$LASTEXITCODE out=$bpOut" }
+    # Extended JQC1 v1 negative & chunk-boundary suite (bad magic, bad version, reserved flags, neg doc_hash64, trunc hdr/payload, >1 MiB rollover)
+    function Set-Jqc1HdrCrc([byte[]]$arr) {
+        [uint64]$poly = 2197175160
+        [uint64]$mask = 4294967295
+        [uint64]$crc = $mask
+        for ($idx = 0; $idx -lt 56; $idx++) {
+            $crc = $crc -bxor [uint64]$arr[$idx]
+            for ($b = 0; $b -lt 8; $b++) {
+                if (($crc -band 1) -ne 0) { $crc = ($crc -shr 1) -bxor $poly } else { $crc = $crc -shr 1 }
+            }
+        }
+        $fin = [uint32](($crc -bxor $mask) -band $mask)
+        [Array]::Copy([BitConverter]::GetBytes($fin), 0, $arr, 56, 4)
+    }
+    $bm = [byte[]]$b1.Clone(); $bm[0] = 0x58
+    $bmP = Join-Path $TmpJqc "bad_magic.jqcr"; [IO.File]::WriteAllBytes($bmP, $bm)
+    $bmO = (& $QiNative jqc1 verify $bmP 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 2 -or $bmO -notmatch "rc=-2") { throw "jqc1 bad magic MUST exit 2 (rc=-2): $LASTEXITCODE $bmO" }
+    $bv = [byte[]]$b1.Clone(); $bv[4] = 2; Set-Jqc1HdrCrc $bv
+    $bvP = Join-Path $TmpJqc "bad_ver.jqcr"; [IO.File]::WriteAllBytes($bvP, $bv)
+    $bvO = (& $QiNative jqc1 verify $bvP 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 2 -or $bvO -notmatch "rc=-2") { throw "jqc1 bad version MUST exit 2 (rc=-2): $LASTEXITCODE $bvO" }
+    $bf = [byte[]]$b1.Clone(); $bf[10] = [byte]($bf[10] -bor 64); Set-Jqc1HdrCrc $bf
+    $bfP = Join-Path $TmpJqc "bad_flags.jqcr"; [IO.File]::WriteAllBytes($bfP, $bf)
+    $bfO = (& $QiNative jqc1 verify $bfP 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 2 -or $bfO -notmatch "rc=-2") { throw "jqc1 reserved flag MUST exit 2 (rc=-2): $LASTEXITCODE $bfO" }
+    $bh = [byte[]]$b1.Clone(); $bh[23] = [byte]($bh[23] -bor 0x80); Set-Jqc1HdrCrc $bh
+    $bhP = Join-Path $TmpJqc "neg_hash.jqcr"; [IO.File]::WriteAllBytes($bhP, $bh)
+    $bhO = (& $QiNative jqc1 verify $bhP 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 2 -or $bhO -notmatch "rc=-2") { throw "jqc1 neg doc_hash64 MUST exit 2 (rc=-2): $LASTEXITCODE $bhO" }
+    $thP = Join-Path $TmpJqc "trunc_hdr.jqcr"; [IO.File]::WriteAllBytes($thP, $b1[0..62])
+    $thO = (& $QiNative jqc1 verify $thP 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 1 -or $thO -notmatch "rc=-1") { throw "jqc1 trunc header MUST exit 1 (rc=-1): $LASTEXITCODE $thO" }
+    $tpP = Join-Path $TmpJqc "trunc_pay.jqcr"; [IO.File]::WriteAllBytes($tpP, $b1[0..($b1.Length - 2)])
+    $tpO = (& $QiNative jqc1 verify $tpP 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 1 -or $tpO -notmatch "rc=-1") { throw "jqc1 trunc payload MUST exit 1 (rc=-1): $LASTEXITCODE $tpO" }
+    # Chunk-boundary rollover (>1 MiB, forcing multiple chunk refills + straddle!)
+    $bigRecP = Join-Path $TmpJqc "big_one.jqcr"
+    & $QiNative jqc1 pack --prompt ("P" * 100) --body ("B" * 900) --modality 2 --domain 1 --quality 9000 --src "qi" --ts 1766170002 -o $bigRecP | Out-Null
+    $bigRecB = [IO.File]::ReadAllBytes($bigRecP)
+    $rollP = Join-Path $TmpJqc "roll.jqcr"
+    $rfs = [IO.File]::OpenWrite($rollP)
+    for ($ri = 0; $ri -lt 1500; $ri++) { $rfs.Write($bigRecB, 0, $bigRecB.Length) }
+    $rfs.Close()
+    $rollO = (& $QiNative jqc1 verify $rollP 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $rollO -notmatch "JQC1_VERIFY_OK records=1500") { throw "jqc1 chunk rollover failed: $LASTEXITCODE $rollO" }
 
     # Corrupt prompt_len in header MUST also return exit 3 / rc=-3 (header CRC checked first!)
     [byte[]]$badLen = $both.Clone()
