@@ -143,32 +143,38 @@ export func jqc1_verify_record(buf: Buffer, off: Int, avail_len: Int) -> Int
     if avail_len < 64 then
         return -1
     end
-    if to_int(buffer_get(buf, off + 0)) != 74 or to_int(buffer_get(buf, off + 1)) != 81 or to_int(buffer_get(buf, off + 2)) != 67 or to_int(buffer_get(buf, off + 3)) != 49 then
+    var w0: Int = load_int(buf, off + 0)
+    if bit_and(w0, 4294967295) != 826495306 then
         return -2
     end
-    if jqc1_get_u16_le(buf, off + 4) != 1 then
+    if bit_and(bit_shr(w0, 32), 65535) != 1 then
         return -2
     end
-    var exp_hcrc: Int = jqc1_get_u32_le(buf, off + 56)
+    var w7: Int = load_int(buf, off + 56)
+    var exp_hcrc: Int = bit_and(w7, 4294967295)
     var act_hcrc: Int = simd_crc32c_hw(0, buf, off, 56)
     if act_hcrc != exp_hcrc then
         return -3
     end
-    var modality: Int = jqc1_get_u16_le(buf, off + 6)
-    var quality_bp: Int = jqc1_get_u16_le(buf, off + 8)
-    var flags: Int = jqc1_get_u16_le(buf, off + 10)
-    var plen: Int = jqc1_get_u32_le(buf, off + 32)
-    var blen: Int = jqc1_get_u32_le(buf, off + 36)
-    var domain_id: Int = jqc1_get_u16_le(buf, off + 48)
-    var resv_u32: Int = jqc1_get_u32_le(buf, off + 52)
-    if modality > 10 or domain_id > 10 or quality_bp > 10000 or bit_and(flags, 65472) != 0 or to_int(buffer_get(buf, off + 23)) >= 128 or resv_u32 != 0 then
+    var modality: Int = bit_and(bit_shr(w0, 48), 65535)
+    var w1: Int = load_int(buf, off + 8)
+    var quality_bp: Int = bit_and(w1, 65535)
+    var flags: Int = bit_and(bit_shr(w1, 16), 65535)
+    var doc_hash64: Int = load_int(buf, off + 16)
+    var w4: Int = load_int(buf, off + 32)
+    var plen: Int = bit_and(w4, 4294967295)
+    var blen: Int = bit_and(bit_shr(w4, 32), 4294967295)
+    var w6: Int = load_int(buf, off + 48)
+    var domain_id: Int = bit_and(w6, 65535)
+    var resv_u32: Int = bit_and(bit_shr(w6, 32), 4294967295)
+    if modality > 10 or domain_id > 10 or quality_bp > 10000 or bit_and(flags, 65472) != 0 or doc_hash64 < 0 or resv_u32 != 0 then
         return -2
     end
     var total: Int = 64 + plen + blen
     if plen < 0 or blen < 0 or total > 262144 or total > avail_len then
         return -1
     end
-    var exp_pcrc: Int = jqc1_get_u32_le(buf, off + 60)
+    var exp_pcrc: Int = bit_and(bit_shr(w7, 32), 4294967295)
     var act_pcrc: Int = simd_crc32c_hw(0, buf, off + 64, plen + blen)
     if act_pcrc != exp_pcrc then
         return -3

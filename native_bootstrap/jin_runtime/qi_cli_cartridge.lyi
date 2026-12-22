@@ -1,0 +1,267 @@
+module qi_cli_cartridge version 1
+
+# =============================================================================
+# qi_cli_cartridge.lyi — CLI `cartridge keygen|inspect|verify|sign_out` helpers
+# Extracted from `qi_native_cli_v2.lyi` to keep the main CLI slim & acyclic.
+# =============================================================================
+
+import bu from "./qi_bytes_util.lyi"
+import fm from "std/file_mmap.lyi"
+import fs from "std/fs_os.lyi"
+import rt from "./qi_rt_client.lyi"
+import ext from "./qi_cli_ext_v28.lyi"
+
+func get_arg_c(idx: Int) -> Bytes
+    var buf: Buffer = buffer_new(4096)
+    var n: Int = arg(idx, buf)
+    if n < 0 then
+        return ""
+    end
+    return buffer_bytes(buf, 0, n)
+end
+
+func read_bytes_c(path: Bytes) -> Bytes
+    var mm: Buffer = fm.mmap_open_ro(path)
+    if not fm.mmap_ok(mm) then
+        return ""
+    end
+    var fsz: Int = fm.mmap_size(mm)
+    if fsz <= 0 then
+        var _c0: Int = fm.mmap_close(mm)
+        return ""
+    end
+    var b: Buffer = buffer_new(fsz + 1)
+    var rc: Int = fm.mmap_read_into(mm, 0, b, 0, fsz)
+    var _c1: Int = fm.mmap_close(mm)
+    if rc != 0 then
+        return ""
+    end
+    return buffer_bytes(b, 0, fsz)
+end
+
+export func cmd_cartridge_keygen_cli(ac: Int) -> Int
+    var priv_p: Bytes = ""
+    var pub_p: Bytes = ""
+    var force_k: Bool = false
+    var json_k: Bool = false
+    var ki: Int = 2
+    while ki < ac do
+        var a: Bytes = get_arg_c(ki)
+        if bu.str_eq(a, "--private") and ki + 1 < ac then
+            priv_p = get_arg_c(ki + 1)
+            ki = ki + 2
+        else
+            if bu.str_eq(a, "--public") and ki + 1 < ac then
+                pub_p = get_arg_c(ki + 1)
+                ki = ki + 2
+            else
+                if bu.str_eq(a, "--force") then
+                    force_k = true
+                    ki = ki + 1
+                else
+                    if bu.str_eq(a, "--json") then
+                        json_k = true
+                        ki = ki + 1
+                    else
+                        ki = ki + 1
+                    end
+                end
+            end
+        end
+    end
+    return ext.cmd_cartridge_keygen(priv_p, pub_p, force_k, json_k)
+end
+
+export func cmd_cartridge_inspect_cli(ac: Int) -> Int
+    var fp_i: Bytes = ""
+    var json_i: Bool = false
+    var ii: Int = 2
+    while ii < ac do
+        var a: Bytes = get_arg_c(ii)
+        if bu.str_eq(a, "--file") and ii + 1 < ac then
+            fp_i = get_arg_c(ii + 1)
+            ii = ii + 2
+        else
+            if bu.str_eq(a, "--json") then
+                json_i = true
+                ii = ii + 1
+            else
+                fp_i = a
+                ii = ii + 1
+            end
+        end
+    end
+    return ext.cmd_cartridge_inspect(fp_i, json_i)
+end
+
+export func cmd_cartridge_sign_and_write(
+    c_id: Bytes, c_name: Bytes, c_author: Bytes, c_ver: Bytes, c_seq: Int,
+    c_dom: Bytes, c_desc: Bytes, c_tags: Bytes, c_perms: Bytes,
+    c_entry: Bytes, c_max_i: Int, c_tms: Int, c_abi: Bytes,
+    art_buf: Buffer, art_len: Int, c_key: Bytes, c_out: Bytes, c_fmt: Bytes, c_json: Bool
+) -> Int
+    var key_hex: Bytes = c_key
+    if fs.fs_exists(c_key) then
+        key_hex = read_bytes_c(c_key)
+    end
+    if bu.str_eq(c_fmt, "v3") or bu.str_eq(c_fmt, "bin") or bu.str_eq(c_fmt, "binary") then
+        var seed32_v3: Buffer = buffer_new(32)
+        if not rt.parse_signing_seed_hex(key_hex, seed32_v3, 0) then
+            bu.err_ln("ERR: invalid Ed25519 signing key for .qicart v3")
+            return 4
+        end
+        var v3_buf: Buffer = buffer_new(320 + art_len + 64)
+        var v3_len: Int = rt.qicart_v3_pack_into(c_id, c_ver, c_seq, c_entry, c_max_i, c_tms, art_buf, art_len, seed32_v3, 0, v3_buf)
+        if v3_len <= 0 then
+            bu.err_ln("ERR: failed to sign/verify .qicart v3 binary container")
+            return 4
+        end
+        if fm.write_file_overwrite(c_out, buffer_bytes(v3_buf, 0, v3_len)) != 0 then
+            bu.err_ln("ERR: failed to write .qicart v3 output")
+            return 4
+        end
+        if c_json then
+            bu.out_ln(rt.qicart_v3_inspect_json_policy(v3_buf, v3_len, "", "", c_seq, false, "", true))
+        else
+            bu.out_ln(bu.concat3("CART_V3_PACK_OK out=", c_out, bu.concat3(" id=", c_id, bu.concat3(" version=", c_ver, bu.concat3(" bytes=", int_bytes(v3_len), " format=v3-binary-zerocopy")))))
+        end
+        return 0
+    end
+    var meta_b: Buffer = buffer_new(2048)
+    store_int(meta_b, 0, 0)
+    var cart_json: Bytes = rt.pack_qicart_v2(c_id, c_name, c_author, c_ver, c_seq, c_dom, c_desc, c_tags, c_perms, c_entry, c_max_i, c_tms, c_abi, art_buf, art_len, key_hex, meta_b)
+    if byte_count(cart_json) == 0 then
+        bu.err_ln("ERR: failed to sign/verify .qicart v2 (check key, id/version slugs, permissions)")
+        return 4
+    end
+    if fm.write_file_overwrite(c_out, cart_json) != 0 then
+        bu.err_ln("ERR: failed to write .qicart output")
+        return 4
+    end
+    var mlen: Int = load_int(meta_b, 0)
+    if c_json and mlen > 0 then
+        bu.out_ln(buffer_bytes(meta_b, 8, mlen))
+    else
+        bu.out_ln(bu.concat3("CART_PACK_OK out=", c_out, bu.concat3(" id=", c_id, bu.concat3(" version=", c_ver, bu.concat2(" bytes=", int_bytes(byte_count(cart_json)))))))
+    end
+    return 0
+end
+
+export func cmd_cartridge_verify_cli(ac: Int) -> Int
+    var cpath: Bytes = ""
+    var pk_arg: Bytes = ""
+    var revoked_arg: Bytes = ""
+    var perms_arg: Bytes = ""
+    var mseq: Int = 1
+    var json_v: Bool = false
+    var vi: Int = 2
+    while vi < ac do
+        var a: Bytes = get_arg_c(vi)
+        if (bu.str_eq(a, "--envelope") or bu.str_eq(a, "--file")) and vi + 1 < ac then
+            cpath = get_arg_c(vi + 1)
+            vi = vi + 2
+        else
+            if bu.str_eq(a, "--public-key") and vi + 1 < ac then
+                pk_arg = get_arg_c(vi + 1)
+                vi = vi + 2
+            else
+                if bu.str_eq(a, "--revoked-key-ids") and vi + 1 < ac then
+                    revoked_arg = get_arg_c(vi + 1)
+                    vi = vi + 2
+                else
+                    if bu.str_eq(a, "--allow-permission") and vi + 1 < ac then
+                        if byte_count(perms_arg) > 0 then
+                            perms_arg = bu.concat3(perms_arg, ",", get_arg_c(vi + 1))
+                        else
+                            perms_arg = get_arg_c(vi + 1)
+                        end
+                        vi = vi + 2
+                    else
+                        if bu.str_eq(a, "--min-version-seq") and vi + 1 < ac then
+                            mseq = bu.parse_int_arg(get_arg_c(vi + 1), 1)
+                            vi = vi + 2
+                        else
+                            if bu.str_eq(a, "--json") then
+                                json_v = true
+                                vi = vi + 1
+                            else
+                                if byte_count(cpath) == 0 then
+                                    cpath = a
+                                else
+                                    if byte_count(pk_arg) == 0 then
+                                        pk_arg = a
+                                    else
+                                        mseq = bu.parse_int_arg(a, 1)
+                                    end
+                                end
+                                vi = vi + 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    var jbytes: Bytes = read_bytes_c(cpath)
+    var clen_c: Int = byte_count(jbytes)
+    var cb_c: Buffer = buffer_new(clen_c + 1)
+    var ci_c: Int = 0
+    while ci_c < clen_c do
+        buffer_set(cb_c, ci_c, byte_at(jbytes, ci_c))
+        ci_c = ci_c + 1
+    end
+    var pk_hex: Bytes = pk_arg
+    if byte_count(pk_arg) != 64 and fs.fs_exists(pk_arg) then
+        pk_hex = read_bytes_c(pk_arg)
+    end
+    var enf_p_c: Bool = byte_count(perms_arg) > 0
+    if rt.qicart_is_v3_buf(cb_c, clen_c) then
+        var pk_len_t: Int = byte_count(pk_hex)
+        while pk_len_t > 0 and (to_int(byte_at(pk_hex, pk_len_t - 1)) == 10 or to_int(byte_at(pk_hex, pk_len_t - 1)) == 13 or to_int(byte_at(pk_hex, pk_len_t - 1)) == 32) do
+            pk_len_t = pk_len_t - 1
+        end
+        var pk_clean: Bytes = pk_hex
+        if pk_len_t != byte_count(pk_hex) then
+            var pb_c: Buffer = buffer_new(pk_len_t + 1)
+            var pki: Int = 0
+            while pki < pk_len_t do
+                buffer_set(pb_c, pki, byte_at(pk_hex, pki))
+                pki = pki + 1
+            end
+            pk_clean = buffer_bytes(pb_c, 0, pk_len_t)
+        end
+        var vrc3: Int = rt.qicart_v3_verify_buf_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, 33554432, false)
+        if vrc3 != 0 then
+            if json_v then
+                bu.out_ln(bu.concat3("{\"ok\":false,\"schema_version\":3,\"rc\":", int_bytes(vrc3), "}"))
+            else
+                bu.err_ln(bu.concat2("CART_V3_VERIFY_FAILED rc=", int_bytes(vrc3)))
+            end
+            return 1
+        end
+        if json_v then
+            bu.out_ln(rt.qicart_v3_inspect_json_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, false))
+        else
+            bu.out_kv("CART_V3_OK verified=1 zero_copy=1 version_seq=", load_int(cb_c, 16))
+            bu.out_kvl(" artifact_bytes=", load_int(cb_c, 24))
+        end
+        return 0
+    end
+    var v2_meta: Buffer = buffer_new(16)
+    var vrc_c: Int = rt.qicart_v2_verify_buf(cb_c, clen_c, pk_hex, revoked_arg, mseq, enf_p_c, perms_arg, 0, false, v2_meta)
+    if vrc_c != 0 then
+        if json_v then
+            bu.out_ln(bu.concat3("{\"ok\":false,\"rc\":", int_bytes(vrc_c), "}"))
+        else
+            bu.err_ln(bu.concat2("CART_VERIFY_FAILED rc=", int_bytes(vrc_c)))
+        end
+        return 1
+    end
+    if json_v then
+        bu.out_ln(rt.inspect_qicart_v2_json(jbytes))
+    else
+        bu.out_kv("CART_OK verified=1 version_seq=", load_int(v2_meta, 0))
+        bu.out_kvl(" artifact_bytes=", load_int(v2_meta, 8))
+    end
+    return 0
+end

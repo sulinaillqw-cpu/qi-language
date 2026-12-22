@@ -236,6 +236,15 @@ export func diag_extract_fix_hint(err_json: Bytes, msg: Bytes) -> Bytes
     if find_sub(msg, "记录至少需要") >= 0 then
         return "在记录内补上至少一个「字段名: 类型」"
     end
+    if find_sub(msg, "枚举至少需要") >= 0 then
+        return "在枚举内补上至少一个状态名（如「待处理」或「已付款(整数)」）"
+    end
+    if find_sub(msg, "匹配至少需要") >= 0 then
+        return "在匹配块内补上至少一个「情况 模式：...」或「默认：...」分支"
+    end
+    if find_sub(msg, "情况」必须放在") >= 0 or find_sub(msg, "默认：」只能放在") >= 0 then
+        return "将该分支移动到「匹配 表达式：... 结束」语句块内部"
+    end
     return ""
 end
 
