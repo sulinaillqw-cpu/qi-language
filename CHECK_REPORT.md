@@ -1,6 +1,6 @@
 # 奇语言 Qi v3.3 现役实测与验收报告
 
-> 更新日期：2026-12-22 · 引擎版本：`3.2.3-native` · 平台：Windows x64 + WSL2 Ubuntu 6.6 x86_64 · 工具链：Jin `0.59.0-self-dev / v55.11`（`0062d48`，含 `eee9e00` Linux x64 SysV AVX-512F `DLUT1`，4 GiB 编译器 Arena + `region`/token 复用，100% `--strict-unsafe`，零 `--allow-legacy-unsafe`）
+> 更新日期：2026-12-22 · 引擎版本：`3.2.3-native` · 平台：Windows x64 + WSL2 Ubuntu 6.6 x86_64 · 工具链：Jin `0.59.0-self-dev / v55.11`（`035ab40`，基于 `0062d48` 含 `eee9e00` Linux x64 SysV AVX-512F `DLUT1` 与严格 RFC 3629 `hz5_security_normalize`，4 GiB 编译器 Arena + `region`/token 复用，100% `--strict-unsafe`，零 `--allow-legacy-unsafe`）
 >
 > 历史 `3.2.1-native`（2026-12-17）逐轮计时与原始证据保留于 [verification/releases/qi_v321_native/](verification/releases/qi_v321_native/) 与 Git 历史（`git show 022019d:CHECK_REPORT.md`）。
 
@@ -11,11 +11,11 @@
 | 自举编译器 `qic_v2.lybc` | `1,401,753 B`（`274` 函数 / `76,353` 指令，`C2=1,299 ms`、`C3=1,376 ms`，`C2 == C3` SHA-256 `E9C17982E4307ACB6EDA5E53572D066142A3073B4C6133BBDDD475F1841058C4`） |
 | 原生 AOT 编译器库 `qic_v2_aot.dll/.so` | Win `3,184,640 B` / Linux `3,191,496 B`（`AOT_GEN_OK elapsed_ms=81`；同步 `aot_link_and_merge` 导入别名遮蔽，修复 C7 `AOT_ON` 偏差） |
 | 预编译标准库 `qi_std.qlib` | `954,465 B`（`14` 个具体 EN 模块，绑定 `qic_v2.lybc` SHA-256 `e9c17982...` + 双重 CRC-32C，失配 Fail-Closed 回退源码；`-CompilerOnly` 现自动重编/清理过期 `.qlib`） |
-| 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.59.0-self-dev`、`0062d48`、`lyi.exe` SHA-256 `7CAD1BC4...`、`stdlib.jlib` `F3C42960...`） |
-| 单核 CLI & 运行时体积（`0` 条 `std/qi_*` 静态依赖） | `qi-native.exe` `4,536,832 B` / `qi-native-linux` `4,350,664 B`；`qi_runtime_jin.dll` `2,283,520 B` / `libqi_runtime_jin.so` `2,265,800 B` |
+| 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.59.0-self-dev`、`035ab40`、`lyi.exe` SHA-256 `7CAD1BC4...`、`stdlib.jlib` `97BB6FAE...`） |
+| 单核 CLI & 运行时体积（`0` 条 `std/qi_*` 静态依赖） | `qi-native.exe` `4,536,832 B` / `qi-native-linux` `4,350,664 B`；`qi_runtime_jin.dll` `2,285,056 B` / `libqi_runtime_jin.so` `2,269,896 B` |
 | 编译峰值 WS（`--opt=2`，Slice 4 收口时历史基线） | `qi-native` Win `351.6 MiB`（较 `484.9 MiB` **-133.3 MiB**）/ Linux `345.1 MiB`（较 `482.1 MiB` **-137.0 MiB**）；`qi_runtime_jin` Win `338.6 MiB` / Linux `333.6 MiB` |
 | Windows 原生二进制纯净度 | `8/8` PE IAT 严格为 `["kernel32.dll", "shell32.dll"]`，0% Rust / 0% Python / 0% CRT |
-| WSL2 Linux x64 实测 | `Linux 6.6.87.2-microsoft-standard-WSL2`：`libqi_runtime_jin.so` **`EXPORTS=123`（`72` 旧导出零改动 + `51` 个 `qi_runtime_rt_*`）**，`ldd` 仅 `libc.so.6`，`live0=0 live1=0`；硬化版 `verify_linux_wsl.ps1` 硬断言跨 OS `.qicart v3`、`ZH_BUILD_SHA` & `ZH3G_BUILD_SHA` 比特一致 + Phase 3g 运行、多参 `run-artifact` & `rc=2` (exit `12`)、`check --json`/`policy-report`/`replay 30/30` (`rps=2858`)/`qi_std 32/32`/`code_lint 2/2`/`jqc1` pack+verify+tamper (exit `3`)/`hanzi5` (`enc16_ns=58`)/`pcc-bench` **AVX-512F `509M_RPS` (`avx512=1`, `code_bytes=1326`, `--out-pcc` `1,570 B`, `tamper_3of3=PASS`, `73/73+23/23`)** 全绿 |
+| WSL2 Linux x64 实测 | `Linux 6.6.87.2-microsoft-standard-WSL2`：`libqi_runtime_jin.so` **`EXPORTS=123`（`72` 旧导出零改动 + `51` 个 `qi_runtime_rt_*`）**，`ldd` 仅 `libc.so.6`，`live0=0 live1=0`；硬化版 `verify_linux_wsl.ps1` 硬断言跨 OS `.qicart v3`、`ZH_BUILD_SHA` & `ZH3G_BUILD_SHA` 比特一致 + Phase 3g 运行、多参 `run-artifact` & `rc=2` (exit `12`)、`check --json`/`policy-report`/`replay 30/30` (`rps=2043`)/`qi_std 32/32`/`code_lint 2/2`/`jqc1` pack+verify+tamper (exit `3`)/`hanzi5` (`enc16_ns=64`)/`pcc-bench` **AVX-512F `510M_RPS` (`avx512=1`, `code_bytes=1326`, `--out-pcc` `1,570 B`, `tamper_3of3=PASS`, `73/73+23/23`)** 全绿 |
 | 官方库测试 | `libraries/qi_std/`：`32/32`（`169 ms`）；`libraries/qi_ext/`：`18/18` 包（含 `phys_guard`、`prosody_intent`、`rel_query_guard`、`code_lint/gen_stop_guard` 等） |
 | 端到端门禁与正确性 | `verify_zero_rust_v20.ps1`：`ALL 29/29 PASS`；`verify_correctness.ps1`：`QI_CORRECTNESS_OK checks=177`；`sdk/python/test_native.py`：`NATIVE_PYTHON_OK ABI=1 live_handles=0`；最小联调模板 [examples/qi_jin_minimal_starter/](examples/qi_jin_minimal_starter/)：`STARTER_E2E_OK`（`4/4`, `qbp1`, `.qicart v3`, `2684M_RPS` / `372 ps/op`） |
 
@@ -70,5 +70,5 @@ pwsh -NoProfile -File examples/qi_jin_minimal_starter/run.ps1
 - **部署依赖说明**：`qi-native.exe` 现需与同目录 `qi_runtime_jin.dll`（Linux 为 `libqi_runtime_jin.so`）、`qic_v2_aot.dll/.so`、`qic_v2.lybc` 与 `qi_std.qlib` 配套发布；槽位 `31`（`qi_rt_client.lyi`）已获金侧 `1c9e748` 在 `docs/RAW_GLOBAL_REGISTRY.md` 正式登记（双语义：hosted Qi 调度表页 vs `uefi-x64` `target==9` `EFI_SYSTEM_TABLE`，运行期互斥；奇侧后续新增槽位统一从 `32..63` 分配）。另注：奇侧 `8/9/10/11/12/30/31` 均已切换 `raw_global_cas`；Linux AVX-512F `DLUT1`（金侧 `eee9e00` / `0062d48`）已在 WSL2 Ubuntu 6.6 x86_64 实跑通过（`613M_RPS`）。
 - **未验证平台 / 外部复测**：非 WSL 裸机 Linux、ARM64 Linux、物理 ARM64/Android 16 KiB 设备、macOS/iOS Xcode 构建、长期生产线上负载及 517.50M `wuma_live.ckpt` 6 题续写复测均未执行。
 - **待排期 Batch 2b/3/4 项**：`native_bootstrap/out/qi_runtime_jin.h`（gitignored）仍缺 51 条 `qi_runtime_rt_*` 声明；`find_jin_dir` 暂只探测 `lyi.exe`；`sdk/{node,go,java,dotnet}` 与部分旧 Rust 脚本待归档/清理；`Bool` 1B/8B 与原生 `i8..u32` `@layout(c)` IR（Batch 3）、R3 并发引用计数/epoch 回收（Batch 4）及单遍 `let bar = bar.mk()` 自遮蔽待后续推进。
-- **上游 Jin 只读发现（未改动 `F:\lianyi编程语言`）**：`stdlib/qi_hanzi5_soa.lyi:1071-1091` 宽松 UTF-8 解码；`bin/qi_runtime_jin.dll`/`.so` 为 2026-12-20 旧版（约 `968 KB`）。
+- **上游 Jin `035ab40` 核实回执**：`stdlib/qi_hanzi5_soa.lyi:1069-1122`（`hz5_security_normalize`）已修复严格 RFC 3629 UTF-8 解码，奇侧已对齐 `toolchain.lock.json` 并重编 `qi_runtime_jin.dll/.so`；金仓 `bin/qi_runtime_jin.dll`/`.so` 实为金侧独立轻量运行时（`projects/qi_runtime_jin/qi_runtime_jin.lyi`，36 导出，供 `jin_verify` gate 6 8 线程压测），并非奇侧 123 导出库过期副本（下游加载 123 导出收敛库请指向 `F:\qi语言\native_bootstrap\out\{qi_runtime_jin.dll,libqi_runtime_jin.so}`）。
 - **远端状态**：`9cd997e` 及此前提交已推送至 `origin/master`；`f8472c6`、`f5381da` 与本次 Batch 1/2 提交仅保留于本地，未经用户明确指示不执行推送。
