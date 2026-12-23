@@ -2467,7 +2467,18 @@ func print_vm_layout_mismatch(fn_name: Bytes, exp_arity: Int, exp_in: Int, actua
     err_ln(msg)
 end
 
-func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, args_buf: Buffer, nargs: Int) -> Int
+func exit_from_ret_i64(v: Int) -> Int
+    if v == 0 then
+        return 0
+    end
+    var c: Int = bit_and(v, 255)
+    if c == 0 then
+        return 1
+    end
+    return c
+end
+
+func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, args_buf: Buffer, nargs: Int, print_ret: Bool, pass_exit: Bool) -> Int
     var lb: Buffer = buffer_new(8)
     var raw: Buffer = read_file_buf(path, lb)
     var n: Int = load_int(lb, 0)
@@ -2506,7 +2517,7 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, ar
     end
     var cbox: Buffer = buffer_new(8)
     buffer_set(cbox, 0, to_byte(0))
-    if nargs > 0 then
+    if nargs > 0 or print_ret or pass_exit then
         var in_b: Buffer = buffer_new(actual_in + 16)
         var ai: Int = 0
         while ai < nargs do
@@ -2519,6 +2530,7 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, ar
         end
         var out_b: Buffer = buffer_new(out_cap)
         var wb: Buffer = buffer_new(8)
+        store_int(wb, 0, 0)
         var ws: Buffer = rt.vm_ws_new()
         var rc_p: Int = rt.lybc_exec_pod(prog, ws, fid, in_b, 0, actual_in, out_b, 0, out_cap, wb, max_ins, deadline_ms, cbox)
         rt.buf_free(ws)
@@ -2532,15 +2544,28 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, ar
             return 10 + rc_p
         end
         var wlen: Int = load_int(wb, 0)
+        var ret_exit: Int = 0
         if wlen == 8 then
-            out_i(load_int(out_b, 0))
-            out_ln("")
+            var rv8: Int = load_int(out_b, 0)
+            if nargs > 0 or print_ret then
+                out_i(rv8)
+                out_ln("")
+            end
+            if pass_exit then
+                ret_exit = exit_from_ret_i64(rv8)
+            end
         else
             if wlen == 1 then
-                out_i(to_int(buffer_get(out_b, 0)))
-                out_ln("")
+                var rv1: Int = to_int(buffer_get(out_b, 0))
+                if nargs > 0 or print_ret then
+                    out_i(rv1)
+                    out_ln("")
+                end
+                if pass_exit then
+                    ret_exit = exit_from_ret_i64(rv1)
+                end
             else
-                if wlen > 8 and (wlen % 8) == 0 then
+                if wlen > 8 and (wlen % 8) == 0 and (nargs > 0 or print_ret) then
                     var oi: Int = 0
                     while oi < wlen do
                         if oi > 0 then
@@ -2553,7 +2578,7 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, ar
                 end
             end
         end
-        return 0
+        return ret_exit
     end
     var ws0: Buffer = rt.vm_full_new_scaled(4194304, 4)
     var rc: Int = rt.lybc_exec_noarg_full(prog, ws0, fid, max_ins, deadline_ms, cbox)
@@ -2573,7 +2598,7 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, ar
     return 0
 end
 
-func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, no_cache: Bool, no_qlib: Bool) -> Int
+func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, no_cache: Bool, no_qlib: Bool, print_ret: Bool, pass_exit: Bool) -> Int
     var t_p0: Int = monotonic_ns()
     var t_p1: Int = t_p0
     var blb: Buffer = buffer_new(8)
@@ -2620,6 +2645,63 @@ func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: I
     var deadline_ms: Int = 0
     if timeout_ms > 0 then
         deadline_ms = (wall_clock_ns() / 1000000) + timeout_ms
+    end
+    if print_ret or pass_exit then
+        var out_cap_r: Int = 256
+        var exp_out_r: Int = rt.lybc_fn_vm_out_bytes(prog, fid)
+        if exp_out_r > out_cap_r then
+            out_cap_r = exp_out_r + 16
+        end
+        var in_b_r: Buffer = buffer_new(16)
+        var out_b_r: Buffer = buffer_new(out_cap_r)
+        var wb_r: Buffer = buffer_new(8)
+        store_int(wb_r, 0, 0)
+        var cbox_r: Buffer = buffer_new(8)
+        buffer_set(cbox_r, 0, to_byte(0))
+        var ws_r: Buffer = rt.vm_ws_new()
+        var rc_r: Int = rt.lybc_exec_pod(prog, ws_r, fid, in_b_r, 0, 0, out_b_r, 0, out_cap_r, wb_r, max_ins, deadline_ms, cbox_r)
+        rt.buf_free(ws_r)
+        rt.buf_free(prog)
+        if rc_r != 0 then
+            err_ln(concat3("ERR_VM rc=", int_bytes(rc_r), concat2(" fn=", fn_name)))
+            return 10 + rc_r
+        end
+        var wlen_r: Int = load_int(wb_r, 0)
+        var ret_exit_r: Int = 0
+        if wlen_r == 8 then
+            var rv8_r: Int = load_int(out_b_r, 0)
+            if print_ret then
+                out_i(rv8_r)
+                out_ln("")
+            end
+            if pass_exit then
+                ret_exit_r = exit_from_ret_i64(rv8_r)
+            end
+        else
+            if wlen_r == 1 then
+                var rv1_r: Int = to_int(buffer_get(out_b_r, 0))
+                if print_ret then
+                    out_i(rv1_r)
+                    out_ln("")
+                end
+                if pass_exit then
+                    ret_exit_r = exit_from_ret_i64(rv1_r)
+                end
+            else
+                if wlen_r > 8 and (wlen_r % 8) == 0 and print_ret then
+                    var oi_r: Int = 0
+                    while oi_r < wlen_r do
+                        if oi_r > 0 then
+                            out_s(",")
+                        end
+                        out_i(load_int(out_b_r, oi_r))
+                        oi_r = oi_r + 8
+                    end
+                    out_ln("")
+                end
+            end
+        end
+        return ret_exit_r
     end
     var t_p3: Int = monotonic_ns()
     # Cold-start optimization (v2.8.5): start with slim 4.5 MiB VM (scale=1, ~3,500 fewer OS page faults!)
@@ -2747,7 +2829,7 @@ end
 func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
     var t0: Int = monotonic_ns()
     if not fs.fs_is_dir(target) then
-        var rc1: Int = cmd_run_source(target, "main", 200000000, 0, no_cache, no_qlib)
+        var rc1: Int = cmd_run_source(target, "main", 200000000, 0, no_cache, no_qlib, false, false)
         var dt1: Int = (monotonic_ns() - t0) / 1000000
         if rc1 == 0 then
             out_kvl("TEST_OK 1/1 passed ms=", dt1)
@@ -5022,8 +5104,8 @@ func print_help() -> Unit
     out_ln("  qi-native new <dir> | explain <code> | spec | repl | mcp | lsp | fuzz <file.qi>")
     out_ln("  qi-native build <file.qi> [-o out] [--target lybc|baremetal-x64|baremetal-arm64] [--entry name] [--artifact-version 16|17] [--no-dce] [--no-cache] [--no-qlib] [--vm-compiler]")
     out_ln("  qi-native build-qlib [-o out.qlib]")
-    out_ln("  qi-native run <file.qi> [--bounded] [--max-instructions N] [--timeout-ms N] [--fn name] [--no-cache] [--no-qlib]")
-    out_ln("  qi-native run-artifact <file.lybc> [--fn name] [--max-instructions N] [--timeout-ms N] [--arg0 N ... --arg15 N | --args a,b,c,...]")
+    out_ln("  qi-native run <file.qi> [--bounded] [--max-instructions N] [--timeout-ms N] [--fn name] [--no-cache] [--no-qlib] [--print-ret] [--exit-code]")
+    out_ln("  qi-native run-artifact <file.lybc> [--fn name] [--max-instructions N] [--timeout-ms N] [--print-ret] [--exit-code] [--arg0 N ... --arg15 N | --args a,b,c,...]")
     out_ln("  qi-native test [--no-cache] [--no-qlib] <dir_or_file>")
     out_ln("  qi-native policy-report <file.qi> [--json] [--strict]")
     out_ln("  qi-native replay [--source <file.qi> | --artifact <file.lybc>] --dataset <file.jsonl> [--fn name] [--jobs auto|N] [--json] [--no-cache] [--no-qlib] [--execute-only]")
@@ -7259,6 +7341,8 @@ func main() -> Int
         var timeout_r: Int = 0
         var no_cache_r: Bool = false
         var no_qlib_r: Bool = false
+        var print_ret_r: Bool = false
+        var pass_exit_r: Bool = false
         var ri: Int = 1
         while ri < ac do
             var a: Bytes = get_arg(ri)
@@ -7267,28 +7351,38 @@ func main() -> Int
                 timeout_r = 1000
                 ri = ri + 1
             else
-                if str_eq(a, "--no-cache") then
-                    no_cache_r = true
+                if str_eq(a, "--print-ret") then
+                    print_ret_r = true
                     ri = ri + 1
                 else
-                    if str_eq(a, "--no-qlib") then
-                        no_qlib_r = true
+                    if str_eq(a, "--exit-code") then
+                        pass_exit_r = true
                         ri = ri + 1
                     else
-                        if str_eq(a, "--max-instructions") and ri + 1 < ac then
-                            max_ins_r = parse_int_arg(get_arg(ri + 1), max_ins_r)
-                            ri = ri + 2
+                        if str_eq(a, "--no-cache") then
+                            no_cache_r = true
+                            ri = ri + 1
                         else
-                            if str_eq(a, "--timeout-ms") and ri + 1 < ac then
-                                timeout_r = parse_int_arg(get_arg(ri + 1), 0)
-                                ri = ri + 2
+                            if str_eq(a, "--no-qlib") then
+                                no_qlib_r = true
+                                ri = ri + 1
                             else
-                                if str_eq(a, "--fn") and ri + 1 < ac then
-                                    fn_r = get_arg(ri + 1)
+                                if str_eq(a, "--max-instructions") and ri + 1 < ac then
+                                    max_ins_r = parse_int_arg(get_arg(ri + 1), max_ins_r)
                                     ri = ri + 2
                                 else
-                                    fpath_r = a
-                                    ri = ri + 1
+                                    if str_eq(a, "--timeout-ms") and ri + 1 < ac then
+                                        timeout_r = parse_int_arg(get_arg(ri + 1), 0)
+                                        ri = ri + 2
+                                    else
+                                        if str_eq(a, "--fn") and ri + 1 < ac then
+                                            fn_r = get_arg(ri + 1)
+                                            ri = ri + 2
+                                        else
+                                            fpath_r = a
+                                            ri = ri + 1
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -7296,7 +7390,7 @@ func main() -> Int
                 end
             end
         end
-        return cmd_run_source(fpath_r, fn_r, max_ins_r, timeout_r, no_cache_r, no_qlib_r)
+        return cmd_run_source(fpath_r, fn_r, max_ins_r, timeout_r, no_cache_r, no_qlib_r, print_ret_r, pass_exit_r)
     end
     if str_eq(cmd, "run-artifact") and ac >= 2 then
         var fpath_a: Bytes = ""
@@ -7311,64 +7405,76 @@ func main() -> Int
         end
         var val_box_a: Buffer = buffer_new(8)
         var nargs_a: Int = 0
+        var print_ret_a: Bool = false
+        var pass_exit_a: Bool = false
         var ai: Int = 1
         while ai < ac do
             var a: Bytes = get_arg(ai)
             if str_eq(a, "--help") or str_eq(a, "-h") then
-                out_ln("Usage: qi-native run-artifact <file.lybc> [--fn name] [--max-instructions N] [--timeout-ms N] [--arg0 N ... --arg15 N | --args a,b,c,...]")
+                out_ln("Usage: qi-native run-artifact <file.lybc> [--fn name] [--max-instructions N] [--timeout-ms N] [--print-ret] [--exit-code] [--arg0 N ... --arg15 N | --args a,b,c,...]")
                 return 0
             else
-                if str_eq(a, "--fn") and ai + 1 < ac then
-                    fn_a = get_arg(ai + 1)
-                    ai = ai + 2
+                if str_eq(a, "--print-ret") then
+                    print_ret_a = true
+                    ai = ai + 1
                 else
-                    if str_eq(a, "--max-instructions") and ai + 1 < ac then
-                        max_ins_a = parse_int_arg(get_arg(ai + 1), max_ins_a)
-                        ai = ai + 2
+                    if str_eq(a, "--exit-code") then
+                        pass_exit_a = true
+                        ai = ai + 1
                     else
-                        if str_eq(a, "--timeout-ms") and ai + 1 < ac then
-                            timeout_a = parse_int_arg(get_arg(ai + 1), 0)
+                        if str_eq(a, "--fn") and ai + 1 < ac then
+                            fn_a = get_arg(ai + 1)
                             ai = ai + 2
                         else
-                            if str_eq(a, "--args") then
-                                if ai + 1 >= ac then
-                                    err_ln("ERR: --args requires comma-separated integer values")
-                                    return 2
-                                end
-                                var csv_cnt: Int = parse_i64_csv_into(get_arg(ai + 1), args_buf_a, 16)
-                                if csv_cnt == -2 then
-                                    err_ln("ERR: --args supports at most 16 integer arguments")
-                                    return 2
-                                end
-                                if csv_cnt < 0 then
-                                    err_ln(concat2("ERR: invalid integer list for --args: ", get_arg(ai + 1)))
-                                    return 2
-                                end
-                                nargs_a = csv_cnt
+                            if str_eq(a, "--max-instructions") and ai + 1 < ac then
+                                max_ins_a = parse_int_arg(get_arg(ai + 1), max_ins_a)
                                 ai = ai + 2
                             else
-                                if starts_with(a, "--arg") then
-                                    var arg_idx: Int = parse_arg_flag_idx(a, 16)
-                                    if arg_idx < 0 then
-                                        err_ln(concat2("ERR: unsupported argument flag (expected --arg0..--arg15 or --args): ", a))
-                                        return 2
-                                    end
-                                    if ai + 1 >= ac then
-                                        err_ln(concat2("ERR: missing integer value for ", a))
-                                        return 2
-                                    end
-                                    if not parse_i64_strict(get_arg(ai + 1), val_box_a) then
-                                        err_ln(concat3("ERR: invalid integer value for ", a, concat2(": ", get_arg(ai + 1))))
-                                        return 2
-                                    end
-                                    store_int(args_buf_a, arg_idx * 8, load_int(val_box_a, 0))
-                                    if nargs_a < arg_idx + 1 then
-                                        nargs_a = arg_idx + 1
-                                    end
+                                if str_eq(a, "--timeout-ms") and ai + 1 < ac then
+                                    timeout_a = parse_int_arg(get_arg(ai + 1), 0)
                                     ai = ai + 2
                                 else
-                                    fpath_a = a
-                                    ai = ai + 1
+                                    if str_eq(a, "--args") then
+                                        if ai + 1 >= ac then
+                                            err_ln("ERR: --args requires comma-separated integer values")
+                                            return 2
+                                        end
+                                        var csv_cnt: Int = parse_i64_csv_into(get_arg(ai + 1), args_buf_a, 16)
+                                        if csv_cnt == -2 then
+                                            err_ln("ERR: --args supports at most 16 integer arguments")
+                                            return 2
+                                        end
+                                        if csv_cnt < 0 then
+                                            err_ln(concat2("ERR: invalid integer list for --args: ", get_arg(ai + 1)))
+                                            return 2
+                                        end
+                                        nargs_a = csv_cnt
+                                        ai = ai + 2
+                                    else
+                                        if starts_with(a, "--arg") then
+                                            var arg_idx: Int = parse_arg_flag_idx(a, 16)
+                                            if arg_idx < 0 then
+                                                err_ln(concat2("ERR: unsupported argument flag (expected --arg0..--arg15 or --args): ", a))
+                                                return 2
+                                            end
+                                            if ai + 1 >= ac then
+                                                err_ln(concat2("ERR: missing integer value for ", a))
+                                                return 2
+                                            end
+                                            if not parse_i64_strict(get_arg(ai + 1), val_box_a) then
+                                                err_ln(concat3("ERR: invalid integer value for ", a, concat2(": ", get_arg(ai + 1))))
+                                                return 2
+                                            end
+                                            store_int(args_buf_a, arg_idx * 8, load_int(val_box_a, 0))
+                                            if nargs_a < arg_idx + 1 then
+                                                nargs_a = arg_idx + 1
+                                            end
+                                            ai = ai + 2
+                                        else
+                                            fpath_a = a
+                                            ai = ai + 1
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -7376,7 +7482,7 @@ func main() -> Int
                 end
             end
         end
-        return cmd_run_lybc(fpath_a, fn_a, max_ins_a, timeout_a, args_buf_a, nargs_a)
+        return cmd_run_lybc(fpath_a, fn_a, max_ins_a, timeout_a, args_buf_a, nargs_a, print_ret_a, pass_exit_a)
     end
     if str_eq(cmd, "test") and ac >= 2 then
         var t_target: Bytes = ""
