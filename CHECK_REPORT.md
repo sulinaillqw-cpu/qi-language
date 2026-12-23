@@ -1,6 +1,6 @@
 # 奇语言 Qi v3.3 现役实测与验收报告
 
-> 更新日期：2026-12-23 · 引擎版本：`3.2.3-native` · 平台：Windows x64 + WSL2 Ubuntu 6.6 x86_64 · 工具链：Jin `0.59.0-self-dev / v55.11`（`745bf5c`，含 `035ab40` 严格 RFC 3629 `hz5_security_normalize`、`eee9e00` Linux x64 SysV AVX-512F `DLUT1`、`9744f76` `ac_simd` 便携回退/`AC_FLAG_ASCII_CI`、`baremetal-arm64` EL1、`181eb37` `.hz5p v1`、`efb61e5` `HZ5P2`/对齐 `VGF64`/`HSV48`、`5a7a1cf` 4 开源词库挂载、`e717e7f` `vgf1_to_qi_policy_frame64` 与 `745bf5c` 冻结 `PERCEPT_*`/`AFF_*`，4 GiB 编译器 Arena + `region`/token 复用，100% `--strict-unsafe`，零 `--allow-legacy-unsafe`）
+> 更新日期：2026-12-23 · 引擎版本：`3.2.3-native` · 平台：Windows x64 + WSL2 Ubuntu 6.6 x86_64 · 工具链：Jin `0.59.0-self-dev / v55.11`（`5393278`，含 `035ab40` 严格 RFC 3629 `hz5_security_normalize`、`eee9e00` Linux x64 SysV AVX-512F `DLUT1`、`9744f76` `ac_simd` 便携回退/`AC_FLAG_ASCII_CI`、`baremetal-arm64` EL1、`181eb37` `.hz5p v1`、`efb61e5` `HZ5P2`/对齐 `VGF64`/`HSV48`、`5a7a1cf`/`57b9d5f` 8 槽 530k 挂载、`e717e7f` `vgf1_to_qi_policy_frame64`、`745bf5c` 冻结 `PERCEPT_*`/`AFF_*` 与 `5393278` 只读 `hz5_lookup_word_idx`/`hz5_id_from_char_cp`，4 GiB 编译器 Arena + `region`/token 复用，100% `--strict-unsafe`，零 `--allow-legacy-unsafe`）
 >
 > 历史 `3.2.1-native`（2026-12-17）逐轮计时与原始证据保留于 [verification/releases/qi_v321_native/](verification/releases/qi_v321_native/) 与 Git 历史（`git show 022019d:CHECK_REPORT.md`）。
 
@@ -11,7 +11,7 @@
 | 自举编译器 `qic_v2.lybc` | `1,401,753 B`（`274` 函数 / `76,353` 指令，`C2=1,299 ms`、`C3=1,376 ms`，`C2 == C3` SHA-256 `E9C17982E4307ACB6EDA5E53572D066142A3073B4C6133BBDDD475F1841058C4`） |
 | 原生 AOT 编译器库 `qic_v2_aot.dll/.so` | Win `3,185,152 B` / Linux `3,191,496 B`（`AOT_GEN_OK elapsed_ms=282`；同步 `aot_link_and_merge` 导入别名遮蔽，修复 C7 `AOT_ON` 偏差） |
 | 预编译标准库 `qi_std.qlib` | `954,465 B`（`14` 个具体 EN 模块，绑定 `qic_v2.lybc` SHA-256 `e9c17982...` + 双重 CRC-32C，失配 Fail-Closed 回退源码；`-CompilerOnly` 现自动重编/清理过期 `.qlib`） |
-| 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.59.0-self-dev`、`745bf5c`、`lyi.exe` SHA-256 `E398AD40...`、`stdlib.jlib` `BBCEA767...`） |
+| 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.59.0-self-dev`、`5393278`、`lyi.exe` SHA-256 `E398AD40...`、`stdlib.jlib` `A97518A6...`、`qi_hanzi5_soa.lyi` `5B880376...`） |
 | 单核 CLI & 运行时体积（`0` 条 `std/qi_*` 静态依赖） | `qi-native.exe` `4,539,904 B` / `qi-native-linux` `4,354,760 B`；`qi_runtime_jin.dll` `2,287,104 B` / `libqi_runtime_jin.so` `2,269,896 B`；`qi_lybc_aot_to_jin.exe` `859,136 B` |
 | 编译峰值 WS（`--opt=2`，Slice 4 收口时历史基线） | `qi-native` Win `351.6 MiB`（较 `484.9 MiB` **-133.3 MiB**）/ Linux `345.1 MiB`（较 `482.1 MiB` **-137.0 MiB**）；`qi_runtime_jin` Win `338.6 MiB` / Linux `333.6 MiB` |
 | Windows 原生二进制纯净度 | `8/8` PE IAT 严格为 `["kernel32.dll", "shell32.dll"]`，0% Rust / 0% Python / 0% CRT |

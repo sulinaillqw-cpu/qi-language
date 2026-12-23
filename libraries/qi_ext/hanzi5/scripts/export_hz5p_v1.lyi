@@ -9,17 +9,20 @@ module export_hz5p_v1 version 1
 #        - PHYS_*    (bits 0..9, 1..512; independent of Qi MAT_*)
 #        - PERCEPT_* (bits 0..11, 1..2048; bits 0..5 == Qi SENS_*)
 #        - AFF_*     (bits 0..5, 1..32; 1:1 with Qi AFF_*)
-#      Note: `hz5_id` is honestly emitted as `0` (unresolved until linked against hanzi5_full.hz5).
+#      Note: when optional 4th arg `<hanzi5_full.hz5>` is supplied, binds real `hz5_id`
+#            via read-only Jin 5393278 `hz5_lookup_word_idx` (`0`=unbound, `1..l2_word_count`=L2 idx+1,
+#            `0x80000000|cp`=L1/L3 single char); otherwise emits `0`.
 #   2) Real binary `"HZ5P1\0\0\0"` `.hz5p v1` pack via Jin `std/hz5_human_world.lyi`
 #      bound to `hanzi5_full.hz5` SHA-256 prefix `B9AC3D07477DA261` (LE u64),
-#      self-verified with `hz5p_open_mmap(true, true)` + concept/law reverse CSR + 1-bit tamper reject.
+#      self-verified with `hz5p_open_mmap(true, true)` + concept/law/hz5_id reverse CSR + 1-bit tamper reject.
 #
 # Usage:
-#   export_hz5p_v1.exe <entities_hz5p2.tsv> <out_numeric_v1.tsv> <out_v1.hz5p>
+#   export_hz5p_v1.exe <entities_hz5p2.tsv> <out_numeric_v1.tsv> <out_v1.hz5p> [hanzi5_full.hz5]
 # =============================================================================
 
 import fm from "std/file_mmap.lyi"
 import hzw from "std/hz5_human_world.lyi"
+import hz5 from "std/qi_hanzi5_soa.lyi"
 
 func get_arg(idx: Int) -> Bytes
     var b: Buffer = buffer_new(4096)
@@ -223,12 +226,23 @@ end
 
 func main() -> Int
     if argc() < 3 then
-        write_stderr("Usage: export_hz5p_v1 <entities_hz5p2.tsv> <out_numeric_v1.tsv> <out_v1.hz5p>\n")
+        write_stderr("Usage: export_hz5p_v1 <entities_hz5p2.tsv> <out_numeric_v1.tsv> <out_v1.hz5p> [hanzi5_full.hz5]\n")
         return 1
     end
     var in_tsv: Bytes = get_arg(0)
     var out_tsv: Bytes = get_arg(1)
     var out_pack: Bytes = get_arg(2)
+    var hz_buf: Buffer = buffer_new(1)
+    var has_hz5: Bool = false
+    if argc() >= 4 then
+        var hz_path: Bytes = get_arg(3)
+        hz_buf = hz5.hz5_load_file(hz_path)
+        if not hz5.hz5_ok(hz_buf) then
+            write_stderr("ERR: cannot load hanzi5_full.hz5\n")
+            return 2
+        end
+        has_hz5 = true
+    end
 
     var desc: Buffer = fm.mmap_open_ro_detached(in_tsv)
     if not fm.mmap_ok(desc) then
@@ -252,6 +266,9 @@ func main() -> Int
 
     var n_c: Int = 0
     var n_e: Int = 0
+    var n_bound: Int = 0
+    var first_bound_cid: Int = 0
+    var first_bound_hid: Int = 0
     var pos: Int = 0
     var first: Bool = true
     var coff: Buffer = buffer_new(80)
@@ -302,6 +319,19 @@ func main() -> Int
                 var scene_id: Int = cat
                 var law_id: Int = derive_law_id(raw, pos, e, cat)
                 var phen_id: Int = derive_phen_id(raw, pos, e, law_id)
+                var nm_off: Int = load_int(coff, 16)
+                var nm_len: Int = load_int(clen, 16)
+                var hz5_id: Int = 0
+                if has_hz5 then
+                    hz5_id = hz5.hz5_lookup_word_idx(hz_buf, raw, nm_off, nm_len)
+                    if hz5_id > 0 then
+                        n_bound = n_bound + 1
+                        if first_bound_hid == 0 then
+                            first_bound_cid = cid
+                            first_bound_hid = hz5_id
+                        end
+                    end
+                end
                 var es: Int = n_e
                 var _e0: Int = hzw.hz5p_set_edge(edges, n_e, scene_id, hzw.HZ5P_KIND_SCENE(), 9000)
                 n_e = n_e + 1
@@ -309,11 +339,13 @@ func main() -> Int
                 n_e = n_e + 1
                 var _e2: Int = hzw.hz5p_set_edge(edges, n_e, phen_id, hzw.HZ5P_KIND_PHENOMENON(), 9400)
                 n_e = n_e + 1
-                var _sc: Int = hzw.hz5p_set_concept(concepts, n_c, cid, 0, phys, perc, aff, es, 3)
+                var _sc: Int = hzw.hz5p_set_concept(concepts, n_c, cid, hz5_id, phys, perc, aff, es, 3)
                 n_c = n_c + 1
 
                 tp = wr_int(tsv_out, tp, cid)
-                tp = wr_bytes(tsv_out, tp, "\t0\t")
+                tp = wr_bytes(tsv_out, tp, "\t")
+                tp = wr_int(tsv_out, tp, hz5_id)
+                tp = wr_bytes(tsv_out, tp, "\t")
                 tp = wr_int(tsv_out, tp, phys)
                 tp = wr_bytes(tsv_out, tp, "\t")
                 tp = wr_int(tsv_out, tp, perc)
@@ -326,7 +358,7 @@ func main() -> Int
                 tp = wr_bytes(tsv_out, tp, "\t")
                 tp = wr_int(tsv_out, tp, phen_id)
                 tp = wr_bytes(tsv_out, tp, "\t")
-                tp = wr_slice(tsv_out, tp, raw, load_int(coff, 16), load_int(coff, 16) + load_int(clen, 16))
+                tp = wr_slice(tsv_out, tp, raw, nm_off, nm_off + nm_len)
                 tp = wr_bytes(tsv_out, tp, "\n")
             end
         end
@@ -361,9 +393,17 @@ func main() -> Int
     if hzw.hz5p_base_hz5_sha8(db) == base_sha8 then
         sha_ok = 1
     end
+    var rev_ok: Int = 1
+    if first_bound_hid > 0 then
+        var r32: Buffer = buffer_new(32)
+        var ridx: Int = hzw.hz5p_lookup_by_hz5_id(db, first_bound_hid, r32)
+        if ridx < 0 or load_u32(r32, 0) != first_bound_cid then
+            rev_ok = 0
+        end
+    end
     var _cl: Int = hzw.hz5p_close(db)
-    if idx1 < 0 or law_cnt <= 0 or sha_ok != 1 then
-        write_stderr("ERR: lookup/reverse/sha8 mismatch\n")
+    if idx1 < 0 or law_cnt <= 0 or sha_ok != 1 or rev_ok != 1 then
+        write_stderr("ERR: lookup/reverse/sha8/hz5_id mismatch\n")
         return 9
     end
 
@@ -388,6 +428,6 @@ func main() -> Int
         return 10
     end
 
-    write_stdout(fmt("HZ5P_V1_EXPORT_OK concepts={} edges={} tsv_bytes={} pack_bytes={} law1_hits={} sha8_ok={} tamper_reject={}\n", n_c, n_e, tp, pbytes, law_cnt, sha_ok, tamper_ok))
+    write_stdout(fmt("HZ5P_V1_EXPORT_OK concepts={} hz5_bound={} edges={} tsv_bytes={} pack_bytes={} law1_hits={} sha8_ok={} rev_hz5_ok={} tamper_reject={}\n", n_c, n_bound, n_e, tp, pbytes, law_cnt, sha_ok, rev_ok, tamper_ok))
     return 0
 end
