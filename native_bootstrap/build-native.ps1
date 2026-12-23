@@ -75,6 +75,16 @@ try {
     }
     [IO.Directory]::CreateDirectory($Out) | Out-Null
     Get-ChildItem $dest -File | Copy-Item -Destination $Out -Force
+    $rtHdrSrc = "$jr/qi_runtime_jin_rt.h"
+    $hdrOut = "$Out/qi_runtime_jin.h"
+    if (!$CompilerOnly -and (Test-Path -LiteralPath $rtHdrSrc) -and (Test-Path -LiteralPath $hdrOut)) {
+        $hdrText = [IO.File]::ReadAllText($hdrOut, [Text.UTF8Encoding]::new($false))
+        if ($hdrText -notmatch 'qi_runtime_rt_sha256_tier_raw') {
+            $rtDecls = [IO.File]::ReadAllText($rtHdrSrc, [Text.UTF8Encoding]::new($false))
+            $hdrText = $hdrText -replace '(?s)(#ifdef __cplusplus\r?\n\}\r?\n#endif\r?\n#endif\s*)$', ($rtDecls.TrimEnd() + "`n`$1")
+            [IO.File]::WriteAllText($hdrOut, $hdrText, [Text.UTF8Encoding]::new($false))
+        }
+    }
     if (!$CompilerOnly) {
         Push-Location $root
         try {

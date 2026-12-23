@@ -1339,6 +1339,32 @@ export func vm_full_stdout_len(ws: Buffer) -> Int
     return c_call(fn_p, "qqqq", args)
 end
 
+export func vm_full_ret_val(ws: Buffer) -> Int
+    var ws_p: Int = handle_raw_p(ws)
+    var fn_p: Int = rt_fn(264)
+    if ws_p == 0 or fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, ws_p)
+    store_int(args, 8, 0)
+    store_int(args, 16, -1)
+    return c_call(fn_p, "qqqq", args)
+end
+
+export func vm_full_ret_tag(ws: Buffer) -> Int
+    var ws_p: Int = handle_raw_p(ws)
+    var fn_p: Int = rt_fn(264)
+    if ws_p == 0 or fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, ws_p)
+    store_int(args, 8, 0)
+    store_int(args, 16, -2)
+    return c_call(fn_p, "qqqq", args)
+end
+
 export func vm_full_stdout_copy(ws: Buffer, dst: Buffer, dst_off: Int) -> Int
     var ws_p: Int = handle_raw_p(ws)
     var fn_p: Int = rt_fn(264)

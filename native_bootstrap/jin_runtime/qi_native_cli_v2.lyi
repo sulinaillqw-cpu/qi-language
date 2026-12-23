@@ -2517,7 +2517,7 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, ar
     end
     var cbox: Buffer = buffer_new(8)
     buffer_set(cbox, 0, to_byte(0))
-    if nargs > 0 or print_ret or pass_exit then
+    if nargs > 0 or ((print_ret or pass_exit) and exp_out > 8) then
         var in_b: Buffer = buffer_new(actual_in + 16)
         var ai: Int = 0
         while ai < nargs do
@@ -2588,12 +2588,38 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, ar
         var _sc: Int = rt.vm_full_stdout_copy(ws0, sbuf, 0)
         out_s(buffer_bytes(sbuf, 0, slen))
     end
+    var rtag0: Int = 0
+    var rval0: Int = 0
+    if rc == 0 and (print_ret or pass_exit) then
+        rtag0 = rt.vm_full_ret_tag(ws0)
+        rval0 = rt.vm_full_ret_val(ws0)
+    end
     var li_ws0: Int = rt.vm_full_last_insts(ws0)
     rt.buf_free(ws0)
     rt.buf_free(prog)
     if rc != 0 then
         err_ln(concat3("ERR_VM rc=", int_bytes(rc), concat3(" fn=", fn_name, concat2(" insts=", int_bytes(li_ws0)))))
         return 10 + rc
+    end
+    if rtag0 == 2 or rtag0 == 3 then
+        if print_ret then
+            out_i(rval0)
+            out_ln("")
+        end
+        if pass_exit then
+            return exit_from_ret_i64(rval0)
+        end
+    else
+        if rtag0 == 1 then
+            var b0: Int = bit_and(rval0, 1)
+            if print_ret then
+                out_i(b0)
+                out_ln("")
+            end
+            if pass_exit then
+                return exit_from_ret_i64(b0)
+            end
+        end
     end
     return 0
 end
@@ -2646,63 +2672,6 @@ func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: I
     if timeout_ms > 0 then
         deadline_ms = (wall_clock_ns() / 1000000) + timeout_ms
     end
-    if print_ret or pass_exit then
-        var out_cap_r: Int = 256
-        var exp_out_r: Int = rt.lybc_fn_vm_out_bytes(prog, fid)
-        if exp_out_r > out_cap_r then
-            out_cap_r = exp_out_r + 16
-        end
-        var in_b_r: Buffer = buffer_new(16)
-        var out_b_r: Buffer = buffer_new(out_cap_r)
-        var wb_r: Buffer = buffer_new(8)
-        store_int(wb_r, 0, 0)
-        var cbox_r: Buffer = buffer_new(8)
-        buffer_set(cbox_r, 0, to_byte(0))
-        var ws_r: Buffer = rt.vm_ws_new()
-        var rc_r: Int = rt.lybc_exec_pod(prog, ws_r, fid, in_b_r, 0, 0, out_b_r, 0, out_cap_r, wb_r, max_ins, deadline_ms, cbox_r)
-        rt.buf_free(ws_r)
-        rt.buf_free(prog)
-        if rc_r != 0 then
-            err_ln(concat3("ERR_VM rc=", int_bytes(rc_r), concat2(" fn=", fn_name)))
-            return 10 + rc_r
-        end
-        var wlen_r: Int = load_int(wb_r, 0)
-        var ret_exit_r: Int = 0
-        if wlen_r == 8 then
-            var rv8_r: Int = load_int(out_b_r, 0)
-            if print_ret then
-                out_i(rv8_r)
-                out_ln("")
-            end
-            if pass_exit then
-                ret_exit_r = exit_from_ret_i64(rv8_r)
-            end
-        else
-            if wlen_r == 1 then
-                var rv1_r: Int = to_int(buffer_get(out_b_r, 0))
-                if print_ret then
-                    out_i(rv1_r)
-                    out_ln("")
-                end
-                if pass_exit then
-                    ret_exit_r = exit_from_ret_i64(rv1_r)
-                end
-            else
-                if wlen_r > 8 and (wlen_r % 8) == 0 and print_ret then
-                    var oi_r: Int = 0
-                    while oi_r < wlen_r do
-                        if oi_r > 0 then
-                            out_s(",")
-                        end
-                        out_i(load_int(out_b_r, oi_r))
-                        oi_r = oi_r + 8
-                    end
-                    out_ln("")
-                end
-            end
-        end
-        return ret_exit_r
-    end
     var t_p3: Int = monotonic_ns()
     # Cold-start optimization (v2.8.5): start with slim 4.5 MiB VM (scale=1, ~3,500 fewer OS page faults!)
     # and auto-escalate to 18 MiB (scale=4) ONLY if program hits heap/string cap (rc == 4)!
@@ -2723,6 +2692,12 @@ func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: I
         var _sc: Int = rt.vm_full_stdout_copy(ws, sbuf_o, 0)
         out_s(buffer_bytes(sbuf_o, 0, slen_o))
     end
+    var rtag_s: Int = 0
+    var rval_s: Int = 0
+    if rc == 0 and (print_ret or pass_exit) then
+        rtag_s = rt.vm_full_ret_tag(ws)
+        rval_s = rt.vm_full_ret_val(ws)
+    end
     var pbuf_env: Buffer = buffer_new(32)
     if fs.fs_getenv("QI_BOOT_PROFILE", pbuf_env) > 0 then
         err_ln(concat3("BOOT_PROFILE bundle_us=", int_bytes((t_p1 - t_p0) / 1000), concat3(" compile_us=", int_bytes((t_p2 - t_p1) / 1000), concat3(" load_us=", int_bytes((t_p3 - t_p2) / 1000), concat3(" vm_alloc_us=", int_bytes((t_p4 - t_p3) / 1000), concat2(" exec_us=", int_bytes((t_p5 - t_p4) / 1000)))))))
@@ -2733,6 +2708,26 @@ func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: I
     if rc != 0 then
         err_ln(concat3("ERR_VM rc=", int_bytes(rc), concat2(" insts=", int_bytes(li_ws))))
         return 10 + rc
+    end
+    if rtag_s == 2 or rtag_s == 3 then
+        if print_ret then
+            out_i(rval_s)
+            out_ln("")
+        end
+        if pass_exit then
+            return exit_from_ret_i64(rval_s)
+        end
+    else
+        if rtag_s == 1 then
+            var b_s: Int = bit_and(rval_s, 1)
+            if print_ret then
+                out_i(b_s)
+                out_ln("")
+            end
+            if pass_exit then
+                return exit_from_ret_i64(b_s)
+            end
+        end
     end
     return 0
 end

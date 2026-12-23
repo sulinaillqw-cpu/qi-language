@@ -1,0 +1,55 @@
+/* Internal converged runtime C ABI declarations (51 qi_runtime_rt_* exports).
+ * Auto-merged into native_bootstrap/out/qi_runtime_jin.h by build-native.ps1
+ * alongside the 72 legacy declarations emitted by `lyi.exe library` (total: 123).
+ */
+int64_t qi_runtime_rt_sha256_tier_raw(int64_t tier, int64_t src_ptr, int64_t src_len, int64_t out32_ptr);
+int64_t qi_runtime_rt_sha512_tier_raw(int64_t tier, int64_t src_ptr, int64_t src_len, int64_t out64_ptr);
+int64_t qi_runtime_rt_ed25519_verify_tier_raw(int64_t tier, int64_t pub32_ptr, int64_t msg_ptr, int64_t msg_len, int64_t sig64_ptr);
+int64_t qi_runtime_rt_ed25519_batch_raw(int64_t req_ptr, int64_t out_flags_ptr);
+int64_t qi_runtime_rt_qicart_is_v3_raw(int64_t ptr, int64_t len);
+int64_t qi_runtime_rt_qicart_v3_verify_raw(int64_t req_ptr, int64_t req_len);
+int64_t qi_runtime_rt_qicart_v3_inspect_raw(int64_t req_ptr, int64_t req_len, int64_t out_ptr, int64_t out_cap);
+int64_t qi_runtime_rt_qicart_v3_pack_raw(int64_t req_ptr, int64_t req_len, int64_t out_ptr, int64_t out_cap);
+int64_t qi_runtime_rt_qicart_v2_verify_raw(int64_t req_ptr, int64_t req_len, int64_t out_seq_ptr, int64_t out_artlen_ptr);
+int64_t qi_runtime_rt_qicart_v2_inspect_raw(int64_t cart_ptr, int64_t cart_len, int64_t out_ptr, int64_t out_cap);
+int64_t qi_runtime_rt_qicart_v2_pack_raw(int64_t req_ptr, int64_t req_len, int64_t out_ptr, int64_t out_cap, int64_t out_meta_ptr, int64_t meta_cap);
+int64_t qi_runtime_rt_keygen_raw(int64_t out_ptr, int64_t out_cap);
+int64_t qi_runtime_rt_parse_seed_hex_raw(int64_t src_ptr, int64_t src_len, int64_t out32_ptr);
+int64_t qi_runtime_rt_dlut_extract_raw(int64_t prog_ptr, int64_t prog_len, int64_t fid, int64_t out_ptr, int64_t out_cap);
+int64_t qi_runtime_rt_dlut_jit_compile_raw(int64_t d_ptr, int64_t d_len, int64_t out_jh_ptr, int64_t out_jh_cap);
+int64_t qi_runtime_rt_dlut_jit_free_raw(int64_t jh_ptr, int64_t jh_len);
+int64_t qi_runtime_rt_dlut_eval_tail_raw(int64_t d_ptr, int64_t d_len, int64_t in_ptr, int64_t out_ptr, int64_t n_items, int64_t start_idx);
+int64_t qi_runtime_rt_dlut_pcc_gen_raw(int64_t jh_ptr, int64_t jh_len, int64_t seed32_ptr, int64_t out_pkt_ptr, int64_t out_pkt_cap, int64_t out_pub32_ptr);
+int64_t qi_runtime_rt_dlut_pcc_adv_raw(int64_t jh_ptr, int64_t jh_len, int64_t seed32_ptr);
+int64_t qi_runtime_rt_microplan_build_raw(int64_t req_ptr, int64_t req_len, int64_t out_pkt_ptr, int64_t out_pkt_cap, int64_t out_pub32_ptr);
+int64_t qi_runtime_rt_lybc_load_raw(int64_t raw_ptr, int64_t raw_len);
+int64_t qi_runtime_rt_buf_free_raw(int64_t raw_p);
+int64_t qi_runtime_rt_ws_new_raw(int64_t kind, int64_t dyn_cap, int64_t scale);
+int64_t qi_runtime_rt_vm_full_calc_bytes_raw(int64_t dyn_cap, int64_t scale);
+int64_t qi_runtime_rt_lybc_find_fn_raw(int64_t prog_h, int64_t name_ptr, int64_t name_len);
+int64_t qi_runtime_rt_lybc_exec_pod_raw(int64_t req_ptr, int64_t req_len);
+int64_t qi_runtime_rt_lybc_exec_noarg_raw(int64_t prog_h, int64_t ws_h, int64_t fid, int64_t max_insts, int64_t deadline_ms, int64_t cancel_ptr);
+int64_t qi_runtime_rt_lybc_exec_str_out_raw(int64_t req_ptr, int64_t req_len, int64_t out_desc24_ptr);
+int64_t qi_runtime_rt_hp_stdout_raw(int64_t ws_h, int64_t dst_ptr, int64_t dst_cap);
+int64_t qi_runtime_rt_jit_compile_raw(int64_t prog_h, int64_t fid, int64_t out_jh_ptr, int64_t out_jh_cap);
+int64_t qi_runtime_rt_jit_free_raw(int64_t jh_ptr, int64_t jh_len);
+int64_t qi_runtime_rt_jit_exec_pod_batch_raw(int64_t req_ptr, int64_t req_len);
+int64_t qi_runtime_rt_replay_rows_raw(int64_t req_ptr, int64_t req_len, int64_t out_stats_ptr);
+int64_t qi_runtime_rt_hz5_load_raw(int64_t path_ptr, int64_t path_len);
+int64_t qi_runtime_rt_hz53_open_mmap_raw(int64_t path_ptr, int64_t path_len, int64_t flags, int64_t out_db_ptr, int64_t out_db_cap);
+int64_t qi_runtime_rt_hz53_close_raw(int64_t vp, int64_t fsz);
+int64_t qi_runtime_rt_hz5_verify_crc_raw(int64_t hdr_p);
+int64_t qi_runtime_rt_hz5_verify_sha256_raw(int64_t hdr_p);
+int64_t qi_runtime_rt_hz5_encode_soa_raw(int64_t req_ptr, int64_t req_len);
+int64_t qi_runtime_rt_hz_scan_swar_raw(int64_t py_ptr, int64_t wb_ptr, int64_t n_chars, int64_t target_py, int64_t target_wb, int64_t is_q2);
+int64_t qi_runtime_rt_hz_resolve_5th_raw(int64_t word_id, int64_t next_word_id, int64_t env_dom);
+int64_t qi_runtime_rt_hz5_lookup_cp_raw(int64_t hdr_p, int64_t cp, int64_t out32_ptr);
+int64_t qi_runtime_rt_hz5_lookup_word_raw(int64_t hdr_p, int64_t utf8_ptr, int64_t utf8_len, int64_t out32_ptr);
+int64_t qi_runtime_rt_hz5_lookup_char_gloss_raw(int64_t hdr_p, int64_t cp, int64_t out16_ptr);
+int64_t qi_runtime_rt_hz5_format_pyt_raw(int64_t hdr_p, int64_t pyt, int64_t dst_ptr, int64_t dst_cap);
+int64_t qi_runtime_rt_hz5_security_normalize_raw(int64_t hdr_p, int64_t in_ptr, int64_t in_len, int64_t out_ptr, int64_t out_cap, int64_t out_stats32_ptr);
+int64_t qi_runtime_rt_hz5_tokenize_disambig_raw(int64_t req_ptr, int64_t req_len, int64_t out_spans_ptr, int64_t max_spans);
+int64_t qi_runtime_rt_hz5_parse_intent64_raw(int64_t req_ptr, int64_t req_len, int64_t out_frame64_ptr, int64_t out_meta64_ptr);
+int64_t qi_runtime_rt_hz5_l2c_fuzzy_raw(int64_t req_ptr, int64_t req_len, int64_t out_ptr, int64_t out_cap, int64_t out_m32_ptr);
+int64_t qi_runtime_rt_hz5_ident_dist_detail_raw(int64_t req_ptr, int64_t req_len, int64_t out_reason_ptr);
+int64_t qi_runtime_rt_hz5_schema_op_raw(int64_t op, int64_t sch_p, int64_t p0, int64_t p1, int64_t out_ptr, int64_t out_cap);

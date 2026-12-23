@@ -6072,6 +6072,12 @@ export unsafe func qi_runtime_rt_hp_stdout_raw(ws_h: Int, dst_ptr: Int, dst_cap:
         return 0
     end
     var ws: Buffer = raw_buffer_view(ws_h)
+    if dst_cap == -1 then
+        return hp.vm_full_ret_val(ws)
+    end
+    if dst_cap == -2 then
+        return hp.vm_full_ret_tag(ws)
+    end
     var slen: Int = hp.vm_full_stdout_len(ws)
     if slen <= 0 or dst_ptr == 0 or dst_cap <= 0 then
         return slen
