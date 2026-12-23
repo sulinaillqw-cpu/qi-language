@@ -24,4 +24,13 @@ fun main() {
     assert(d_gray.verdict == 2)
     assert((d_gray.flags & 4) != 0)
     assert(d_gray.risk_score_bp == 6500)
+
+    // 5. Case/whitespace/fullwidth/zero-width normalization for command/prompt firewalls (e.g. .wyfilm v2)
+    assert(guardrails.normalize_cmd_guard_text("FFMPEG") == "ffmpeg")
+    assert(guardrails.normalize_cmd_guard_text("  Node\t\r\n  script.js  ") == "node script.js")
+    assert(guardrails.normalize_cmd_guard_text("ｆｆｍｐｅｇ　-i\ta.mp4") == "ffmpeg -i a.mp4")
+    assert(guardrails.normalize_cmd_guard_text("ff" + string_from_char(8203) + "mpeg" + string_from_char(65279) + "\t-v") == "ffmpeg -v")
+    assert(guardrails.normalize_cmd_guard_text("CURL\t|\nSH") == "curl | sh")
+    assert(guardrails.normalize_cmd_guard_text("   \t\n  ") == "")
+    assert(guardrails.normalize_cmd_guard_text("中文 正常") == "中文 正常")
 }

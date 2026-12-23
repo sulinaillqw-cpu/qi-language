@@ -157,6 +157,48 @@ pub policy table classify_web_source_trust(s: WebSourceSignalPod64) -> WebSource
     default => WebSourceDecision32(trust_grade: 1, pollution_risk_bp: 5500, conflict_flagged: 0, reason_code: 621)
 }
 
+/// Normalize untrusted command/prompt text before literal `contains` / `AcDfa` screening:
+/// - strips zero-width & directional stealth chars (U+00AD, U+200B..200F, U+202A..202E, U+2060..2064, U+FEFF)
+/// - folds fullwidth ASCII (U+FF01..U+FF5E -> 0x21..0x7E) & ideographic space (U+3000 -> 0x20)
+/// - folds ASCII uppercase (A..Z -> a..z)
+/// - collapses runs of ASCII whitespace (\t/\n/\v/\f/\r/' ') to a single ' ' and trims ends
+/// NOTE: For exact trailing-delimiter checks like `"node\t"`, callers can match `" node "` on `" " + norm + " "`.
+pub fun normalize_cmd_guard_text(src: String) -> String {
+    let n = string_length(src)
+    let out = ""
+    let pending_ws = false
+    let emitted = false
+    let i = 0
+    while i < n {
+        let cp = string_char_at(src, i)
+        if cp == 173 || (cp >= 8203 && cp <= 8207) || (cp >= 8234 && cp <= 8238) || (cp >= 8288 && cp <= 8292) || cp == 65279 {
+            i = i + 1
+            continue
+        }
+        if cp == 12288 {
+            cp = 32
+        } else if cp >= 65281 && cp <= 65374 {
+            cp = cp - 65248
+        }
+        if cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 {
+            if emitted { pending_ws = true }
+            i = i + 1
+            continue
+        }
+        if cp >= 65 && cp <= 90 {
+            cp = cp + 32
+        }
+        if pending_ws {
+            out = out + " "
+            pending_ws = false
+        }
+        out = out + string_from_char(cp)
+        emitted = true
+        i = i + 1
+    }
+    return out
+}
+
 /// Zero-copy `BytesView` Auto-AC web prompt-injection & dirty-data scanner.
 /// Automatically fused by `qic_v2` into `.lybc v17` Section 5 `.rodata_tbl AcDfaV1` (`ScanRodataAc 105`)!
 pub fun scan_web_pollution_view(v: BytesView) -> Int {
