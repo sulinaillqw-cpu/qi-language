@@ -1063,6 +1063,7 @@ $TmpG23 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g23-" + [guid]::NewGu
 New-Item -ItemType Directory -Force -Path $TmpG23 | Out-Null
 try {
     $piSrc = Join-Path $Root "libraries\qi_ext\prosody_intent\src\lib.qi"
+    $piTsvCounts = @()
     foreach ($tbl23 in @(
         @{ fn = "裁决语韵意图"; tsv = "prosody.tsv" },
         @{ fn = "裁决参考音兼容"; tsv = "ref_compat.tsv" }
@@ -1077,6 +1078,7 @@ try {
         if ($tsvLines.Count -lt 74 -or $tsvLines[0] -notmatch "^in0\t.*\tjit_eq\tsimd_eq$") {
             throw "Gate 23 bad TSV format/count ($($tsvLines.Count)): $($tsvLines[0])"
         }
+        $piTsvCounts += "$($tsvLines.Count - 1)"
     }
     $kPriv23 = Join-Path $TmpG23 "pi.priv"
     $kPub23 = Join-Path $TmpG23 "pi.pub"
@@ -1118,7 +1120,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or $ovRep.overlaps_count -ne 1) {
         throw "Gate 23 overlap check failed to detect partially overlapping exclaim rule: $($ovRep | ConvertTo-Json -Compress)"
     }
-    Write-Host "  [WUSHENG_CV3_PROSODY_GATE_OK] prosody_intent=26/26+qicart_v3=VERIFIED dlut1_tsv=2/2(74_rows) manifest_missing_value_minmax=PASS policy_report_strict=PASS dead_arm=$($deadRep.dead_arms_count) overlap=$($ovRep.overlaps_count)"
+    Write-Host "  [WUSHENG_CV3_PROSODY_GATE_OK] prosody_intent=26/26+qicart_v3=VERIFIED dlut1_tsv=2/2($($piTsvCounts -join '+')_data_rows) manifest_missing_value_minmax=PASS policy_report_strict=PASS dead_arm=$($deadRep.dead_arms_count) overlap=$($ovRep.overlaps_count)"
 } finally {
     Remove-Item -Recurse -Force $TmpG23 -ErrorAction SilentlyContinue
 }
