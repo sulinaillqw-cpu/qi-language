@@ -155,5 +155,35 @@ pub fun main() {
     assert((bin_ext[64] & 255) == q7.BIN_OP_SET_A11Y)
     assert((bin_ext[96] & 255) == q7.BIN_OP_TEXT_MEASURE_REQ)
 
+    // Deterministic solve_flex_col replay vector (640x480, pad=10, gap=10 -> inner_w=620, inner_h=460)
+    // base_h = 40+100+60 = 200, gaps = 20 -> free_h = 240, grow = 1+2 = 3 -> +80, +160
+    let col_children = [
+        q7.QiosNode7(node_id: 101, kind: 1, text: "hdr", style_id: 1, layout_mode: q7.LAYOUT_FLEX_COL, base_w: 0, base_h: 40, flex_grow: 0, on_click_cb: 0, on_input_cb: 0),
+        q7.QiosNode7(node_id: 102, kind: 2, text: "nav", style_id: 1, layout_mode: q7.LAYOUT_FLEX_COL, base_w: 200, base_h: 100, flex_grow: 1, on_click_cb: 0, on_input_cb: 0),
+        q7.QiosNode7(node_id: 103, kind: 3, text: "body", style_id: 1, layout_mode: q7.LAYOUT_FLEX_COL, base_w: 0, base_h: 60, flex_grow: 2, on_click_cb: 0, on_input_cb: 0)
+    ]
+    let cboxes = q7.solve_flex_col(0, 0, 640, 480, 10, 10, 10, col_children)
+    assert(list_length(cboxes) == 3)
+    assert(cboxes[0].x == 10 && cboxes[0].y == 10 && cboxes[0].w == 620 && cboxes[0].h == 40)
+    assert(cboxes[1].x == 10 && cboxes[1].y == 60 && cboxes[1].w == 200 && cboxes[1].h == 180)
+    assert(cboxes[2].x == 10 && cboxes[2].y == 250 && cboxes[2].w == 620 && cboxes[2].h == 220)
+
+    // Deterministic solve_scroll + clamp_scroll_y replay vectors (4 items x 100px + 3x10px gap = 430px, inner_h=200px, max_scroll=230)
+    let scr_items = [
+        q7.QiosNode7(node_id: 201, kind: 1, text: "a", style_id: 1, layout_mode: q7.LAYOUT_SCROLL, base_w: 0, base_h: 100, flex_grow: 0, on_click_cb: 0, on_input_cb: 0),
+        q7.QiosNode7(node_id: 202, kind: 1, text: "b", style_id: 1, layout_mode: q7.LAYOUT_SCROLL, base_w: 0, base_h: 100, flex_grow: 0, on_click_cb: 0, on_input_cb: 0),
+        q7.QiosNode7(node_id: 203, kind: 1, text: "c", style_id: 1, layout_mode: q7.LAYOUT_SCROLL, base_w: 0, base_h: 100, flex_grow: 0, on_click_cb: 0, on_input_cb: 0),
+        q7.QiosNode7(node_id: 204, kind: 1, text: "d", style_id: 1, layout_mode: q7.LAYOUT_SCROLL, base_w: 0, base_h: 100, flex_grow: 0, on_click_cb: 0, on_input_cb: 0)
+    ]
+    assert(q7.clamp_scroll_y(-50, 430, 200) == 0)
+    assert(q7.clamp_scroll_y(120, 430, 200) == 120)
+    assert(q7.clamp_scroll_y(999, 430, 200) == 230)
+    let sb_top = q7.solve_scroll(0, 0, 320, 220, 10, 10, 10, -20, scr_items)
+    assert(list_length(sb_top) == 2 && sb_top[0].node_id == 201 && sb_top[0].y == 10 && sb_top[1].node_id == 202 && sb_top[1].y == 120)
+    let sb_mid = q7.solve_scroll(0, 0, 320, 220, 10, 10, 10, 50, scr_items)
+    assert(list_length(sb_mid) == 3 && sb_mid[0].node_id == 201 && sb_mid[0].y == -40 && sb_mid[1].node_id == 202 && sb_mid[1].y == 70 && sb_mid[2].node_id == 203 && sb_mid[2].y == 180)
+    let sb_end = q7.solve_scroll(0, 0, 320, 220, 10, 10, 10, 999, scr_items)
+    assert(list_length(sb_end) == 2 && sb_end[0].node_id == 203 && sb_end[0].y == 0 && sb_end[1].node_id == 204 && sb_end[1].y == 110)
+
     println("QIOS_V7_ABI_OK")
 }

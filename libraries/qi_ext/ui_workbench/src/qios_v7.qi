@@ -418,6 +418,102 @@ pub fun solve_flex_row(
     return out
 }
 
+// Deterministic Integer Flex-Column Solver (vertical mirror of solve_flex_row, zero float drift!)
+pub fun solve_flex_col(
+    vx: Int, vy: Int, vw: Int, vh: Int,
+    pad_x: Int, pad_y: Int, gap: Int,
+    children: List<QiosNode7>
+) -> List<LayoutBox> {
+    let n = list_length(children)
+    let out: List<LayoutBox> = []
+    if n == 0 { return out }
+    let inner_w = vw - pad_x * 2
+    let inner_h = vh - pad_y * 2
+    if inner_w < 0 { inner_w = 0 }
+    if inner_h < 0 { inner_h = 0 }
+
+    let total_base = 0
+    let total_grow = 0
+    let i = 0
+    while i < n {
+        total_base = total_base + children[i].base_h
+        total_grow = total_grow + children[i].flex_grow
+        i = i + 1
+    }
+    let total_gaps = if n > 1 { gap * (n - 1) } else { 0 }
+    let free_h = inner_h - total_base - total_gaps
+    if free_h < 0 { free_h = 0 }
+
+    let cur_y = vy + pad_y
+    let j = 0
+    while j < n {
+        let ch = children[j]
+        let extra = if total_grow > 0 && ch.flex_grow > 0 { (free_h * ch.flex_grow) / total_grow } else { 0 }
+        let ch_h = ch.base_h + extra
+        let cw = if ch.base_w > 0 && ch.base_w <= inner_w { ch.base_w } else { inner_w }
+        out = list_append(out, LayoutBox(node_id: ch.node_id, x: vx + pad_x, y: cur_y, w: cw, h: ch_h))
+        cur_y = cur_y + ch_h + gap
+        j = j + 1
+    }
+    return out
+}
+
+// Clamp vertical scroll offset strictly into [0, max(0, content_h - viewport_inner_h)].
+pub fun clamp_scroll_y(scroll_y: Int, content_h: Int, viewport_inner_h: Int) -> Int {
+    let eff_vh = if viewport_inner_h < 0 { 0 } else { viewport_inner_h }
+    let max_scroll = content_h - eff_vh
+    if max_scroll < 0 { max_scroll = 0 }
+    if scroll_y < 0 { return 0 }
+    if scroll_y > max_scroll { return max_scroll }
+    return scroll_y
+}
+
+// Deterministic Integer Virtualized Scroll Solver (vertical stack + clamped offset + viewport culling)
+// Coordinates are shifted by `-clamped_scroll_y`; pair with BIN_OP_CLIP_PUSH/CLIP_POP in rasterizer.
+pub fun solve_scroll(
+    vx: Int, vy: Int, vw: Int, vh: Int,
+    pad_x: Int, pad_y: Int, gap: Int,
+    scroll_y: Int,
+    children: List<QiosNode7>
+) -> List<LayoutBox> {
+    let n = list_length(children)
+    let out: List<LayoutBox> = []
+    if n == 0 { return out }
+    let inner_w = vw - pad_x * 2
+    let inner_h = vh - pad_y * 2
+    if inner_w < 0 { inner_w = 0 }
+    if inner_h <= 0 { return out }
+    let eff_gap = if gap < 0 { 0 } else { gap }
+
+    let content_h = 0
+    let i = 0
+    while i < n {
+        let bh = children[i].base_h
+        if bh > 0 { content_h = content_h + bh }
+        i = i + 1
+    }
+    if n > 1 { content_h = content_h + eff_gap * (n - 1) }
+
+    let sy = clamp_scroll_y(scroll_y, content_h, inner_h)
+    let clip_top = vy + pad_y
+    let clip_bot = clip_top + inner_h
+    let cur_y = clip_top
+    let j = 0
+    while j < n {
+        let ch = children[j]
+        let ch_h = if ch.base_h < 0 { 0 } else { ch.base_h }
+        let box_top = cur_y - sy
+        let box_bot = box_top + ch_h
+        if ch_h > 0 && box_bot > clip_top && box_top < clip_bot {
+            let cw = if ch.base_w > 0 && ch.base_w <= inner_w { ch.base_w } else { inner_w }
+            out = list_append(out, LayoutBox(node_id: ch.node_id, x: vx + pad_x, y: box_top, w: cw, h: ch_h))
+        }
+        cur_y = cur_y + ch_h + eff_gap
+        j = j + 1
+    }
+    return out
+}
+
 // Deterministic Integer N-Column Grid Solver (ideal for file managers, app launchers, media grids!)
 pub fun solve_grid(
     vx: Int, vy: Int, vw: Int,
