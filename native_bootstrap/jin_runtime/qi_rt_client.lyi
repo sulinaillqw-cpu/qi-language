@@ -70,6 +70,10 @@ import qmeta from "./qi_meta.lyi"
 #   [440] qi_runtime_rt_hz5_schema_op_raw
 #   [448..511] 4 x (data_addr, hdr_p) map for hz_buf / sch
 #   [512] map cursor
+#   [520] qi_runtime_rt_qicart_is_v4_raw
+#   [528] qi_runtime_rt_qicart_v4_verify_raw
+#   [536] qi_runtime_rt_qicart_v4_inspect_raw
+#   [544] qi_runtime_rt_qicart_v4_pack_raw
 
 export func CAP_BMI1() -> Int
     return 1
@@ -241,7 +245,11 @@ func ensure_rt_tbl() -> Int
     var f_hfz: Int = c_symbol(dh, "qi_runtime_rt_hz5_l2c_fuzzy_raw")
     var f_hid: Int = c_symbol(dh, "qi_runtime_rt_hz5_ident_dist_detail_raw")
     var f_hsc: Int = c_symbol(dh, "qi_runtime_rt_hz5_schema_op_raw")
-    if f_s256 == 0 or f_s512 == 0 or f_edv == 0 or f_edb == 0 or f_v3is == 0 or f_v3v == 0 or f_v3i == 0 or f_v3p == 0 or f_v2v == 0 or f_v2i == 0 or f_v2p == 0 or f_kg == 0 or f_sd == 0 or f_dex == 0 or f_djc == 0 or f_djf == 0 or f_dtl == 0 or f_dpg == 0 or f_dpa == 0 or f_mpb == 0 or f_dpv == 0 or f_mpv == 0 or f_ld == 0 or f_bf == 0 or f_ws == 0 or f_wcb == 0 or f_ffn == 0 or f_ep == 0 or f_ena == 0 or f_es == 0 or f_hpo == 0 or f_jc == 0 or f_jf == 0 or f_je == 0 or f_rp == 0 or f_hld == 0 or f_h3o == 0 or f_h3c == 0 or f_hcr == 0 or f_hsh == 0 or f_hen == 0 or f_hsw == 0 or f_hr5 == 0 or f_hcp == 0 or f_hwd == 0 or f_hgl == 0 or f_hfp == 0 or f_hsn == 0 or f_htd == 0 or f_hpi == 0 or f_hfz == 0 or f_hid == 0 or f_hsc == 0 then
+    var f_v4is: Int = c_symbol(dh, "qi_runtime_rt_qicart_is_v4_raw")
+    var f_v4v: Int = c_symbol(dh, "qi_runtime_rt_qicart_v4_verify_raw")
+    var f_v4i: Int = c_symbol(dh, "qi_runtime_rt_qicart_v4_inspect_raw")
+    var f_v4p: Int = c_symbol(dh, "qi_runtime_rt_qicart_v4_pack_raw")
+    if f_s256 == 0 or f_s512 == 0 or f_edv == 0 or f_edb == 0 or f_v3is == 0 or f_v3v == 0 or f_v3i == 0 or f_v3p == 0 or f_v2v == 0 or f_v2i == 0 or f_v2p == 0 or f_kg == 0 or f_sd == 0 or f_dex == 0 or f_djc == 0 or f_djf == 0 or f_dtl == 0 or f_dpg == 0 or f_dpa == 0 or f_mpb == 0 or f_dpv == 0 or f_mpv == 0 or f_ld == 0 or f_bf == 0 or f_ws == 0 or f_wcb == 0 or f_ffn == 0 or f_ep == 0 or f_ena == 0 or f_es == 0 or f_hpo == 0 or f_jc == 0 or f_jf == 0 or f_je == 0 or f_rp == 0 or f_hld == 0 or f_h3o == 0 or f_h3c == 0 or f_hcr == 0 or f_hsh == 0 or f_hen == 0 or f_hsw == 0 or f_hr5 == 0 or f_hcp == 0 or f_hwd == 0 or f_hgl == 0 or f_hfp == 0 or f_hsn == 0 or f_htd == 0 or f_hpi == 0 or f_hfz == 0 or f_hid == 0 or f_hsc == 0 or f_v4is == 0 or f_v4v == 0 or f_v4i == 0 or f_v4p == 0 then
         c_close(dh)
         return 0
     end
@@ -250,7 +258,7 @@ func ensure_rt_tbl() -> Int
         c_close(dh)
         return 0
     end
-    var tmp: Buffer = buffer_new(560)
+    var tmp: Buffer = buffer_new(576)
     store_int(tmp, 0, 1008)
     store_int(tmp, 8, 1008)
     store_int(tmp, 16, dh)
@@ -309,7 +317,11 @@ func ensure_rt_tbl() -> Int
     store_int(tmp, 440, f_hfz)
     store_int(tmp, 448, f_hid)
     store_int(tmp, 456, f_hsc)
-    var _cp: Int = fm.os_copy_buf_to_raw(raw, tmp, 0, 560)
+    store_int(tmp, 536, f_v4is)
+    store_int(tmp, 544, f_v4v)
+    store_int(tmp, 552, f_v4i)
+    store_int(tmp, 560, f_v4p)
+    var _cp: Int = fm.os_copy_buf_to_raw(raw, tmp, 0, 576)
     var prev: Int = 0
     unsafe do
         prev = raw_global_cas(qmeta.slot_rt_client_tbl(), 0, raw)
@@ -505,6 +517,115 @@ export func qicart_is_v3_buf(buf: Buffer, len: Int) -> Bool
     store_int(args, 0, c_buffer_address(buf))
     store_int(args, 8, len)
     return c_call(fn_p, "qqq", args) == 1
+end
+
+func build_policy_req_v4(buf: Buffer, buf_len: Int, pk_csv: Bytes, rev_csv: Bytes, min_seq: Int, min_rev_epoch: Int, allowed_cap_mask64: Int, enf_caps: Bool, max_art: Int, allow_self: Bool) -> Buffer
+    var pl: Int = byte_count(pk_csv)
+    var rl: Int = byte_count(rev_csv)
+    var req: Buffer = buffer_new(96 + pl + rl)
+    store_int(req, 0, c_buffer_address(buf))
+    store_int(req, 8, buf_len)
+    store_int(req, 16, min_seq)
+    store_int(req, 24, min_rev_epoch)
+    store_int(req, 32, allowed_cap_mask64)
+    if enf_caps then
+        store_int(req, 40, 1)
+    else
+        store_int(req, 40, 0)
+    end
+    store_int(req, 48, max_art)
+    if allow_self then
+        store_int(req, 56, 1)
+    else
+        store_int(req, 56, 0)
+    end
+    store_int(req, 64, pl)
+    store_int(req, 72, rl)
+    store_int(req, 80, 0)
+    store_int(req, 88, 0)
+    var p1: Int = copy_str_into(req, 96, pk_csv)
+    var _p2: Int = copy_str_into(req, p1, rev_csv)
+    return req
+end
+
+export func qicart_is_v4_buf(buf: Buffer, len: Int) -> Bool
+    var fn_p: Int = rt_fn(520)
+    if fn_p == 0 or len < 384 then
+        return false
+    end
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(buf))
+    store_int(args, 8, len)
+    return c_call(fn_p, "qqq", args) == 1
+end
+
+export func qicart_v4_verify_buf_policy(buf: Buffer, len: Int, pk_csv: Bytes, rev_csv: Bytes, min_seq: Int, min_rev_epoch: Int, allowed_cap_mask64: Int, enf_caps: Bool, max_art: Int, allow_self: Bool) -> Int
+    var fn_p: Int = rt_fn(528)
+    if fn_p == 0 then
+        return -1
+    end
+    var req: Buffer = build_policy_req_v4(buf, len, pk_csv, rev_csv, min_seq, min_rev_epoch, allowed_cap_mask64, enf_caps, max_art, allow_self)
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, buffer_len(req))
+    return c_call(fn_p, "qqq", args)
+end
+
+export func qicart_v4_inspect_json_policy(buf: Buffer, len: Int, pk_csv: Bytes, rev_csv: Bytes, min_seq: Int, min_rev_epoch: Int, allowed_cap_mask64: Int, enf_caps: Bool, allow_self: Bool) -> Bytes
+    var fn_p: Int = rt_fn(536)
+    if fn_p == 0 then
+        return "{\"ok\":false,\"schema_version\":4,\"message\":\"qi_runtime_jin unavailable\"}"
+    end
+    var req: Buffer = build_policy_req_v4(buf, len, pk_csv, rev_csv, min_seq, min_rev_epoch, allowed_cap_mask64, enf_caps, 33554432, allow_self)
+    var out: Buffer = buffer_new(4096)
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, buffer_len(req))
+    store_int(args, 16, c_buffer_address(out))
+    store_int(args, 24, 4096)
+    var n: Int = c_call(fn_p, "qqqqq", args)
+    if n <= 0 then
+        return "{\"ok\":false,\"schema_version\":4,\"message\":\"inspect failed\"}"
+    end
+    return buffer_bytes(out, 0, n)
+end
+
+export func qicart_v4_pack_into(id: Bytes, version: Bytes, version_seq: Int, entry_fn: Bytes, max_insts: Int, timeout_ms: Int, cap_mask64: Int, policy_ver: Int, revocation_epoch: Int, missing_value_policy: Int, art_buf: Buffer, art_len: Int, seed32: Buffer, seed_off: Int, out_buf: Buffer) -> Int
+    var fn_p: Int = rt_fn(544)
+    if fn_p == 0 then
+        return -1
+    end
+    var l_id: Int = byte_count(id)
+    var l_ver: Int = byte_count(version)
+    var l_ent: Int = byte_count(entry_fn)
+    var req: Buffer = buffer_new(128 + l_id + l_ver + l_ent)
+    store_int(req, 0, c_buffer_address(art_buf))
+    store_int(req, 8, art_len)
+    store_int(req, 16, version_seq)
+    store_int(req, 24, max_insts)
+    store_int(req, 32, timeout_ms)
+    store_int(req, 40, cap_mask64)
+    store_int(req, 48, policy_ver)
+    store_int(req, 56, revocation_epoch)
+    store_int(req, 64, missing_value_policy)
+    store_int(req, 72, l_id)
+    store_int(req, 80, l_ver)
+    store_int(req, 88, l_ent)
+    var si: Int = 0
+    while si < 32 do
+        buffer_set(req, 96 + si, buffer_get(seed32, seed_off + si))
+        si = si + 1
+    end
+    var pos: Int = 128
+    pos = copy_str_into(req, pos, id)
+    pos = copy_str_into(req, pos, version)
+    var _e: Int = copy_str_into(req, pos, entry_fn)
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, buffer_len(req))
+    store_int(args, 16, c_buffer_address(out_buf))
+    store_int(args, 24, buffer_len(out_buf))
+    return c_call(fn_p, "qqqqq", args)
 end
 
 export func qicart_v3_verify_buf_policy(buf: Buffer, len: Int, pk_csv: Bytes, rev_csv: Bytes, min_seq: Int, enf_perms: Bool, perms_csv: Bytes, max_art: Int, allow_self: Bool) -> Int

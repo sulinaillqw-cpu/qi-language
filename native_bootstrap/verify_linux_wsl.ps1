@@ -4,7 +4,7 @@
   Repeatable WSL2 Ubuntu x86_64 live verifier for `libqi_runtime_jin.so` & `qi-native-linux`.
   Checks:
     1. `ldd` dependencies strictly libc.so.6 (+ vdso/ld-linux)
-    2. `nm -D` preserves all 72 legacy exports + 51 new `qi_runtime_rt_*` exports (total 123)
+    2. `nm -D` preserves all 72 legacy exports + 55 new `qi_runtime_rt_*` exports (total 127)
     3. `qi-native-linux --version`
     4. Live `qi_linux_so_probe.lyi` C ABI (abi, caps, ed_tier, cancel, pod_layout 16->16, invoke1/2, live0=0, live1=0)
     5. Live `.qicart v3` cross-OS verify (packed on Windows, verified on Linux `qi-native-linux`)
@@ -98,8 +98,8 @@ LEGACY_CNT=`$(nm -D --defined-only '$wSo' | grep ' T ' | grep -vc ' qi_runtime_r
 RT_CNT=`$(nm -D --defined-only '$wSo' | grep ' T ' | grep -c ' qi_runtime_rt_')
 echo "EXPORTS=`$EXP_CNT LEGACY_EXPORTS=`$LEGACY_CNT RT_EXPORTS=`$RT_CNT"
 test "`$LEGACY_CNT" -eq 72
-test "`$RT_CNT" -eq 51
-test "`$EXP_CNT" -eq 123
+test "`$RT_CNT" -eq 55
+test "`$EXP_CNT" -eq 127
 cd '$wRoot'
 cp '$wSo' /tmp/qi_so_probe_lib.so
 cp '$wAotSo' /tmp/qic_v2_aot.so
@@ -164,7 +164,7 @@ echo "LINUX_JINPCC_BYTES=`$(wc -c < /tmp/qi_lin.jinpcc)"
     $rc = $LASTEXITCODE
     $out = ($lines | Out-String).Trim()
     Write-Host $out
-    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=123 LEGACY_EXPORTS=72 RT_EXPORTS=51' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]') {
+    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]') {
         throw "WSL2 Linux verification failed (rc=$rc)"
     }
     Write-Host "`nWSL2_LINUX_VERIFY_OK (bare-metal non-WSL Linux & ARM64 Linux remain unverified)"

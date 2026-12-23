@@ -13888,7 +13888,7 @@ fun bindgen_type_name(st: Comp, ty: Int) -> String {
 
 fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, caps_csv: String, caps_mask: Int, sig_status: String, key_id: String) -> String {
     let out = List<String>()
-    out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.2.3-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
+    out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.3.0-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
     out = list_append(out, escape_qi_str(art_sha))
     out = list_append(out, ",\"policy_version\":")
     out = list_append(out, if string_length(policy_ver) > 0 { escape_qi_str(policy_ver) } else { "\"\"" })

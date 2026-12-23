@@ -1,6 +1,6 @@
-/* Internal converged runtime C ABI declarations (51 qi_runtime_rt_* exports).
+/* Internal converged runtime C ABI declarations (55 qi_runtime_rt_* exports).
  * Auto-merged into native_bootstrap/out/qi_runtime_jin.h by build-native.ps1
- * alongside the 72 legacy declarations emitted by `lyi.exe library` (total: 123).
+ * alongside the 72 legacy declarations emitted by `lyi.exe library` (total: 127).
  */
 int64_t qi_runtime_rt_sha256_tier_raw(int64_t tier, int64_t src_ptr, int64_t src_len, int64_t out32_ptr);
 int64_t qi_runtime_rt_sha512_tier_raw(int64_t tier, int64_t src_ptr, int64_t src_len, int64_t out64_ptr);
@@ -53,3 +53,7 @@ int64_t qi_runtime_rt_hz5_parse_intent64_raw(int64_t req_ptr, int64_t req_len, i
 int64_t qi_runtime_rt_hz5_l2c_fuzzy_raw(int64_t req_ptr, int64_t req_len, int64_t out_ptr, int64_t out_cap, int64_t out_m32_ptr);
 int64_t qi_runtime_rt_hz5_ident_dist_detail_raw(int64_t req_ptr, int64_t req_len, int64_t out_reason_ptr);
 int64_t qi_runtime_rt_hz5_schema_op_raw(int64_t op, int64_t sch_p, int64_t p0, int64_t p1, int64_t out_ptr, int64_t out_cap);
+int64_t qi_runtime_rt_qicart_is_v4_raw(int64_t ptr, int64_t len);
+int64_t qi_runtime_rt_qicart_v4_verify_raw(int64_t req_ptr, int64_t req_len);
+int64_t qi_runtime_rt_qicart_v4_inspect_raw(int64_t req_ptr, int64_t req_len, int64_t out_ptr, int64_t out_cap);
+int64_t qi_runtime_rt_qicart_v4_pack_raw(int64_t req_ptr, int64_t req_len, int64_t out_ptr, int64_t out_cap);

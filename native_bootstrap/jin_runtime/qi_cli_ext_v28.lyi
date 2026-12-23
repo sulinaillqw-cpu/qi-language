@@ -369,11 +369,16 @@ export func cmd_cartridge_inspect(cpath: Bytes, as_json: Bool) -> Int
     var _r: Int = fm.mmap_read_into(mh, 0, buf, 0, sz)
     var _c: Int = fm.mmap_close(mh)
     var ij: Bytes = ""
-    var is_v3: Bool = rt.qicart_is_v3_buf(buf, sz)
-    if is_v3 then
-        ij = rt.qicart_v3_inspect_json_policy(buf, sz, "", "", 1, false, "", true)
+    var is_v4: Bool = rt.qicart_is_v4_buf(buf, sz)
+    var is_v3: Bool = (not is_v4) and rt.qicart_is_v3_buf(buf, sz)
+    if is_v4 then
+        ij = rt.qicart_v4_inspect_json_policy(buf, sz, "", "", 1, 0, 0, false, true)
     else
-        ij = rt.inspect_qicart_v2_json(buffer_bytes(buf, 0, sz))
+        if is_v3 then
+            ij = rt.qicart_v3_inspect_json_policy(buf, sz, "", "", 1, false, "", true)
+        else
+            ij = rt.inspect_qicart_v2_json(buffer_bytes(buf, 0, sz))
+        end
     end
     if not contains(ij, "\"ok\":true") then
         err_ln(ij)
@@ -382,15 +387,19 @@ export func cmd_cartridge_inspect(cpath: Bytes, as_json: Bool) -> Int
     if as_json then
         out_ln(ij)
     else
-        if is_v3 then
-            out_ln("QICART_V3_BINARY_INSPECT_OK (0% Rust, 0% JSON, Zero-Copy)")
+        if is_v4 then
+            out_ln("QICART_V4_BINARY_INSPECT_OK (0% Rust, 0% JSON, 64-bit cap_mask)")
         else
-            out_ln("QICART_V2_INSPECT_OK (0% Rust)")
+            if is_v3 then
+                out_ln("QICART_V3_BINARY_INSPECT_OK (0% Rust, 0% JSON, Zero-Copy)")
+            else
+                out_ln("QICART_V2_INSPECT_OK (0% Rust)")
+            end
         end
         out_ln(concat2("  id:             ", json_extract_str(ij, "id")))
         out_ln(concat2("  version:        ", json_extract_str(ij, "version")))
         out_ln(concat2("  entry_function: ", json_extract_str(ij, "entry_function")))
-        if not is_v3 then
+        if (not is_v3) and (not is_v4) then
             out_ln(concat2("  abi:            ", json_extract_str(ij, "abi")))
         end
         out_ln(concat2("  key_id:         ", json_extract_str(ij, "key_id")))

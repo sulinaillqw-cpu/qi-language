@@ -94,6 +94,116 @@ export func cmd_cartridge_inspect_cli(ac: Int) -> Int
     return ext.cmd_cartridge_inspect(fp_i, json_i)
 end
 
+func parse_cap_token_v4(tok: Bytes) -> Int
+    var n: Int = byte_count(tok)
+    if n == 0 then return 0 end
+    if bu.str_eq(tok, "pure") or bu.str_eq(tok, "none") then return 0 end
+    if bu.str_eq(tok, "read") or bu.str_eq(tok, "fs.read") then return 1 end
+    if bu.str_eq(tok, "write") or bu.str_eq(tok, "fs.write") then return 2 end
+    if bu.str_eq(tok, "net") or bu.str_eq(tok, "network") then return 4 end
+    if bu.str_eq(tok, "exec") or bu.str_eq(tok, "process") then return 8 end
+    if bu.str_eq(tok, "gpu") then return 16 end
+    if bu.str_eq(tok, "audio") then return 32 end
+    if bu.str_eq(tok, "model") then return 64 end
+    if n >= 3 and to_int(byte_at(tok, 0)) == 48 and (to_int(byte_at(tok, 1)) == 120 or to_int(byte_at(tok, 1)) == 88) then
+        var hv: Int = 0
+        var hi: Int = 2
+        while hi < n do
+            var hc: Int = to_int(byte_at(tok, hi))
+            var d: Int = -1
+            if hc >= 48 and hc <= 57 then d = hc - 48 end
+            if hc >= 65 and hc <= 70 then d = hc - 55 end
+            if hc >= 97 and hc <= 102 then d = hc - 87 end
+            if d < 0 then return -1 end
+            hv = hv * 16 + d
+            hi = hi + 1
+        end
+        return hv
+    end
+    var pv: Int = bu.parse_int_arg(tok, -1)
+    if pv < 0 then return -1 end
+    return pv
+end
+
+export func parse_cap_mask_csv_v4(s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    if n == 0 then return 0 end
+    var mask: Int = 0
+    var pos: Int = 0
+    while pos < n do
+        while pos < n and (to_int(byte_at(s, pos)) == 32 or to_int(byte_at(s, pos)) == 9 or to_int(byte_at(s, pos)) == 44) do
+            pos = pos + 1
+        end
+        var start: Int = pos
+        while pos < n and to_int(byte_at(s, pos)) != 44 do
+            pos = pos + 1
+        end
+        var end_p: Int = pos
+        while end_p > start and (to_int(byte_at(s, end_p - 1)) == 32 or to_int(byte_at(s, end_p - 1)) == 9) do
+            end_p = end_p - 1
+        end
+        if end_p > start then
+            var tb: Buffer = buffer_new(end_p - start + 1)
+            var ti: Int = 0
+            while ti < end_p - start do
+                buffer_set(tb, ti, byte_at(s, start + ti))
+                ti = ti + 1
+            end
+            var tv: Int = parse_cap_token_v4(buffer_bytes(tb, 0, end_p - start))
+            if tv < 0 then return -1 end
+            mask = bit_or(mask, tv)
+        end
+    end
+    return mask
+end
+
+func trim_ascii_tail(s: Bytes) -> Bytes
+    var n: Int = byte_count(s)
+    while n > 0 and (to_int(byte_at(s, n - 1)) == 10 or to_int(byte_at(s, n - 1)) == 13 or to_int(byte_at(s, n - 1)) == 32) do
+        n = n - 1
+    end
+    if n == byte_count(s) then return s end
+    var b: Buffer = buffer_new(n + 1)
+    var i: Int = 0
+    while i < n do
+        buffer_set(b, i, byte_at(s, i))
+        i = i + 1
+    end
+    return buffer_bytes(b, 0, n)
+end
+
+export func cmd_cartridge_sign_and_write_v4(
+    c_id: Bytes, c_ver: Bytes, c_seq: Int, c_entry: Bytes, c_max_i: Int, c_tms: Int,
+    c_cap_mask: Int, c_pol_ver: Int, c_rev_epoch: Int, c_mvp: Int,
+    art_buf: Buffer, art_len: Int, c_key: Bytes, c_out: Bytes, c_json: Bool
+) -> Int
+    var key_hex: Bytes = c_key
+    if fs.fs_exists(c_key) then
+        key_hex = read_bytes_c(c_key)
+    end
+    var seed32_v4: Buffer = buffer_new(32)
+    if not rt.parse_signing_seed_hex(key_hex, seed32_v4, 0) then
+        bu.err_ln("ERR: invalid Ed25519 signing key for .qicart v4")
+        return 4
+    end
+    var v4_buf: Buffer = buffer_new(384 + art_len + 64)
+    var v4_len: Int = rt.qicart_v4_pack_into(c_id, c_ver, c_seq, c_entry, c_max_i, c_tms, c_cap_mask, c_pol_ver, c_rev_epoch, c_mvp, art_buf, art_len, seed32_v4, 0, v4_buf)
+    if v4_len <= 0 then
+        bu.err_ln(bu.concat2("ERR: failed to sign/verify .qicart v4 binary container rc=", int_bytes(v4_len)))
+        return 4
+    end
+    if fm.write_file_overwrite(c_out, buffer_bytes(v4_buf, 0, v4_len)) != 0 then
+        bu.err_ln("ERR: failed to write .qicart v4 output")
+        return 4
+    end
+    if c_json then
+        bu.out_ln(rt.qicart_v4_inspect_json_policy(v4_buf, v4_len, "", "", c_seq, c_rev_epoch, c_cap_mask, true, true))
+    else
+        bu.out_ln(bu.concat3("CART_V4_PACK_OK out=", c_out, bu.concat3(" id=", c_id, bu.concat3(" version=", c_ver, bu.concat3(" bytes=", int_bytes(v4_len), bu.concat2(" cap_mask=", int_bytes(c_cap_mask)))))))
+    end
+    return 0
+end
+
 export func cmd_cartridge_sign_and_write(
     c_id: Bytes, c_name: Bytes, c_author: Bytes, c_ver: Bytes, c_seq: Int,
     c_dom: Bytes, c_desc: Bytes, c_tags: Bytes, c_perms: Bytes,
@@ -152,6 +262,9 @@ export func cmd_cartridge_verify_cli(ac: Int) -> Int
     var pk_arg: Bytes = ""
     var revoked_arg: Bytes = ""
     var perms_arg: Bytes = ""
+    var allow_caps_arg: Bytes = ""
+    var has_caps_arg: Bool = false
+    var min_rev_epoch: Int = 0
     var mseq: Int = 1
     var json_v: Bool = false
     var vi: Int = 2
@@ -177,24 +290,35 @@ export func cmd_cartridge_verify_cli(ac: Int) -> Int
                         end
                         vi = vi + 2
                     else
-                        if bu.str_eq(a, "--min-version-seq") and vi + 1 < ac then
-                            mseq = bu.parse_int_arg(get_arg_c(vi + 1), 1)
+                        if (bu.str_eq(a, "--allow-caps") or bu.str_eq(a, "--allow-cap-mask")) and vi + 1 < ac then
+                            allow_caps_arg = get_arg_c(vi + 1)
+                            has_caps_arg = true
                             vi = vi + 2
                         else
-                            if bu.str_eq(a, "--json") then
-                                json_v = true
-                                vi = vi + 1
+                            if bu.str_eq(a, "--min-revocation-epoch") and vi + 1 < ac then
+                                min_rev_epoch = bu.parse_int_arg(get_arg_c(vi + 1), 0)
+                                vi = vi + 2
                             else
-                                if byte_count(cpath) == 0 then
-                                    cpath = a
+                                if bu.str_eq(a, "--min-version-seq") and vi + 1 < ac then
+                                    mseq = bu.parse_int_arg(get_arg_c(vi + 1), 1)
+                                    vi = vi + 2
                                 else
-                                    if byte_count(pk_arg) == 0 then
-                                        pk_arg = a
+                                    if bu.str_eq(a, "--json") then
+                                        json_v = true
+                                        vi = vi + 1
                                     else
-                                        mseq = bu.parse_int_arg(a, 1)
+                                        if byte_count(cpath) == 0 then
+                                            cpath = a
+                                        else
+                                            if byte_count(pk_arg) == 0 then
+                                                pk_arg = a
+                                            else
+                                                mseq = bu.parse_int_arg(a, 1)
+                                            end
+                                        end
+                                        vi = vi + 1
                                     end
                                 end
-                                vi = vi + 1
                             end
                         end
                     end
@@ -215,6 +339,39 @@ export func cmd_cartridge_verify_cli(ac: Int) -> Int
         pk_hex = read_bytes_c(pk_arg)
     end
     var enf_p_c: Bool = byte_count(perms_arg) > 0
+    if rt.qicart_is_v4_buf(cb_c, clen_c) then
+        var pk_clean4: Bytes = trim_ascii_tail(pk_hex)
+        var enf_caps4: Bool = has_caps_arg or enf_p_c
+        var allow_mask4: Int = 0
+        if has_caps_arg then
+            allow_mask4 = parse_cap_mask_csv_v4(allow_caps_arg)
+        else
+            if enf_p_c then
+                allow_mask4 = parse_cap_mask_csv_v4(perms_arg)
+            end
+        end
+        if enf_caps4 and allow_mask4 < 0 then
+            bu.err_ln("ERR: invalid capability mask/name in --allow-caps / --allow-permission")
+            return 1
+        end
+        var vrc4: Int = rt.qicart_v4_verify_buf_policy(cb_c, clen_c, pk_clean4, revoked_arg, mseq, min_rev_epoch, allow_mask4, enf_caps4, 33554432, false)
+        if vrc4 != 0 then
+            if json_v then
+                bu.out_ln(bu.concat3("{\"ok\":false,\"schema_version\":4,\"rc\":", int_bytes(vrc4), "}"))
+            else
+                bu.err_ln(bu.concat2("CART_V4_VERIFY_FAILED rc=", int_bytes(vrc4)))
+            end
+            return 1
+        end
+        if json_v then
+            bu.out_ln(rt.qicart_v4_inspect_json_policy(cb_c, clen_c, pk_clean4, revoked_arg, mseq, min_rev_epoch, allow_mask4, enf_caps4, false))
+        else
+            bu.out_kv("CART_V4_OK verified=1 cap_mask=", load_int(cb_c, 240))
+            bu.out_kv(" version_seq=", load_int(cb_c, 16))
+            bu.out_kvl(" artifact_bytes=", load_int(cb_c, 24))
+        end
+        return 0
+    end
     if rt.qicart_is_v3_buf(cb_c, clen_c) then
         var pk_len_t: Int = byte_count(pk_hex)
         while pk_len_t > 0 and (to_int(byte_at(pk_hex, pk_len_t - 1)) == 10 or to_int(byte_at(pk_hex, pk_len_t - 1)) == 13 or to_int(byte_at(pk_hex, pk_len_t - 1)) == 32) do

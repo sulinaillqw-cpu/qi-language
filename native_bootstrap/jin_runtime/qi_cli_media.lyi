@@ -1,0 +1,137 @@
+module qi_cli_media version 1
+
+# =============================================================================
+# qi_cli_media.lyi — Native-first media CLI (`qi-native media inspect|verify <file>`)
+# Priority 1: 无相 (`WXLYR1`, `WXPRG1`, `WXV1`) & 无影 (`WYF1`, `WYF2`) with
+#             fail-closed CRC-32C + SHA-256 verification (`rc=6` on tamper).
+# Priority 2: External interop (`PNG_INTEROP`, `MP4_INTEROP`).
+# Uses 0-FFI / 0-unsafe pure-Jin `std/jin_native_media.lyi` (zero `std/qi_*`).
+# =============================================================================
+
+import bu from "./qi_bytes_util.lyi"
+import fm from "std/file_mmap.lyi"
+import nm from "std/jin_native_media.lyi"
+
+func get_arg_m(idx: Int) -> Bytes
+    var buf: Buffer = buffer_new(4096)
+    var n: Int = arg(idx, buf)
+    if n < 0 then
+        return ""
+    end
+    return buffer_bytes(buf, 0, n)
+end
+
+export func cmd_media_dispatch(ac: Int) -> Int
+    if ac < 3 then
+        bu.err_ln("Usage: qi-native media <inspect|verify> <file>")
+        return 2
+    end
+    var sub: Bytes = get_arg_m(1)
+    var path: Bytes = get_arg_m(2)
+    var verify_only: Bool = false
+    if bu.str_eq(sub, "verify") then
+        verify_only = true
+    else
+        if not bu.str_eq(sub, "inspect") and not bu.str_eq(sub, "info") then
+            bu.err_ln("Usage: qi-native media <inspect|verify> <file>")
+            return 2
+        end
+    end
+    var mm: Buffer = fm.mmap_open_ro(path)
+    if not fm.mmap_ok(mm) then
+        bu.err_ln(bu.concat2("ERR: cannot open media file: ", path))
+        return 1
+    end
+    var fsz: Int = fm.mmap_size(mm)
+    if fsz <= 0 or fsz > 268435456 then
+        var _c0: Int = fm.mmap_close(mm)
+        bu.err_ln("ERR: media file empty or exceeds 256 MiB")
+        return 1
+    end
+    var raw: Buffer = buffer_new(fsz + 16)
+    var rrc: Int = fm.mmap_read_into(mm, 0, raw, 0, fsz)
+    var _c1: Int = fm.mmap_close(mm)
+    if rrc != 0 then
+        bu.err_ln("ERR: failed reading media file")
+        return 1
+    end
+    var fid: Int = nm.native_media_sniff(raw, fsz)
+    if fid == nm.FMT_WXLYR1() then
+        var m40: Buffer = buffer_new(40)
+        var rc1: Int = nm.wxlyr_verify(raw, fsz, m40)
+        if rc1 != 0 then
+            bu.err_ln(bu.concat2("TAMPER_OR_CORRUPT fmt=WXLYR1 rc=", int_bytes(rc1)))
+            return 6
+        end
+        bu.out_kv("NATIVE_OK fmt=WXLYR1 bytes=", fsz)
+        bu.out_kv(" width=", load_int(m40, 8))
+        bu.out_kv(" height=", load_int(m40, 16))
+        bu.out_kv(" kind=", load_int(m40, 24))
+        bu.out_kv(" pixel_bytes=", load_int(m40, 32))
+        bu.out_ln(" crc_sha=OK")
+        return 0
+    end
+    if fid == nm.FMT_WXPRG1() then
+        var m48: Buffer = buffer_new(48)
+        var rc2: Int = nm.wxprog_verify(raw, fsz, m48)
+        if rc2 != 0 then
+            bu.err_ln(bu.concat2("TAMPER_OR_CORRUPT fmt=WXPRG1 rc=", int_bytes(rc2)))
+            return 6
+        end
+        bu.out_kv("NATIVE_OK fmt=WXPRG1 bytes=", fsz)
+        bu.out_kv(" width=", load_int(m48, 8))
+        bu.out_kv(" height=", load_int(m48, 16))
+        bu.out_kv(" ops=", load_int(m48, 24))
+        bu.out_kv(" str_len=", load_int(m48, 32))
+        bu.out_kv(" flags=", load_int(m48, 40))
+        bu.out_ln(" crc_sha=OK")
+        return 0
+    end
+    if fid == nm.FMT_WXV1() then
+        var m96: Buffer = buffer_new(96)
+        var rc3: Int = nm.wxv_verify(raw, fsz, m96)
+        if rc3 != 0 then
+            bu.err_ln(bu.concat2("TAMPER_OR_CORRUPT fmt=WXV1 rc=", int_bytes(rc3)))
+            return 6
+        end
+        bu.out_kv("NATIVE_OK fmt=WXV1 bytes=", fsz)
+        bu.out_kv(" mode=", load_int(m96, 8))
+        bu.out_kv(" width=", load_int(m96, 24))
+        bu.out_kv(" height=", load_int(m96, 32))
+        bu.out_kv(" prog_len=", load_int(m96, 72))
+        bu.out_kv(" sp_len=", load_int(m96, 80))
+        bu.out_kv(" vis_len=", load_int(m96, 88))
+        bu.out_ln(" crc_sha=OK")
+        return 0
+    end
+    if fid == nm.FMT_WYF1() or fid == nm.FMT_WYF2() then
+        var m64: Buffer = buffer_new(64)
+        var rc4: Int = nm.wyfilm_verify(raw, fsz, m64)
+        if rc4 != 0 then
+            bu.err_ln(bu.concat3("TAMPER_OR_CORRUPT fmt=", nm.fmt_name(fid), bu.concat2(" rc=", int_bytes(rc4))))
+            return 6
+        end
+        bu.out_s(bu.concat2("NATIVE_OK fmt=", nm.fmt_name(fid)))
+        bu.out_kv(" bytes=", fsz)
+        bu.out_kv(" ver=", load_int(m64, 0))
+        bu.out_kv(" dur_ms=", load_int(m64, 8))
+        bu.out_kv(" fps=", load_int(m64, 16))
+        bu.out_kv(" nodes=", load_int(m64, 24))
+        bu.out_kv(" events=", load_int(m64, 32))
+        bu.out_kv(" ckpts=", load_int(m64, 40))
+        bu.out_kv(" raw_bytes=", load_int(m64, 48))
+        bu.out_ln(" crc_sha=OK")
+        return 0
+    end
+    if fid == nm.FMT_INTEROP_PNG() or fid == nm.FMT_INTEROP_MP4() then
+        if verify_only then
+            bu.err_ln(bu.concat3("INTEROP_UNVERIFIED fmt=", nm.fmt_name(fid), " (no native CRC-32C/SHA-256 envelope)"))
+            return 3
+        end
+        bu.out_kv(bu.concat3("INTEROP_INFO fmt=", nm.fmt_name(fid), " bytes="), fsz)
+        bu.out_ln("")
+        return 0
+    end
+    bu.err_ln(bu.concat2("UNKNOWN_MEDIA bytes=", int_bytes(fsz)))
+    return 4
+end

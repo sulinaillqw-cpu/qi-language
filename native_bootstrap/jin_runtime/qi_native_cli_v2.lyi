@@ -34,6 +34,7 @@ import qjqc from "./qi_cli_jqc1.lyi"
 import qh5 from "./qi_cli_hanzi5.lyi"
 import qhz from "./qi_cli_hzdoc.lyi"
 import qcart from "./qi_cli_cartridge.lyi"
+import qmed from "./qi_cli_media.lyi"
 
 extern "C.borrow" func w32_create_thread(lib: Int, sa: CPtr, stack_sz: CInt64, start_fn: CPtr, param: CPtr, flags: CUInt32, tid_out: CMutPtr) -> CInt64 "CreateThread"
 extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
@@ -6763,6 +6764,10 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
         var c_key: Bytes = ""
         var c_out: Bytes = ""
         var c_fmt: Bytes = "v2"
+        var c_cap_mask_s: Bytes = ""
+        var c_pol_ver: Int = 1
+        var c_rev_ep: Int = 0
+        var c_mvp: Int = 0
         var c_force: Bool = false
         var c_json: Bool = false
         var pi: Int = 2
@@ -6840,15 +6845,35 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                                                                                     c_fmt = get_arg(pi + 1)
                                                                                     pi = pi + 2
                                                                                 else
-                                                                                    if str_eq(a, "--force") then
-                                                                                        c_force = true
-                                                                                        pi = pi + 1
+                                                                                    if str_eq(a, "--cap-mask") and pi + 1 < ac then
+                                                                                        c_cap_mask_s = get_arg(pi + 1)
+                                                                                        pi = pi + 2
                                                                                     else
-                                                                                        if str_eq(a, "--json") then
-                                                                                            c_json = true
-                                                                                            pi = pi + 1
+                                                                                        if str_eq(a, "--policy-ver") and pi + 1 < ac then
+                                                                                            c_pol_ver = parse_int_arg(get_arg(pi + 1), 1)
+                                                                                            pi = pi + 2
                                                                                         else
-                                                                                            pi = pi + 1
+                                                                                            if str_eq(a, "--revocation-epoch") and pi + 1 < ac then
+                                                                                                c_rev_ep = parse_int_arg(get_arg(pi + 1), 0)
+                                                                                                pi = pi + 2
+                                                                                            else
+                                                                                                if str_eq(a, "--missing-value-policy") and pi + 1 < ac then
+                                                                                                    c_mvp = parse_int_arg(get_arg(pi + 1), 0)
+                                                                                                    pi = pi + 2
+                                                                                                else
+                                                                                                    if str_eq(a, "--force") then
+                                                                                                        c_force = true
+                                                                                                        pi = pi + 1
+                                                                                                    else
+                                                                                                        if str_eq(a, "--json") then
+                                                                                                            c_json = true
+                                                                                                            pi = pi + 1
+                                                                                                        else
+                                                                                                            pi = pi + 1
+                                                                                                        end
+                                                                                                    end
+                                                                                                end
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
@@ -6901,6 +6926,18 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
         if art_len <= 0 then
             err_ln("ERR: missing or failed --source / --artifact")
             return 3
+        end
+        if str_eq(c_fmt, "v4") then
+            var cap_src4: Bytes = c_cap_mask_s
+            if byte_count(cap_src4) == 0 then
+                cap_src4 = c_perms
+            end
+            var cap_m4: Int = qcart.parse_cap_mask_csv_v4(cap_src4)
+            if cap_m4 < 0 then
+                err_ln("ERR: invalid --cap-mask / --permissions for .qicart v4")
+                return 4
+            end
+            return qcart.cmd_cartridge_sign_and_write_v4(c_id, c_ver, c_seq, c_entry, c_max_i, c_tms, cap_m4, c_pol_ver, c_rev_ep, c_mvp, art_buf, art_len, c_key, c_out, c_json)
         end
         return qcart.cmd_cartridge_sign_and_write(c_id, c_name, c_author, c_ver, c_seq, c_dom, c_desc, c_tags, c_perms, c_entry, c_max_i, c_tms, c_abi, art_buf, art_len, c_key, c_out, c_fmt, c_json)
     end
@@ -8029,6 +8066,9 @@ func main() -> Int
     end
     if str_eq(cmd, "cartridge") then
         return cmd_cartridge_dispatch(ac)
+    end
+    if str_eq(cmd, "media") then
+        return qmed.cmd_media_dispatch(ac)
     end
     err_ln(concat2("ERR: unknown command or missing arguments: ", cmd))
     return 1

@@ -5415,6 +5415,148 @@ export unsafe func qi_runtime_rt_qicart_v3_pack_raw(req_ptr: Int, req_len: Int, 
     return v3_len
 end
 
+export unsafe func qi_runtime_rt_qicart_is_v4_raw(ptr: Int, len: Int) -> Int
+    if ptr == 0 or len < 384 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var hdr: Buffer = buffer_new(384)
+    copy_raw_to_buf_fast(st, hdr, ptr, 384)
+    if qc.qicart_is_v4_buf(hdr, 384) then
+        return 1
+    end
+    return 0
+end
+
+# QICART4 Policy descriptor (96B + strings):
+#   [0] buf_ptr, [8] buf_len, [16] min_seq, [24] min_rev_epoch,
+#   [32] allowed_cap_mask64, [40] enforce_caps, [48] max_art, [56] allow_self,
+#   [64] pk_len, [72] rev_len, [80] reserved, [88] reserved, [96..] pk | rev
+export unsafe func qi_runtime_rt_qicart_v4_verify_raw(req_ptr: Int, req_len: Int) -> Int
+    if req_ptr == 0 or req_len < 96 or req_len > 1048576 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(req_len)
+    copy_raw_to_buf_fast(st, req, req_ptr, req_len)
+    var buf_ptr: Int = load_int(req, 0)
+    var buf_len: Int = load_int(req, 8)
+    var min_seq: Int = load_int(req, 16)
+    var min_rev: Int = load_int(req, 24)
+    var allow_caps: Int = load_int(req, 32)
+    var enf_caps: Bool = load_int(req, 40) != 0
+    var max_art: Int = load_int(req, 48)
+    var allow_s: Bool = load_int(req, 56) != 0
+    var pk_len: Int = load_int(req, 64)
+    var rev_len: Int = load_int(req, 72)
+    if buf_ptr == 0 or buf_len <= 0 or buf_len > 67108864 then
+        return 1
+    end
+    if pk_len < 0 or rev_len < 0 or 96 + pk_len + rev_len > req_len then
+        return -1
+    end
+    var cb: Buffer = buffer_new(buf_len + 16)
+    copy_raw_to_buf_fast(st, cb, buf_ptr, buf_len)
+    var pk_s: Bytes = rt_read_slice_bytes(req, 96, pk_len)
+    var rev_s: Bytes = rt_read_slice_bytes(req, 96 + pk_len, rev_len)
+    return qc.qicart_v4_verify_buf_policy(cb, buf_len, pk_s, rev_s, min_seq, min_rev, allow_caps, enf_caps, max_art, allow_s)
+end
+
+export unsafe func qi_runtime_rt_qicart_v4_inspect_raw(req_ptr: Int, req_len: Int, out_ptr: Int, out_cap: Int) -> Int
+    if req_ptr == 0 or req_len < 96 or req_len > 1048576 or out_ptr == 0 or out_cap <= 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(req_len)
+    copy_raw_to_buf_fast(st, req, req_ptr, req_len)
+    var buf_ptr: Int = load_int(req, 0)
+    var buf_len: Int = load_int(req, 8)
+    var min_seq: Int = load_int(req, 16)
+    var min_rev: Int = load_int(req, 24)
+    var allow_caps: Int = load_int(req, 32)
+    var enf_caps: Bool = load_int(req, 40) != 0
+    var allow_s: Bool = load_int(req, 56) != 0
+    var pk_len: Int = load_int(req, 64)
+    var rev_len: Int = load_int(req, 72)
+    if buf_ptr == 0 or buf_len <= 0 or buf_len > 67108864 then
+        return -1
+    end
+    if pk_len < 0 or rev_len < 0 or 96 + pk_len + rev_len > req_len then
+        return -1
+    end
+    var cb: Buffer = buffer_new(buf_len + 16)
+    copy_raw_to_buf_fast(st, cb, buf_ptr, buf_len)
+    var pk_s: Bytes = rt_read_slice_bytes(req, 96, pk_len)
+    var rev_s: Bytes = rt_read_slice_bytes(req, 96 + pk_len, rev_len)
+    var js: Bytes = qc.qicart_v4_inspect_json_policy(cb, buf_len, pk_s, rev_s, min_seq, min_rev, allow_caps, enf_caps, allow_s)
+    return rt_write_bytes_out(st, js, out_ptr, out_cap)
+end
+
+# Pack v4 descriptor (128B + strings):
+#   [0] art_ptr, [8] art_len, [16] version_seq, [24] max_insts, [32] timeout_ms,
+#   [40] cap_mask64, [48] policy_ver, [56] revocation_epoch, [64] missing_value_policy,
+#   [72] id_len, [80] ver_len, [88] entry_len, [96..127] seed32, [128..] id | ver | entry
+export unsafe func qi_runtime_rt_qicart_v4_pack_raw(req_ptr: Int, req_len: Int, out_ptr: Int, out_cap: Int) -> Int
+    if req_ptr == 0 or req_len < 128 or req_len > 1048576 or out_ptr == 0 or out_cap <= 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(req_len)
+    copy_raw_to_buf_fast(st, req, req_ptr, req_len)
+    var art_ptr: Int = load_int(req, 0)
+    var art_len: Int = load_int(req, 8)
+    var seq: Int = load_int(req, 16)
+    var max_i: Int = load_int(req, 24)
+    var tms: Int = load_int(req, 32)
+    var cap_m: Int = load_int(req, 40)
+    var pol_v: Int = load_int(req, 48)
+    var rev_e: Int = load_int(req, 56)
+    var mvp: Int = load_int(req, 64)
+    var id_len: Int = load_int(req, 72)
+    var ver_len: Int = load_int(req, 80)
+    var ent_len: Int = load_int(req, 88)
+    if art_ptr == 0 or art_len <= 0 or art_len > 33554432 then
+        return -1
+    end
+    if id_len < 0 or ver_len < 0 or ent_len < 0 or 128 + id_len + ver_len + ent_len > req_len then
+        return -1
+    end
+    if out_cap < 384 + art_len then
+        return -2
+    end
+    var art_buf: Buffer = buffer_new(art_len)
+    copy_raw_to_buf_fast(st, art_buf, art_ptr, art_len)
+    var id_s: Bytes = rt_read_slice_bytes(req, 128, id_len)
+    var ver_s: Bytes = rt_read_slice_bytes(req, 128 + id_len, ver_len)
+    var ent_s: Bytes = rt_read_slice_bytes(req, 128 + id_len + ver_len, ent_len)
+    var v4_buf: Buffer = buffer_new(384 + art_len + 64)
+    var v4_len: Int = qc.qicart_v4_pack_into(id_s, ver_s, seq, ent_s, max_i, tms, cap_m, pol_v, rev_e, mvp, art_buf, art_len, req, 96, v4_buf)
+    if v4_len <= 0 then
+        return v4_len
+    end
+    if v4_len > out_cap then
+        return -2
+    end
+    copy_buf_to_raw_fast(st, out_ptr, v4_buf, v4_len)
+    return v4_len
+end
+
 # Uses same 72B+ policy descriptor as qi_runtime_rt_qicart_v3_verify_raw.
 export unsafe func qi_runtime_rt_qicart_v2_verify_raw(req_ptr: Int, req_len: Int, out_seq_ptr: Int, out_artlen_ptr: Int) -> Int
     if req_ptr == 0 or req_len < 72 or req_len > 1048576 then
