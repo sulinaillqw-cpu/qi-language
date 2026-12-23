@@ -1,0 +1,368 @@
+module qi_ext.hanzi5.human_world_grounding
+
+// =============================================================================
+// human_world_grounding.qi — HZ55「以人为中心·图-知-景」日常物理世界语义契约
+//
+// 严格铁律：
+//   • 零污染既有 103,575 字 HZ54-Turbo v5 SWAR 热列（独立侧表 data/human_world_entities_hz5p.tsv）
+//   • 0% Rust / 0% Python / 确定性纯整数 + @layout(c) 定宽契约（兼容 AVX-512F DLUT1 + .jinpcc）
+//   • 覆盖 12 大日常类别 × 72 个以人为中心物理实体 × 五大维度：
+//       1) 物理属性（质量档/刚度/导热/导电/脆性/摩擦/相态/温度档）
+//       2) 人体感知（视觉反光透明/听觉尖锐沉闷/触觉冷热锐滑/痛感刺激）
+//       3) 典型物理场景（厨房沸水/浴室湿滑/雨夜路面/强光室内/高处边缘/窄通道等）
+//       4) 物理因果链（实体 + 环境 → 物理现象 → 人体风险 → 安全动作）
+//       5) 可操作性与人类关系（可抓握/可推动/可支撑/须隔离/适度远离）
+//   • 替代旧字符串占位 "ONLINE_BRIDGE=wave_tool.VisualGroundingFrame"
+// =============================================================================
+
+// 环境掩码 env_mask
+pub const ENV_HEAT_BOILING: Int = 1
+pub const ENV_WET_STEAM: Int = 2
+pub const ENV_SLIPPERY_ICE: Int = 4
+pub const ENV_DARK_GLARE: Int = 8
+pub const ENV_ELEVATED_EDGE: Int = 16
+pub const ENV_SHARP_PRESSURE: Int = 32
+pub const ENV_ELECTRICAL_LIVE: Int = 64
+pub const ENV_FRAGILE_STRESS: Int = 128
+pub const ENV_RAIN_NIGHT: Int = 256
+pub const ENV_NARROW_PASSAGE: Int = 512
+pub const ENV_FLAMMABLE_GAS: Int = 1024
+
+// 材质位掩码 material_flags
+pub const MAT_GLASS_BRITTLE: Int = 1
+pub const MAT_CONDUCTIVE_METAL: Int = 2
+pub const MAT_LIQUID_FLOW: Int = 4
+pub const MAT_THERMAL_COND: Int = 8
+pub const MAT_FLEX_FABRIC: Int = 16
+pub const MAT_SHARP_EDGE: Int = 32
+pub const MAT_HOT_SOURCE: Int = 64
+pub const MAT_ELECTRONIC: Int = 128
+
+// 物理定律域 law_domain
+pub const LAW_UNKNOWN: Int = 0
+pub const LAW_THERMODYNAMICS: Int = 1
+pub const LAW_MECHANICS_FALL: Int = 2
+pub const LAW_FRICTION_SLIP: Int = 3
+pub const LAW_ELECTRICAL: Int = 4
+pub const LAW_FRACTURE_SHARP: Int = 5
+pub const LAW_OPTICS_GLARE: Int = 6
+pub const LAW_CHEMICAL_GAS: Int = 7
+pub const LAW_SAFE_AFFORDANCE: Int = 8
+
+// 主要因果现象码 phenomenon_code
+pub const PHEN_THERMAL_SHOCK_SCALD: Int = 1001
+pub const PHEN_BOILING_STEAM_BURN: Int = 1002
+pub const PHEN_WET_SLIP_FALL: Int = 1003
+pub const PHEN_ELEC_LEAK_SHOCK: Int = 1004
+pub const PHEN_HEIGHT_FALL_IMPACT: Int = 1005
+pub const PHEN_SHARP_LACERATION: Int = 1006
+pub const PHEN_THERMAL_CONTACT_BURN: Int = 1007
+pub const PHEN_GLARE_VISIBILITY_LOSS: Int = 1008
+pub const PHEN_RAIN_HYDROPLANE: Int = 1009
+pub const PHEN_PRESSURE_PINCH_NARROW: Int = 1010
+pub const PHEN_GAS_FLAME_IGNITION: Int = 1011
+pub const PHEN_FROST_COLD_BURN: Int = 1012
+pub const PHEN_CRUSH_TIPPING: Int = 1013
+pub const PHEN_GRASP_SAFE: Int = 1020
+pub const PHEN_ABSTAIN_UNKNOWN: Int = 1099
+
+// 人体感知警示位 sensory_alert_mask
+pub const SENS_VISUAL_GLARE_TRANS: Int = 1
+pub const SENS_AUDITORY_SHARP_HISS: Int = 2
+pub const SENS_TACTILE_HOT_COLD: Int = 4
+pub const SENS_TACTILE_SHARP_SLIP: Int = 8
+pub const SENS_PAIN_SCALD_SHOCK: Int = 16
+pub const SENS_LOW_CONF_UNCERTAIN: Int = 32
+
+// 推荐安全动作码 action_code
+pub const ACT_INSULATED_HOLD_POUR_SLOW: Int = 2000
+pub const ACT_STEP_BACK_KEEP_DIST: Int = 2001
+pub const ACT_CUT_POWER_DRY_HANDS: Int = 2002
+pub const ACT_SLOW_HOLD_RAIL_NONSLIP: Int = 2003
+pub const ACT_SHIELD_GLARE_REDUCE_SPEED: Int = 2004
+pub const ACT_VENTILATE_NO_SPARK: Int = 2005
+pub const ACT_PROTECT_HAND_SWEEP_CAREFUL: Int = 2006
+pub const ACT_ANCHOR_CLEAR_PATH: Int = 2007
+pub const ACT_ALLOW_NORMAL_USE: Int = 2008
+pub const ACT_VERIFY_UNKNOWN_STOP: Int = 2009
+
+// 可操作性与人类关系位 affordance_mask
+pub const AFF_GRASPABLE: Int = 1
+pub const AFF_PUSHABLE: Int = 2
+pub const AFF_SUPPORTIVE: Int = 4
+pub const AFF_ISOLATE_REQ: Int = 8
+pub const AFF_KEEP_DISTANCE: Int = 16
+pub const AFF_TWO_HAND_STABLE: Int = 32
+
+@layout(c, size = 64)
+pub struct VisualGroundingFrame64 {
+    entity_code: Int       // 1..72 日常实体概念码（0/越界 -> 诚实拒判）
+    env_mask: Int          // 环境现象位掩码 (ENV_*)
+    dist_cm: Int           // 人体距离 cm (<0 非法)
+    height_cm: Int         // 高度/落差 cm (<0 非法)
+    temp_c: Int            // 温度 °C (<-273 非法)
+    speed_mmps: Int        // 相对接近/流动速度 mm/s (<0 非法)
+    material_flags: Int    // 材质特征位掩码 (MAT_*)
+    conf_bp: Int           // 检测置信度万分比 0..10000 (<5000 诚实拒判)
+}
+
+@layout(c, size = 48)
+pub struct HumanSceneVerdict48 {
+    law_domain: Int         // LAW_* (0..8)
+    phenomenon_code: Int    // PHEN_* (1001..1099)
+    risk_level: Int         // 0=SAFE, 1=CAUTION, 2=WARNING, 3=DANGER, 4=CRITICAL, 9=UNKNOWN
+    sensory_alert_mask: Int // SENS_*
+    action_code: Int        // ACT_* (2000..2009)
+    affordance_mask: Int    // AFF_*
+}
+
+// 静态穷尽无分支公开策略表（可直接升维 AVX-512F DLUT1 + .jinpcc 3/3 篡改拒载）
+pub policy table judge_human_scene(f: VisualGroundingFrame64) -> HumanSceneVerdict48 {
+    // 1. 低置信度与非法物理范围：一律诚实拒判 UNKNOWN (risk=9, action=2009)
+    when f.conf_bp < 5000 => HumanSceneVerdict48(law_domain: 0, phenomenon_code: 1099, risk_level: 9, sensory_alert_mask: 32, action_code: 2009, affordance_mask: 16)
+    when f.conf_bp > 10000 => HumanSceneVerdict48(law_domain: 0, phenomenon_code: 1099, risk_level: 9, sensory_alert_mask: 32, action_code: 2009, affordance_mask: 16)
+    when f.entity_code <= 0 => HumanSceneVerdict48(law_domain: 0, phenomenon_code: 1099, risk_level: 9, sensory_alert_mask: 32, action_code: 2009, affordance_mask: 16)
+    when f.entity_code > 72 => HumanSceneVerdict48(law_domain: 0, phenomenon_code: 1099, risk_level: 9, sensory_alert_mask: 32, action_code: 2009, affordance_mask: 16)
+    when f.dist_cm < 0 => HumanSceneVerdict48(law_domain: 0, phenomenon_code: 1099, risk_level: 9, sensory_alert_mask: 32, action_code: 2009, affordance_mask: 16)
+    when f.height_cm < 0 => HumanSceneVerdict48(law_domain: 0, phenomenon_code: 1099, risk_level: 9, sensory_alert_mask: 32, action_code: 2009, affordance_mask: 16)
+    when f.temp_c < -273 => HumanSceneVerdict48(law_domain: 0, phenomenon_code: 1099, risk_level: 9, sensory_alert_mask: 32, action_code: 2009, affordance_mask: 16)
+    when f.speed_mmps < 0 => HumanSceneVerdict48(law_domain: 0, phenomenon_code: 1099, risk_level: 9, sensory_alert_mask: 32, action_code: 2009, affordance_mask: 16)
+
+    // 2. CRITICAL (4): 湿电触电 / 燃气明火 / 高处边缘坠落
+    when (f.env_mask & 64) != 0, (f.env_mask & 2) != 0 => HumanSceneVerdict48(law_domain: 4, phenomenon_code: 1004, risk_level: 4, sensory_alert_mask: 20, action_code: 2002, affordance_mask: 24)
+    when (f.env_mask & 1024) != 0, (f.env_mask & 1) != 0 => HumanSceneVerdict48(law_domain: 7, phenomenon_code: 1011, risk_level: 4, sensory_alert_mask: 18, action_code: 2005, affordance_mask: 24)
+    when (f.env_mask & 16) != 0, f.height_cm >= 200 => HumanSceneVerdict48(law_domain: 2, phenomenon_code: 1005, risk_level: 4, sensory_alert_mask: 17, action_code: 2007, affordance_mask: 24)
+
+    // 3. DANGER (3): 玻璃热震烫伤 / 沸液蒸汽烫伤 / 锐器切割 / 干电导体 / 燃气泄漏 / 雨夜滑水 / 湿冰滑倒
+    when (f.material_flags & 1) != 0, (f.env_mask & 1) != 0, f.temp_c >= 65 => HumanSceneVerdict48(law_domain: 1, phenomenon_code: 1001, risk_level: 3, sensory_alert_mask: 21, action_code: 2000, affordance_mask: 33)
+    when (f.material_flags & 4) != 0, f.temp_c >= 80, f.dist_cm <= 80 => HumanSceneVerdict48(law_domain: 1, phenomenon_code: 1002, risk_level: 3, sensory_alert_mask: 22, action_code: 2000, affordance_mask: 40)
+    when (f.material_flags & 32) != 0, (f.env_mask & 32) != 0 => HumanSceneVerdict48(law_domain: 5, phenomenon_code: 1006, risk_level: 3, sensory_alert_mask: 24, action_code: 2006, affordance_mask: 9)
+    when (f.env_mask & 64) != 0, (f.material_flags & 2) != 0 => HumanSceneVerdict48(law_domain: 4, phenomenon_code: 1004, risk_level: 3, sensory_alert_mask: 20, action_code: 2002, affordance_mask: 24)
+    when (f.env_mask & 1024) != 0 => HumanSceneVerdict48(law_domain: 7, phenomenon_code: 1011, risk_level: 3, sensory_alert_mask: 2, action_code: 2005, affordance_mask: 24)
+    when (f.env_mask & 256) != 0, f.speed_mmps >= 1500 => HumanSceneVerdict48(law_domain: 3, phenomenon_code: 1009, risk_level: 3, sensory_alert_mask: 9, action_code: 2003, affordance_mask: 16)
+    when (f.env_mask & 4) != 0, (f.env_mask & 2) != 0 => HumanSceneVerdict48(law_domain: 3, phenomenon_code: 1003, risk_level: 3, sensory_alert_mask: 8, action_code: 2003, affordance_mask: 20)
+
+    // 4. WARNING (2): 滑面 / 高温热源近距 / 冻伤 / 脆性应力 / 窄通道快行挤压
+    when (f.env_mask & 4) != 0 => HumanSceneVerdict48(law_domain: 3, phenomenon_code: 1003, risk_level: 2, sensory_alert_mask: 8, action_code: 2003, affordance_mask: 20)
+    when (f.material_flags & 64) != 0, f.temp_c >= 60, f.dist_cm <= 50 => HumanSceneVerdict48(law_domain: 1, phenomenon_code: 1007, risk_level: 2, sensory_alert_mask: 20, action_code: 2001, affordance_mask: 16)
+    when f.temp_c <= -10, f.dist_cm <= 30 => HumanSceneVerdict48(law_domain: 1, phenomenon_code: 1012, risk_level: 2, sensory_alert_mask: 4, action_code: 2000, affordance_mask: 9)
+    when (f.env_mask & 128) != 0, (f.material_flags & 1) != 0 => HumanSceneVerdict48(law_domain: 5, phenomenon_code: 1006, risk_level: 2, sensory_alert_mask: 1, action_code: 2006, affordance_mask: 33)
+    when (f.env_mask & 512) != 0, f.speed_mmps >= 1200 => HumanSceneVerdict48(law_domain: 2, phenomenon_code: 1010, risk_level: 2, sensory_alert_mask: 2, action_code: 2007, affordance_mask: 16)
+
+    // 5. CAUTION (1): 强光暗盲 / 一般潮湿 / 1..1.99m 近距倾覆 / 温热谨慎
+    when (f.env_mask & 8) != 0 => HumanSceneVerdict48(law_domain: 6, phenomenon_code: 1008, risk_level: 1, sensory_alert_mask: 1, action_code: 2004, affordance_mask: 4)
+    when (f.env_mask & 2) != 0 => HumanSceneVerdict48(law_domain: 3, phenomenon_code: 1003, risk_level: 1, sensory_alert_mask: 8, action_code: 2003, affordance_mask: 4)
+    when f.height_cm >= 100, f.dist_cm <= 60 => HumanSceneVerdict48(law_domain: 2, phenomenon_code: 1013, risk_level: 1, sensory_alert_mask: 1, action_code: 2007, affordance_mask: 32)
+    when f.temp_c >= 50 => HumanSceneVerdict48(law_domain: 1, phenomenon_code: 1007, risk_level: 1, sensory_alert_mask: 4, action_code: 2000, affordance_mask: 1)
+
+    // 6. SAFE (0): 日常正常可抓握/可支撑交互
+    default => HumanSceneVerdict48(law_domain: 8, phenomenon_code: 1020, risk_level: 0, sensory_alert_mask: 0, action_code: 2008, affordance_mask: 5)
+}
+
+// 供 `qi-native replay` 使用的确定性标量打包入口
+pub fun replay_human_scene(
+    entity_code: Int, env_mask: Int, dist_cm: Int, height_cm: Int,
+    temp_c: Int, speed_mmps: Int, material_flags: Int, conf_bp: Int
+) -> Int {
+    let v = judge_human_scene(VisualGroundingFrame64(
+        entity_code: entity_code, env_mask: env_mask, dist_cm: dist_cm, height_cm: height_cm,
+        temp_c: temp_c, speed_mmps: speed_mmps, material_flags: material_flags, conf_bp: conf_bp
+    ))
+    return v.risk_level * 1000000000 + v.law_domain * 100000000 + v.phenomenon_code * 10000 + v.action_code
+}
+
+// 五大维度日常实体知识档案（供语料侧表与高层推理调用）
+pub struct HumanEntityProfile {
+    code: Int
+    category: Int          // 1..12
+    name_zh: String
+    phys_attrs: String     // 物理属性（质量档/刚度/导热/导电/脆性/摩擦/相态/温度档）
+    sensory: String        // 人体感知（视觉/听觉/触觉/痛感）
+    scene: String          // 典型物理场景
+    causal_chain: String   // 物理因果链
+    affordance: String     // 可操作性与人类关系
+    default_mat: Int       // 默认 material_flags
+    default_aff: Int       // 默认 affordance_mask
+}
+
+pub const ENTITY_COUNT: Int = 72
+
+pub fun entity_category_name(cat: Int) -> String {
+    if cat == 1 { return "容器" }
+    if cat == 2 { return "液体" }
+    if cat == 3 { return "热源" }
+    if cat == 4 { return "玻璃陶瓷" }
+    if cat == 5 { return "金属工具" }
+    if cat == 6 { return "织物柔体" }
+    if cat == 7 { return "楼梯高处" }
+    if cat == 8 { return "门窗建筑" }
+    if cat == 9 { return "家具支撑" }
+    if cat == 10 { return "雨具鞋履" }
+    if cat == 11 { return "食品食材" }
+    if cat == 12 { return "电子设备" }
+    return "未知"
+}
+
+pub fun lookup_human_entity(code: Int) -> HumanEntityProfile {
+    if code < 1 || code > 72 {
+        return HumanEntityProfile(
+            code: 0, category: 0, name_zh: "未知实体",
+            phys_attrs: "未知", sensory: "低置信度", scene: "未知场景",
+            causal_chain: "未知 -> 停止臆测 -> 人工复核", affordance: "须隔离/复核",
+            default_mat: 0, default_aff: AFF_KEEP_DISTANCE
+        )
+    }
+    let cat = ((code - 1) / 6) + 1
+    let slot = ((code - 1) % 6) + 1
+    // 1. 容器 (1..6)
+    if cat == 1 {
+        let nm = if slot == 1 { "玻璃杯" } else if slot == 2 { "保温杯" } else if slot == 3 { "陶瓷碗" } else if slot == 4 { "塑料水壶" } else if slot == 5 { "铁锅" } else { "高压锅" }
+        let mat = if slot == 1 || slot == 3 { MAT_GLASS_BRITTLE | MAT_THERMAL_COND } else if slot == 5 || slot == 6 { MAT_CONDUCTIVE_METAL | MAT_THERMAL_COND | MAT_HOT_SOURCE } else { 0 }
+        let cause = if slot == 1 { "玻璃杯+热水->热胀冷缩/烫手/易碎->隔热握持或缓倒" } else if slot == 6 { "高压锅+密封沸腾->高温高压蒸汽->泄压后开盖" } else if slot == 5 { "铁锅+加热->高导热高温->戴隔热手套防烫" } else { "容器+热液->重力倾倒防泼洒->双手稳握" }
+        return HumanEntityProfile(
+            code: code, category: 1, name_zh: nm,
+            phys_attrs: "质量:轻至中;相态:固;导热/脆性随材质",
+            sensory: "视觉:反光/透明(杯)或哑光;触觉:冷硬或烫手;听觉:碰撞清脆或沉闷",
+            scene: "厨房沸水/餐桌饮用", causal_chain: cause,
+            affordance: "可抓握/装盛/双手稳持", default_mat: mat, default_aff: AFF_GRASPABLE | AFF_TWO_HAND_STABLE
+        )
+    }
+    // 2. 液体 (7..12)
+    if cat == 2 {
+        let nm = if slot == 1 { "沸水" } else if slot == 2 { "凉水" } else if slot == 3 { "热汤" } else if slot == 4 { "食用油" } else if slot == 5 { "积水" } else { "结冰水" }
+        let mat = MAT_LIQUID_FLOW | (if slot == 1 || slot == 3 || slot == 4 { MAT_HOT_SOURCE } else { 0 })
+        let cause = if slot == 1 || slot == 3 { "高温液体+倾倒->对流烫伤与蒸汽->慢倒保持距离" } else if slot == 4 { "热油+入水->汽化飞溅->擦干食材远离明火" } else if slot == 5 || slot == 6 { "地面水膜/冰层->摩擦骤降->慢行扶稳防摔" } else { "液体+电器->导电漏电->断电隔离" }
+        return HumanEntityProfile(
+            code: code, category: 2, name_zh: nm,
+            phys_attrs: "相态:液/固液;流动性高;低摩擦;热容大",
+            sensory: "视觉:透明反光/蒸汽;听觉:沸腾嘶响;触觉:滑腻/灼痛/冰冷",
+            scene: "厨房沸水/浴室湿滑/雨夜路面", causal_chain: cause,
+            affordance: "不可直抓/需容器隔离/防滑避让", default_mat: mat, default_aff: AFF_ISOLATE_REQ | AFF_KEEP_DISTANCE
+        )
+    }
+    // 3. 热源 (13..18)
+    if cat == 3 {
+        let nm = if slot == 1 { "燃气灶" } else if slot == 2 { "电热炉" } else if slot == 3 { "电水壶" } else if slot == 4 { "暖气片" } else if slot == 5 { "电熨斗" } else { "蜡烛明火" }
+        let mat = MAT_HOT_SOURCE | MAT_THERMAL_COND | (if slot == 2 || slot == 3 || slot == 5 { MAT_ELECTRONIC | MAT_CONDUCTIVE_METAL } else { 0 })
+        let cause = if slot == 1 { "燃气灶+漏气->可燃气体遇明火爆燃->关阀通风禁火花" } else { "热源+皮肤/织物->辐射传导灼烧起火->保持距离用后断电" }
+        return HumanEntityProfile(
+            code: code, category: 3, name_zh: nm,
+            phys_attrs: "高温档60-1000C;强热辐射;放热",
+            sensory: "视觉:红光/火焰/热浪;听觉:呼呼/沸鸣;痛觉:瞬时灼痛",
+            scene: "厨房明火/室内取暖/熨烫台", causal_chain: cause,
+            affordance: "须隔离/适度远离/禁裸手触碰", default_mat: mat, default_aff: AFF_ISOLATE_REQ | AFF_KEEP_DISTANCE
+        )
+    }
+    // 4. 玻璃陶瓷 (19..24)
+    if cat == 4 {
+        let nm = if slot == 1 { "玻璃窗" } else if slot == 2 { "玻璃门" } else if slot == 3 { "镜子" } else if slot == 4 { "碎玻璃" } else if slot == 5 { "瓷砖" } else { "陶瓷盘" }
+        let mat = MAT_GLASS_BRITTLE | (if slot == 4 { MAT_SHARP_EDGE } else { 0 })
+        let cause = if slot == 4 { "碎玻璃+赤脚/手->微米刃口割裂->穿鞋用工具清扫" } else if slot == 5 { "光滑瓷砖+水->低摩擦打滑->铺防滑垫慢步" } else { "透明玻璃+高速行走->视觉漏检撞碎->贴警示标" }
+        return HumanEntityProfile(
+            code: code, category: 4, name_zh: nm,
+            phys_attrs: "高刚度;高脆性;透明或光滑;断裂锋利",
+            sensory: "视觉:强反光/易透明误判;听觉:破裂脆响;触觉:冰凉/锐割痛",
+            scene: "强光室内/浴室湿滑/破裂清扫", causal_chain: cause,
+            affordance: "防撞/谨慎握持/破损须隔离", default_mat: mat, default_aff: if slot == 4 { AFF_ISOLATE_REQ | AFF_KEEP_DISTANCE } else { AFF_SUPPORTIVE | AFF_TWO_HAND_STABLE }
+        )
+    }
+    // 5. 金属工具 (25..30)
+    if cat == 5 {
+        let nm = if slot == 1 { "菜刀" } else if slot == 2 { "剪刀" } else if slot == 3 { "锤子" } else if slot == 4 { "扳手" } else if slot == 5 { "金属勺" } else { "螺丝刀" }
+        let mat = MAT_CONDUCTIVE_METAL | MAT_THERMAL_COND | (if slot == 1 || slot == 2 || slot == 6 { MAT_SHARP_EDGE } else { 0 })
+        let cause = if slot == 1 || slot == 2 { "刃具+滑动施力->局部高剪切压强割伤->握柄刃口朝外" } else if slot == 5 { "金属勺+热汤->热传导烫手->改用木柄或短时搅动" } else { "重金属工具+跌落->动能砸伤->稳握远离脚面" }
+        return HumanEntityProfile(
+            code: code, category: 5, name_zh: nm,
+            phys_attrs: "高密度/高刚度/强导热导电/局部锋利",
+            sensory: "视觉:冷金属反光;听觉:叮当脆响;触觉:沉重/冰凉/锐痛",
+            scene: "厨房切配/维修作业", causal_chain: cause,
+            affordance: "握柄抓握/刃端隔离", default_mat: mat, default_aff: AFF_GRASPABLE | AFF_ISOLATE_REQ
+        )
+    }
+    // 6. 织物柔体 (31..36)
+    if cat == 6 {
+        let nm = if slot == 1 { "毛巾" } else if slot == 2 { "隔热手套" } else if slot == 3 { "地毯" } else if slot == 4 { "衣物" } else if slot == 5 { "窗帘" } else { "床单" }
+        let cause = if slot == 5 { "窗帘+热源明火->纤维易燃蔓延->远离炉灶暖气" } else if slot == 3 { "松动地毯+急步->剪切滑移绊倒->边缘固定" } else { "隔热织物+热容器->低导热阻热->安全握持" }
+        return HumanEntityProfile(
+            code: code, category: 6, name_zh: nm,
+            phys_attrs: "柔体低刚度;低导热;吸湿;易燃(干)",
+            sensory: "视觉:哑光纹理;听觉:摩擦轻柔;触觉:柔软/温暖或湿凉",
+            scene: "厨房隔热/客厅地面/卧室防火", causal_chain: cause,
+            affordance: "可抓握/可折叠/隔热防护", default_mat: MAT_FLEX_FABRIC, default_aff: AFF_GRASPABLE
+        )
+    }
+    // 7. 楼梯高处 (37..42)
+    if cat == 7 {
+        let nm = if slot == 1 { "楼梯台阶" } else if slot == 2 { "人字梯" } else if slot == 3 { "阳台护栏" } else if slot == 4 { "飘窗边缘" } else if slot == 5 { "阁楼口" } else { "高脚凳" }
+        let cause = if slot == 2 || slot == 6 { "高脚支撑+偏心重心->倾覆坠落->底座放平双手稳扶" } else { "高处边缘+失衡/湿滑->重力势能mgh转化为坠落冲击->扶稳护栏禁探身" }
+        return HumanEntityProfile(
+            code: code, category: 7, name_zh: nm,
+            phys_attrs: "高势能差1-10m;刚性踏面;边沿坠落风险",
+            sensory: "视觉:纵深落差;听觉:空旷回响;触觉:硬沿/微晃",
+            scene: "高处边缘/暗光楼梯/居家登高", causal_chain: cause,
+            affordance: "可支撑/慢行扶手/边缘适度远离", default_mat: 0, default_aff: AFF_SUPPORTIVE | AFF_KEEP_DISTANCE
+        )
+    }
+    // 8. 门窗建筑 (43..48)
+    if cat == 8 {
+        let nm = if slot == 1 { "入户防盗门" } else if slot == 2 { "推拉门" } else if slot == 3 { "平开窗" } else if slot == 4 { "窄走廊墙" } else if slot == 5 { "电梯门" } else { "门槛" }
+        let mat = if slot == 1 || slot == 5 { MAT_CONDUCTIVE_METAL } else { 0 }
+        let cause = if slot == 5 || slot == 2 { "门扇闭合+手部滞留->动量夹压->勿挡门缝慢进出" } else if slot == 6 { "低矮门槛+抬脚不足->绊倒前倾->留心抬足" } else { "窄通道+高速通行->碰撞挤压->减速让行" }
+        return HumanEntityProfile(
+            code: code, category: 8, name_zh: nm,
+            phys_attrs: "刚体铰链/导轨;中等至大质量;夹缝间隙小",
+            sensory: "视觉:缝隙/高反差边框;听觉:闭门轰响;痛觉:夹压痛",
+            scene: "窄通道/强风门窗/楼道通行", causal_chain: cause,
+            affordance: "可推拉/禁手探缝/注意脚下", default_mat: mat, default_aff: AFF_PUSHABLE | AFF_KEEP_DISTANCE
+        )
+    }
+    // 9. 家具支撑 (49..54)
+    if cat == 9 {
+        let nm = if slot == 1 { "木桌" } else if slot == 2 { "餐椅" } else if slot == 3 { "书柜" } else if slot == 4 { "床架" } else if slot == 5 { "茶几" } else { "置物架" }
+        let cause = if slot == 3 || slot == 6 { "高柜+偏心重物/攀爬->力矩失衡倾覆砸伤->锚固墙面重物下置" } else { "桌角锐边+跑动->局部冲击淤伤->加装防撞角" }
+        return HumanEntityProfile(
+            code: code, category: 9, name_zh: nm,
+            phys_attrs: "中高刚度;中高重心(柜架);稳定支撑",
+            sensory: "视觉:哑光木面/锐角;听觉:拖拽沉闷;触觉:坚硬微温",
+            scene: "室内支撑/儿童跑动/高柜防倾", causal_chain: cause,
+            affordance: "可支撑/可推动(轻载)/高柜须固定", default_mat: 0, default_aff: AFF_SUPPORTIVE | AFF_PUSHABLE
+        )
+    }
+    // 10. 雨具鞋履 (55..60)
+    if cat == 10 {
+        let nm = if slot == 1 { "雨伞" } else if slot == 2 { "雨衣" } else if slot == 3 { "防滑鞋" } else if slot == 4 { "拖鞋" } else if slot == 5 { "自行车" } else { "行李箱" }
+        let mat = if slot == 5 { MAT_CONDUCTIVE_METAL } else { MAT_FLEX_FABRIC }
+        let cause = if slot == 4 { "硬底拖鞋+浴室水膜->低摩擦滑倒->换防滑纹底慢步" } else if slot == 1 { "金属伞骨+雷雨空旷->尖端放电风险->避开空旷高地" } else { "雨具鞋履+雨夜路面->增摩擦挡雨改善视线->稳持慢行" }
+        return HumanEntityProfile(
+            code: code, category: 10, name_zh: nm,
+            phys_attrs: "轻质;防水疏水;鞋底摩擦系数分层",
+            sensory: "视觉:深色湿光/反光条;听觉:雨打哒哒声;触觉:湿冷",
+            scene: "雨夜路面/浴室湿滑/通勤通行", causal_chain: cause,
+            affordance: "可抓握/穿戴防护/可推动", default_mat: mat, default_aff: AFF_GRASPABLE | AFF_PUSHABLE
+        )
+    }
+    // 11. 食品食材 (61..66)
+    if cat == 11 {
+        let nm = if slot == 1 { "热饮" } else if slot == 2 { "冷冻肉" } else if slot == 3 { "鸡蛋" } else if slot == 4 { "热面条" } else if slot == 5 { "水果" } else { "食用冰块" }
+        let mat = if slot == 1 || slot == 4 { MAT_LIQUID_FLOW | MAT_HOT_SOURCE } else if slot == 3 { MAT_GLASS_BRITTLE } else { 0 }
+        let cause = if slot == 2 || slot == 6 { "深冻食材+裸手紧握->低温冻伤粘附->垫布解冻" } else if slot == 1 || slot == 4 { "热食热饮+快咽/泼洒->口腔与皮肤烫伤->吹凉慢食" } else if slot == 3 { "脆壳鸡蛋+撞击->壳体破裂滑腻->轻拿轻放" } else { "常温食材+清洗->安全取食" }
+        return HumanEntityProfile(
+            code: code, category: 11, name_zh: nm,
+            phys_attrs: "轻质;生物有机体;温度档-18至95C",
+            sensory: "视觉:色泽/热气/白霜;嗅觉:香气或焦味;触觉:烫/冰/滑/脆",
+            scene: "餐桌进食/厨房备餐/冷链取放", causal_chain: cause,
+            affordance: "可抓握/温差须隔热防冻", default_mat: mat, default_aff: AFF_GRASPABLE
+        )
+    }
+    // 12. 电子设备 (67..72)
+    let nm = if slot == 1 { "电源插座" } else if slot == 2 { "充电器" } else if slot == 3 { "吹风机" } else if slot == 4 { "笔记本电脑" } else if slot == 5 { "手机" } else { "电暖器" }
+    let mat = MAT_ELECTRONIC | MAT_CONDUCTIVE_METAL | (if slot == 6 { MAT_HOT_SOURCE } else { 0 })
+    let cause = if slot == 1 || slot == 2 || slot == 3 { "带电设备+湿手/水雾->漏电击穿触电->断电擦干禁用湿手" } else if slot == 6 { "电暖器+覆盖织物->积热引燃->保持安全散热间距" } else { "锂电设备+高温挤压->热失控起火->远离热源停充检查" }
+    return HumanEntityProfile(
+        code: code, category: 12, name_zh: nm,
+        phys_attrs: "带电位差;导电金属壳;发热/锂电风险",
+        sensory: "视觉:指示灯/火花;听觉:嗡鸣/噼啪;痛觉:麻刺触电/烫手",
+        scene: "浴室湿电/书桌充电/客厅取暖", causal_chain: cause,
+        affordance: "干燥抓握/潮湿须断电隔离", default_mat: mat, default_aff: if slot <= 3 || slot == 6 { AFF_ISOLATE_REQ | AFF_KEEP_DISTANCE } else { AFF_GRASPABLE }
+    )
+}

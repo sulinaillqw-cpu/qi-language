@@ -1,0 +1,54 @@
+import qi_ext.hanzi5.human_world_grounding as hwg
+
+pub fun main() {
+    // 1. All 72 everyday entities across 12 categories have populated 5-dimension profiles
+    assert(hwg.ENTITY_COUNT == 72)
+    let c = 1
+    while c <= 72 {
+        let p = hwg.lookup_human_entity(c)
+        assert(p.code == c)
+        assert(p.category >= 1 && p.category <= 12)
+        assert(string_length(p.name_zh) > 0)
+        assert(string_length(p.phys_attrs) > 0)
+        assert(string_length(p.sensory) > 0)
+        assert(string_length(p.scene) > 0)
+        assert(string_length(p.causal_chain) > 0)
+        assert(string_length(p.affordance) > 0)
+        c = c + 1
+    }
+    let bad_p = hwg.lookup_human_entity(0)
+    assert(bad_p.code == 0 && bad_p.name_zh == "未知实体")
+
+    // 2. Spot-check canonical causal chain: 玻璃杯 + 热水 -> 热胀冷缩/烫手/易碎 -> 隔热握持或缓倒
+    let cup = hwg.lookup_human_entity(1)
+    assert(cup.name_zh == "玻璃杯" && string_contains(cup.causal_chain, "热胀冷缩"))
+
+    // 3. VisualGroundingFrame64 -> HumanSceneVerdict48 policy table assertions
+    let v_scald = hwg.judge_human_scene(hwg.VisualGroundingFrame64(
+        entity_code: 1, env_mask: hwg.ENV_HEAT_BOILING, dist_cm: 15, height_cm: 85,
+        temp_c: 95, speed_mmps: 0, material_flags: hwg.MAT_GLASS_BRITTLE | hwg.MAT_THERMAL_COND, conf_bp: 9400
+    ))
+    assert(v_scald.risk_level == 3 && v_scald.law_domain == hwg.LAW_THERMODYNAMICS && v_scald.phenomenon_code == hwg.PHEN_THERMAL_SHOCK_SCALD)
+
+    let v_elec = hwg.judge_human_scene(hwg.VisualGroundingFrame64(
+        entity_code: 67, env_mask: hwg.ENV_ELECTRICAL_LIVE | hwg.ENV_WET_STEAM, dist_cm: 20, height_cm: 100,
+        temp_c: 25, speed_mmps: 0, material_flags: hwg.MAT_ELECTRONIC | hwg.MAT_CONDUCTIVE_METAL, conf_bp: 9500
+    ))
+    assert(v_elec.risk_level == 4 && v_elec.action_code == hwg.ACT_CUT_POWER_DRY_HANDS)
+
+    let v_safe = hwg.judge_human_scene(hwg.VisualGroundingFrame64(
+        entity_code: 49, env_mask: 0, dist_cm: 50, height_cm: 75,
+        temp_c: 22, speed_mmps: 0, material_flags: 0, conf_bp: 9500
+    ))
+    assert(v_safe.risk_level == 0 && v_safe.phenomenon_code == hwg.PHEN_GRASP_SAFE)
+
+    // 4. Honest abstain on low confidence / OOB entity / invalid temperature
+    let v_low = hwg.judge_human_scene(hwg.VisualGroundingFrame64(
+        entity_code: 1, env_mask: hwg.ENV_HEAT_BOILING, dist_cm: 10, height_cm: 80,
+        temp_c: 95, speed_mmps: 0, material_flags: hwg.MAT_GLASS_BRITTLE, conf_bp: 4999
+    ))
+    assert(v_low.risk_level == 9 && v_low.phenomenon_code == hwg.PHEN_ABSTAIN_UNKNOWN)
+    assert(hwg.replay_human_scene(12, 0, 20, 80, -300, 0, 4, 9000) == 9010992009)
+
+    println("V35_HUMAN_WORLD_GROUNDING_OK")
+}

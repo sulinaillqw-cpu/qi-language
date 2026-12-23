@@ -555,7 +555,7 @@
     变量 裁 = 物理安全裁决(帧)
 
     // 9. 双轨视觉锚点（离线确定性物理图元 + 在线涟漪多模态协议帧）
-    变量 视觉 = "OFFLINE_SVG_READY|CONCEPT=" + int_to_string(概念码) + "|GEOM=" + 概念轮廓文本(概念码) + "|ONLINE_BRIDGE=wave_tool.VisualGroundingFrame"
+    变量 视觉 = "OFFLINE_SVG_READY|CONCEPT=" + int_to_string(概念码) + "|GEOM=" + 概念轮廓文本(概念码) + "|ONLINE_BRIDGE=qi_ext.hanzi5.human_world_grounding.VisualGroundingFrame64"
 
     返回 具身物理报告(
         规范场景: 规范,
@@ -713,7 +713,7 @@
     j = j + ",\"risk_score\":" + int_to_string(报.安全裁决.风险分)
     j = j + ",\"reason_code\":" + int_to_string(报.安全裁决.原因码)
     j = j + ",\"action_code\":" + int_to_string(报.安全裁决.推荐动作码)
-    j = j + ",\"visual_grounding\":{\"offline_svg\":true,\"online_bridge\":\"wave_tool.VisualGroundingFrame\"}}"
+    j = j + ",\"visual_grounding\":{\"offline_svg\":true,\"online_bridge\":\"qi_ext.hanzi5.human_world_grounding.VisualGroundingFrame64\"}}"
     返回 j
 }
 
