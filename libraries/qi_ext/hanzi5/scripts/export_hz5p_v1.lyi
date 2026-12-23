@@ -1,0 +1,393 @@
+module export_hz5p_v1 version 1
+
+# =============================================================================
+# PURE-JIN ZERO-RUST ZERO-PYTHON `.hz5p v1` NUMERIC CONCEPT EXPORTER & VERIFIER
+#
+# Reads Qi's 72-row `human_world_entities_hz5p.tsv` and emits:
+#   1) Frozen numeric TSV (`concept_id\thz5_id\tphys_bitmap64\tpercept_mask32\tafford_mask32\tscene_id\tlaw_id\tphen_id\tname_zh`)
+#      using ONLY Jin 745bf5c frozen bit constants:
+#        - PHYS_*    (bits 0..9, 1..512; independent of Qi MAT_*)
+#        - PERCEPT_* (bits 0..11, 1..2048; bits 0..5 == Qi SENS_*)
+#        - AFF_*     (bits 0..5, 1..32; 1:1 with Qi AFF_*)
+#      Note: `hz5_id` is honestly emitted as `0` (unresolved until linked against hanzi5_full.hz5).
+#   2) Real binary `"HZ5P1\0\0\0"` `.hz5p v1` pack via Jin `std/hz5_human_world.lyi`
+#      bound to `hanzi5_full.hz5` SHA-256 prefix `B9AC3D07477DA261` (LE u64),
+#      self-verified with `hz5p_open_mmap(true, true)` + concept/law reverse CSR + 1-bit tamper reject.
+#
+# Usage:
+#   export_hz5p_v1.exe <entities_hz5p2.tsv> <out_numeric_v1.tsv> <out_v1.hz5p>
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import hzw from "std/hz5_human_world.lyi"
+
+func get_arg(idx: Int) -> Bytes
+    var b: Buffer = buffer_new(4096)
+    var n: Int = arg(idx, b)
+    if n < 0 then
+        return ""
+    end
+    return buffer_bytes(b, 0, n)
+end
+
+func buf_contains(hay: Buffer, hs: Int, he: Int, needle: Bytes) -> Bool
+    var nn: Int = byte_count(needle)
+    if nn <= 0 or he - hs < nn then
+        return false
+    end
+    var i: Int = hs
+    while i <= he - nn do
+        var j: Int = 0
+        var ok: Bool = true
+        while j < nn do
+            if buffer_get(hay, i + j) != byte_at(needle, j) then
+                ok = false
+                break
+            end
+            j = j + 1
+        end
+        if ok then
+            return true
+        end
+        i = i + 1
+    end
+    return false
+end
+
+func parse_dec(b: Buffer, a: Int, e: Int) -> Int
+    var v: Int = 0
+    var i: Int = a
+    while i < e do
+        var c: Int = to_int(buffer_get(b, i))
+        if c < 48 or c > 57 then
+            return -1
+        end
+        v = v * 10 + (c - 48)
+        i = i + 1
+    end
+    return v
+end
+
+func wr_bytes(dst: Buffer, pos: Int, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        buffer_set(dst, pos + i, byte_at(s, i))
+        i = i + 1
+    end
+    return pos + n
+end
+
+func wr_slice(dst: Buffer, pos: Int, src: Buffer, a: Int, e: Int) -> Int
+    var i: Int = a
+    var p: Int = pos
+    while i < e do
+        buffer_set(dst, p, buffer_get(src, i))
+        p = p + 1
+        i = i + 1
+    end
+    return p
+end
+
+func wr_int(dst: Buffer, pos: Int, v: Int) -> Int
+    return wr_bytes(dst, pos, int_bytes(v))
+end
+
+func derive_phys_bitmap(b: Buffer, row_s: Int, row_e: Int, cat: Int) -> Int
+    var p: Int = 0
+    if cat == 1 or cat == 4 or cat == 5 or cat == 7 or cat == 8 or cat == 9 or cat == 10 or cat == 12 then
+        p = bit_or(p, hzw.PHYS_GRAVITY())
+    end
+    if cat == 1 or cat == 4 or cat == 5 or cat == 7 or cat == 8 or cat == 9 then
+        p = bit_or(p, hzw.PHYS_RIGID())
+    end
+    if cat == 2 or buf_contains(b, row_s, row_e, "液态") or buf_contains(b, row_s, row_e, "水") or buf_contains(b, row_s, row_e, "汤") then
+        p = bit_or(p, hzw.PHYS_FLUID())
+        p = bit_or(p, hzw.PHYS_BUOYANCY())
+    end
+    if buf_contains(b, row_s, row_e, "摩擦") or buf_contains(b, row_s, row_e, "滑") or cat == 10 then
+        p = bit_or(p, hzw.PHYS_FRICTION())
+    end
+    if cat == 3 or buf_contains(b, row_s, row_e, "热") or buf_contains(b, row_s, row_e, "沸") or buf_contains(b, row_s, row_e, "烫") or buf_contains(b, row_s, row_e, "火") or buf_contains(b, row_s, row_e, "冻") or buf_contains(b, row_s, row_e, "冰") then
+        p = bit_or(p, hzw.PHYS_THERMAL())
+    end
+    if cat == 4 or buf_contains(b, row_s, row_e, "透明") or buf_contains(b, row_s, row_e, "反光") or buf_contains(b, row_s, row_e, "强光") or buf_contains(b, row_s, row_e, "镜") then
+        p = bit_or(p, hzw.PHYS_OPTICS())
+    end
+    if buf_contains(b, row_s, row_e, "嘶") or buf_contains(b, row_s, row_e, "鸣") or buf_contains(b, row_s, row_e, "清脆") or buf_contains(b, row_s, row_e, "响") then
+        p = bit_or(p, hzw.PHYS_ACOUSTIC())
+    end
+    if cat == 6 or buf_contains(b, row_s, row_e, "柔韧") or buf_contains(b, row_s, row_e, "橡胶") or buf_contains(b, row_s, row_e, "柔体") then
+        p = bit_or(p, hzw.PHYS_ELASTIC())
+    end
+    if cat == 12 or buf_contains(b, row_s, row_e, "带电") or buf_contains(b, row_s, row_e, "导电") or buf_contains(b, row_s, row_e, "漏电") or buf_contains(b, row_s, row_e, "电") then
+        p = bit_or(p, hzw.PHYS_ELECTRIC())
+    end
+    if p == 0 then
+        p = hzw.PHYS_GRAVITY()
+    end
+    return p
+end
+
+func derive_percept_mask(b: Buffer, row_s: Int, row_e: Int, cat: Int) -> Int
+    var m: Int = 0
+    if buf_contains(b, row_s, row_e, "反光") or buf_contains(b, row_s, row_e, "透明") or buf_contains(b, row_s, row_e, "强光") or buf_contains(b, row_s, row_e, "发亮") then
+        m = bit_or(m, hzw.PERCEPT_VISUAL_GLARE_TRANS())
+    end
+    if buf_contains(b, row_s, row_e, "嘶") or buf_contains(b, row_s, row_e, "鸣") or buf_contains(b, row_s, row_e, "清脆") or buf_contains(b, row_s, row_e, "噼啪") or buf_contains(b, row_s, row_e, "刺响") or buf_contains(b, row_s, row_e, "哗") then
+        m = bit_or(m, hzw.PERCEPT_AUDITORY_SHARP_HISS())
+    end
+    if buf_contains(b, row_s, row_e, "烫") or buf_contains(b, row_s, row_e, "冷") or buf_contains(b, row_s, row_e, "灼") or buf_contains(b, row_s, row_e, "冻") or buf_contains(b, row_s, row_e, "炙") or buf_contains(b, row_s, row_e, "温热") then
+        m = bit_or(m, hzw.PERCEPT_TACTILE_HOT_COLD())
+    end
+    if buf_contains(b, row_s, row_e, "滑") or buf_contains(b, row_s, row_e, "锋利") or buf_contains(b, row_s, row_e, "刃") or buf_contains(b, row_s, row_e, "割") or buf_contains(b, row_s, row_e, "刺") then
+        m = bit_or(m, hzw.PERCEPT_TACTILE_SHARP_SLIP())
+    end
+    if buf_contains(b, row_s, row_e, "痛觉") or buf_contains(b, row_s, row_e, "烫伤") or buf_contains(b, row_s, row_e, "触电") or buf_contains(b, row_s, row_e, "灼烧") then
+        m = bit_or(m, hzw.PERCEPT_PAIN_SCALD_SHOCK())
+    end
+    if buf_contains(b, row_s, row_e, "哑光") or buf_contains(b, row_s, row_e, "深色") or buf_contains(b, row_s, row_e, "织纹") then
+        m = bit_or(m, hzw.PERCEPT_VISUAL_OPAQUE_MATTE())
+    end
+    if cat == 7 or buf_contains(b, row_s, row_e, "纵深") or buf_contains(b, row_s, row_e, "落差") or buf_contains(b, row_s, row_e, "高差") then
+        m = bit_or(m, hzw.PERCEPT_VISUAL_DEPTH_DROP())
+    end
+    if buf_contains(b, row_s, row_e, "低嗡") or buf_contains(b, row_s, row_e, "闷响") or buf_contains(b, row_s, row_e, "轰响") or buf_contains(b, row_s, row_e, "风扇声") then
+        m = bit_or(m, hzw.PERCEPT_AUDITORY_LOW_HUM())
+    end
+    if buf_contains(b, row_s, row_e, "重质") or buf_contains(b, row_s, row_e, "刚体") or buf_contains(b, row_s, row_e, "高刚") or buf_contains(b, row_s, row_e, "硬") then
+        m = bit_or(m, hzw.PERCEPT_TACTILE_RIGID_HEAVY())
+    end
+    if cat == 6 or buf_contains(b, row_s, row_e, "柔") or buf_contains(b, row_s, row_e, "软") then
+        m = bit_or(m, hzw.PERCEPT_TACTILE_SOFT_FLEX())
+    end
+    if buf_contains(b, row_s, row_e, "燃气") or buf_contains(b, row_s, row_e, "漏气") or buf_contains(b, row_s, row_e, "燃") or buf_contains(b, row_s, row_e, "烟") then
+        m = bit_or(m, hzw.PERCEPT_OLFACTORY_GAS_SMOKE())
+    end
+    return m
+end
+
+func derive_law_id(b: Buffer, row_s: Int, row_e: Int, cat: Int) -> Int
+    if cat == 12 then return 4 end
+    if cat == 3 then
+        if buf_contains(b, row_s, row_e, "燃气") then return 7 end
+        return 1
+    end
+    if cat == 7 then return 2 end
+    if cat == 4 or cat == 5 then
+        if buf_contains(b, row_s, row_e, "瓷砖") then return 3 end
+        if cat == 4 and buf_contains(b, row_s, row_e, "镜子") then return 6 end
+        return 5
+    end
+    if cat == 10 then return 3 end
+    if cat == 1 or cat == 2 then
+        if cat == 2 and (buf_contains(b, row_s, row_e, "积水") or buf_contains(b, row_s, row_e, "冰")) then return 3 end
+        if cat == 2 and buf_contains(b, row_s, row_e, "凉水") then return 4 end
+        return 1
+    end
+    if cat == 8 or cat == 9 then return 2 end
+    if cat == 11 then
+        if buf_contains(b, row_s, row_e, "热") or buf_contains(b, row_s, row_e, "冻") or buf_contains(b, row_s, row_e, "冰") then return 1 end
+        if buf_contains(b, row_s, row_e, "蛋") then return 5 end
+        return 8
+    end
+    return 8
+end
+
+func derive_phen_id(b: Buffer, row_s: Int, row_e: Int, law: Int) -> Int
+    if law == 4 then return 1004 end
+    if law == 7 then return 1011 end
+    if law == 6 then return 1008 end
+    if law == 5 then return 1006 end
+    if law == 3 then
+        if buf_contains(b, row_s, row_e, "雨夜") then return 1009 end
+        return 1003
+    end
+    if law == 2 then
+        if buf_contains(b, row_s, row_e, "楼梯") or buf_contains(b, row_s, row_e, "阳台") or buf_contains(b, row_s, row_e, "飘窗") or buf_contains(b, row_s, row_e, "阁楼") or buf_contains(b, row_s, row_e, "梯") then
+            return 1005
+        end
+        if buf_contains(b, row_s, row_e, "书柜") or buf_contains(b, row_s, row_e, "置物架") then
+            return 1013
+        end
+        return 1010
+    end
+    if law == 1 then
+        if buf_contains(b, row_s, row_e, "冻") or buf_contains(b, row_s, row_e, "冰") then return 1012 end
+        if buf_contains(b, row_s, row_e, "玻璃杯") or buf_contains(b, row_s, row_e, "陶瓷") then return 1001 end
+        if buf_contains(b, row_s, row_e, "沸") or buf_contains(b, row_s, row_e, "高压锅") or buf_contains(b, row_s, row_e, "蒸汽") then return 1002 end
+        return 1007
+    end
+    return 1020
+end
+
+func main() -> Int
+    if argc() < 3 then
+        write_stderr("Usage: export_hz5p_v1 <entities_hz5p2.tsv> <out_numeric_v1.tsv> <out_v1.hz5p>\n")
+        return 1
+    end
+    var in_tsv: Bytes = get_arg(0)
+    var out_tsv: Bytes = get_arg(1)
+    var out_pack: Bytes = get_arg(2)
+
+    var desc: Buffer = fm.mmap_open_ro_detached(in_tsv)
+    if not fm.mmap_ok(desc) then
+        write_stderr("ERR: cannot open input TSV\n")
+        return 2
+    end
+    var fsz: Int = fm.mmap_size(desc)
+    var vp: Int = fm.mmap_ptr(desc)
+    var raw: Buffer = buffer_new(fsz + 1)
+    var rr: Int = fm.mmap_read_into(desc, 0, raw, 0, fsz)
+    var _u: Int = fm.mmap_unmap_view(vp, fsz)
+    if rr != 0 then
+        write_stderr("ERR: read input TSV failed\n")
+        return 2
+    end
+
+    var concepts: Buffer = buffer_new(256 * 32)
+    var edges: Buffer = buffer_new(1024 * 8)
+    var tsv_out: Buffer = buffer_new(65536)
+    var tp: Int = wr_bytes(tsv_out, 0, "concept_id\thz5_id\tphys_bitmap64\tpercept_mask32\tafford_mask32\tscene_id\tlaw_id\tphen_id\tname_zh\n")
+
+    var n_c: Int = 0
+    var n_e: Int = 0
+    var pos: Int = 0
+    var first: Bool = true
+    var coff: Buffer = buffer_new(80)
+    var clen: Buffer = buffer_new(80)
+
+    while pos < fsz do
+        var le: Int = pos
+        while le < fsz and to_int(buffer_get(raw, le)) != 10 do
+            le = le + 1
+        end
+        var e: Int = le
+        if e > pos and to_int(buffer_get(raw, e - 1)) == 13 then
+            e = e - 1
+        end
+        if e > pos then
+            if first then
+                first = false
+            else
+                var c: Int = 0
+                var cs: Int = pos
+                var p: Int = pos
+                while p <= e and c < 10 do
+                    if p == e or to_int(buffer_get(raw, p)) == 9 then
+                        store_int(coff, c * 8, cs)
+                        store_int(clen, c * 8, p - cs)
+                        c = c + 1
+                        cs = p + 1
+                    end
+                    p = p + 1
+                end
+                if c != 10 then
+                    write_stderr("ERR: bad column count\n")
+                    return 3
+                end
+                var cid: Int = parse_dec(raw, load_int(coff, 0), load_int(coff, 0) + load_int(clen, 0))
+                var cat: Int = parse_dec(raw, load_int(coff, 8), load_int(coff, 8) + load_int(clen, 8))
+                var aff: Int = parse_dec(raw, load_int(coff, 72), load_int(coff, 72) + load_int(clen, 72))
+                if cid <= 0 or cat <= 0 or aff < 0 or bit_and(aff, bit_xor(63, -1)) != 0 then
+                    write_stderr("ERR: invalid concept/category/afford_mask32 bits\n")
+                    return 4
+                end
+                var phys: Int = derive_phys_bitmap(raw, pos, e, cat)
+                var perc: Int = derive_percept_mask(raw, pos, e, cat)
+                if bit_and(phys, bit_xor(1023, -1)) != 0 or bit_and(perc, bit_xor(4095, -1)) != 0 then
+                    write_stderr("ERR: reserved bitmap bit set\n")
+                    return 5
+                end
+                var scene_id: Int = cat
+                var law_id: Int = derive_law_id(raw, pos, e, cat)
+                var phen_id: Int = derive_phen_id(raw, pos, e, law_id)
+                var es: Int = n_e
+                var _e0: Int = hzw.hz5p_set_edge(edges, n_e, scene_id, hzw.HZ5P_KIND_SCENE(), 9000)
+                n_e = n_e + 1
+                var _e1: Int = hzw.hz5p_set_edge(edges, n_e, law_id, hzw.HZ5P_KIND_LAW(), 9200)
+                n_e = n_e + 1
+                var _e2: Int = hzw.hz5p_set_edge(edges, n_e, phen_id, hzw.HZ5P_KIND_PHENOMENON(), 9400)
+                n_e = n_e + 1
+                var _sc: Int = hzw.hz5p_set_concept(concepts, n_c, cid, 0, phys, perc, aff, es, 3)
+                n_c = n_c + 1
+
+                tp = wr_int(tsv_out, tp, cid)
+                tp = wr_bytes(tsv_out, tp, "\t0\t")
+                tp = wr_int(tsv_out, tp, phys)
+                tp = wr_bytes(tsv_out, tp, "\t")
+                tp = wr_int(tsv_out, tp, perc)
+                tp = wr_bytes(tsv_out, tp, "\t")
+                tp = wr_int(tsv_out, tp, aff)
+                tp = wr_bytes(tsv_out, tp, "\t")
+                tp = wr_int(tsv_out, tp, scene_id)
+                tp = wr_bytes(tsv_out, tp, "\t")
+                tp = wr_int(tsv_out, tp, law_id)
+                tp = wr_bytes(tsv_out, tp, "\t")
+                tp = wr_int(tsv_out, tp, phen_id)
+                tp = wr_bytes(tsv_out, tp, "\t")
+                tp = wr_slice(tsv_out, tp, raw, load_int(coff, 16), load_int(coff, 16) + load_int(clen, 16))
+                tp = wr_bytes(tsv_out, tp, "\n")
+            end
+        end
+        pos = le + 1
+    end
+
+    if fm.write_buffer_overwrite(out_tsv, tsv_out, tp) != 0 then
+        write_stderr("ERR: write numeric TSV failed\n")
+        return 6
+    end
+
+    # LE u64 prefix of hanzi5_full.hz5 SHA-256 B9AC3D07477DA261... = 0x61A27D47073DACB9
+    var base_sha8: Int = 7035325782238219449
+    var pack: Buffer = hzw.hz5p_build_pack(concepts, n_c, edges, n_e, base_sha8)
+    var pbytes: Int = hzw.hz5p_pack_total_bytes(pack)
+    if pbytes < 128 or hzw.hz5p_write_file(out_pack, pack) != 0 then
+        write_stderr("ERR: build/write .hz5p v1 failed\n")
+        return 7
+    end
+
+    # Self-verify mmap open (CRC-32C + SHA-256) + lookup + reverse CSR + 1-bit tamper reject
+    var db: Buffer = hzw.hz5p_open_mmap(out_pack, true, true)
+    if not hzw.hz5p_valid(db) then
+        write_stderr("ERR: hz5p_open_mmap failed\n")
+        return 8
+    end
+    var c32: Buffer = buffer_new(32)
+    var idx1: Int = hzw.hz5p_lookup_concept(db, 1, c32)
+    var law_ids: Buffer = buffer_new(256)
+    var law_cnt: Int = hzw.hz5p_lookup_law_concepts(db, 1, law_ids, 64)
+    var sha_ok: Int = 0
+    if hzw.hz5p_base_hz5_sha8(db) == base_sha8 then
+        sha_ok = 1
+    end
+    var _cl: Int = hzw.hz5p_close(db)
+    if idx1 < 0 or law_cnt <= 0 or sha_ok != 1 then
+        write_stderr("ERR: lookup/reverse/sha8 mismatch\n")
+        return 9
+    end
+
+    # 1-bit payload tamper reject test
+    var mut_path: Bytes = fmt("{}.tamper", out_pack)
+    var mb: Buffer = buffer_new(pbytes)
+    var mi: Int = 0
+    while mi < pbytes do
+        buffer_set(mb, mi, buffer_get(pack, mi))
+        mi = mi + 1
+    end
+    buffer_set(mb, 128, to_byte(bit_xor(to_int(buffer_get(mb, 128)), 1)))
+    var _wm: Int = fm.write_buffer_overwrite(mut_path, mb, pbytes)
+    var db_bad: Buffer = hzw.hz5p_open_mmap(mut_path, true, true)
+    var tamper_ok: Int = 0
+    if not hzw.hz5p_valid(db_bad) then
+        tamper_ok = 1
+    end
+    var _cl2: Int = hzw.hz5p_close(db_bad)
+    if tamper_ok != 1 then
+        write_stderr("ERR: tamper not rejected\n")
+        return 10
+    end
+
+    write_stdout(fmt("HZ5P_V1_EXPORT_OK concepts={} edges={} tsv_bytes={} pack_bytes={} law1_hits={} sha8_ok={} tamper_reject={}\n", n_c, n_e, tp, pbytes, law_cnt, sha_ok, tamper_ok))
+    return 0
+end

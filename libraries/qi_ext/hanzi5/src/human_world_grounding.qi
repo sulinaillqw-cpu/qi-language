@@ -13,6 +13,10 @@ module qi_ext.hanzi5.human_world_grounding
 //       4) 物理因果链（实体 + 环境 → 物理现象 → 人体风险 → 安全动作）
 //       5) 可操作性与人类关系（可抓握/可推动/可支撑/须隔离/适度远离）
 //   • 替代旧字符串占位 "ONLINE_BRIDGE=wave_tool.VisualGroundingFrame"
+//   • 命名契约（对齐 Jin 745bf5c / e717e7f）：
+//       - `VGF1` (0x31464756) 传感器线包名称归 Jin `vgf64_pod.lyi` 持有
+//       - 本文件 8×i64 DLUT1 策略输入命名为 `HumanSceneInput64`（经 `vgf1_to_qi_policy_frame64` 转换）
+//       - `PHYS_*` (bits 0..9) 独立于 `MAT_*` (bits 0..7)；`PERCEPT_*` (bits 0..5) 与 `SENS_*` 1:1 对齐
 // =============================================================================
 
 // 环境掩码 env_mask
@@ -86,7 +90,33 @@ pub const ACT_ANCHOR_CLEAR_PATH: Int = 2007
 pub const ACT_ALLOW_NORMAL_USE: Int = 2008
 pub const ACT_VERIFY_UNKNOWN_STOP: Int = 2009
 
-// 可操作性与人类关系位 affordance_mask
+// 物理属性位图 phys_bitmap64（对齐 Jin hz5_human_world.lyi .hz5p v1；独立于 MAT_*）
+pub const PHYS_GRAVITY: Int = 1
+pub const PHYS_FRICTION: Int = 2
+pub const PHYS_BUOYANCY: Int = 4
+pub const PHYS_THERMAL: Int = 8
+pub const PHYS_OPTICS: Int = 16
+pub const PHYS_ACOUSTIC: Int = 32
+pub const PHYS_FLUID: Int = 64
+pub const PHYS_ELASTIC: Int = 128
+pub const PHYS_RIGID: Int = 256
+pub const PHYS_ELECTRIC: Int = 512
+
+// 冻结感知位图 percept_mask32（bits 0..11；12..31 保留 0；bits 0..5 与 SENS_* 1:1 对齐）
+pub const PERCEPT_VISUAL_GLARE_TRANS: Int = 1
+pub const PERCEPT_AUDITORY_SHARP_HISS: Int = 2
+pub const PERCEPT_TACTILE_HOT_COLD: Int = 4
+pub const PERCEPT_TACTILE_SHARP_SLIP: Int = 8
+pub const PERCEPT_PAIN_SCALD_SHOCK: Int = 16
+pub const PERCEPT_LOW_CONF_UNCERTAIN: Int = 32
+pub const PERCEPT_VISUAL_OPAQUE_MATTE: Int = 64
+pub const PERCEPT_VISUAL_DEPTH_DROP: Int = 128
+pub const PERCEPT_AUDITORY_LOW_HUM: Int = 256
+pub const PERCEPT_TACTILE_RIGID_HEAVY: Int = 512
+pub const PERCEPT_TACTILE_SOFT_FLEX: Int = 1024
+pub const PERCEPT_OLFACTORY_GAS_SMOKE: Int = 2048
+
+// 可操作性与人类关系位 affordance_mask（对齐 Jin .hz5p v1；bits 6..31 保留 0）
 pub const AFF_GRASPABLE: Int = 1
 pub const AFF_PUSHABLE: Int = 2
 pub const AFF_SUPPORTIVE: Int = 4
@@ -95,14 +125,14 @@ pub const AFF_KEEP_DISTANCE: Int = 16
 pub const AFF_TWO_HAND_STABLE: Int = 32
 
 @layout(c, size = 64)
-pub struct VisualGroundingFrame64 {
+pub struct HumanSceneInput64 {
     entity_code: Int       // 1..72 日常实体概念码（0/越界 -> 诚实拒判）
     env_mask: Int          // 环境现象位掩码 (ENV_*)
     dist_cm: Int           // 人体距离 cm (<0 非法)
     height_cm: Int         // 高度/落差 cm (<0 非法)
     temp_c: Int            // 温度 °C (<-273 非法)
     speed_mmps: Int        // 相对接近/流动速度 mm/s (<0 非法)
-    material_flags: Int    // 材质特征位掩码 (MAT_*)
+    material_flags: Int    // 材质特征位掩码 (MAT_*，独立于 PHYS_*)
     conf_bp: Int           // 检测置信度万分比 0..10000 (<5000 诚实拒判)
 }
 
@@ -117,7 +147,7 @@ pub struct HumanSceneVerdict48 {
 }
 
 // 静态穷尽无分支公开策略表（可直接升维 AVX-512F DLUT1 + .jinpcc 3/3 篡改拒载）
-pub policy table judge_human_scene(f: VisualGroundingFrame64) -> HumanSceneVerdict48 {
+pub policy table judge_human_scene(f: HumanSceneInput64) -> HumanSceneVerdict48 {
     // 1. 低置信度与非法物理范围：一律诚实拒判 UNKNOWN (risk=9, action=2009)
     when f.conf_bp < 5000 => HumanSceneVerdict48(law_domain: 0, phenomenon_code: 1099, risk_level: 9, sensory_alert_mask: 32, action_code: 2009, affordance_mask: 16)
     when f.conf_bp > 10000 => HumanSceneVerdict48(law_domain: 0, phenomenon_code: 1099, risk_level: 9, sensory_alert_mask: 32, action_code: 2009, affordance_mask: 16)
@@ -164,7 +194,7 @@ pub fun replay_human_scene(
     entity_code: Int, env_mask: Int, dist_cm: Int, height_cm: Int,
     temp_c: Int, speed_mmps: Int, material_flags: Int, conf_bp: Int
 ) -> Int {
-    let v = judge_human_scene(VisualGroundingFrame64(
+    let v = judge_human_scene(HumanSceneInput64(
         entity_code: entity_code, env_mask: env_mask, dist_cm: dist_cm, height_cm: height_cm,
         temp_c: temp_c, speed_mmps: speed_mmps, material_flags: material_flags, conf_bp: conf_bp
     ))
