@@ -1923,6 +1923,7 @@ func main() -> Int
             entry_rtag_bm = load_int(prog, fn_sig_tbl + id_entry * 48 + 16)
         end
         bm.emit_baremetal_entrypoints(ob, pos_box, sp_aligned, id_entry, entry_fn, entry_pcnt_bm, entry_rtag_bm)
+        bm.emit_baremetal_invoke_buf(ob, pos_box, prog, id_entry)
     else
     if not str_eq_local(aot_mode, "qic") then
         # Generic standalone / bare-metal / DLL entrypoint (0 OS VirtualAlloc in baremetal mode!)

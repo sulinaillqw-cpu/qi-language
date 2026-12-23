@@ -38,6 +38,12 @@ pub const THEME_CHUXUE_VERMILION: Int = 1
 pub const THEME_CHUXUE_PURE_SNOW: Int = 2
 pub const THEME_PURE_WHITE_MINIMAL: Int = 3
 pub const THEME_OBSIDIAN_DARK: Int = 4
+// lianyiOS V61.0-p1 finalized Tiangong themes (IDs 5..8, mapped from BOOT_POLICY 0..3 via id + 5)
+pub const THEME_TIANGONG_YUXUE: Int = 5     // 玉雪·浑天 (day default, boot=0)
+pub const THEME_TIANGONG_XUANYUAN: Int = 6  // 玄渊·星枢 (night default, boot=1)
+pub const THEME_TIANGONG_QIANLI: Int = 7    // 千里·琉璃 (snow/clouds, boot=2)
+pub const THEME_TIANGONG_CHIJIA: Int = 8    // 赤甲·榫卯 (titanium/chamfer, boot=3)
+pub const TIANGONG_ACCENT_RGBA: Int = 0xE01B1BFF
 
 pub const ARIA_ROLE_NONE: Int = 0
 pub const ARIA_ROLE_BUTTON: Int = 1
@@ -264,6 +270,95 @@ pub fun style_obsidian_dark() -> StyleToken64 {
     )
 }
 
+@layout(c, size = 32)
+pub struct TiangongThemeExt32 {
+    theme_id: u32          // 5..8 (玉雪·浑天 / 玄渊·星枢 / 千里·琉璃 / 赤甲·榫卯)
+    accent_rgba: u32       // unified focus crimson 0xE01B1BFF (<2.5% area)
+    rim_metal_rgba: u32    // platinum/gold/celadon/steel trim
+    ink_muted_rgba: u32    // secondary text ink
+    chamfer_px: u16        // 14 for 赤甲·榫卯 (theme 8), 0 otherwise
+    reticle_px: u16        // 12 L-corner optical reticle for theme 8, 0 otherwise
+    reserved0: u32
+    reserved1: u32
+    reserved2: u32
+}
+
+pub fun tiangong_theme_id_from_boot(boot_theme_0_3: Int) -> Int {
+    if boot_theme_0_3 >= 0 && boot_theme_0_3 <= 3 {
+        return boot_theme_0_3 + 5
+    }
+    return THEME_TIANGONG_YUXUE
+}
+
+pub fun style_tiangong_yuxue() -> StyleToken64 {
+    return StyleToken64(
+        bg_rgba: 0xFFFFFFA8, fg_rgba: 0x0C0E12FF, border_rgba: 0xFFFFFFF2,
+        radius_px: 20, pad_x: 18, pad_y: 14, font_px_weight: (500 << 16) | 15, z_layer: 0
+    )
+}
+
+pub fun style_tiangong_xuanyuan() -> StyleToken64 {
+    return StyleToken64(
+        bg_rgba: 0x10141CA3, fg_rgba: 0xF4F6FAFF, border_rgba: 0xD4DEF047,
+        radius_px: 16, pad_x: 16, pad_y: 12, font_px_weight: (500 << 16) | 14, z_layer: 0
+    )
+}
+
+pub fun style_tiangong_qianli() -> StyleToken64 {
+    return StyleToken64(
+        bg_rgba: 0xF8FBFD99, fg_rgba: 0x0E161DFF, border_rgba: 0x4FB8B280,
+        radius_px: 24, pad_x: 18, pad_y: 14, font_px_weight: (400 << 16) | 15, z_layer: 0
+    )
+}
+
+pub fun style_tiangong_chijia() -> StyleToken64 {
+    return StyleToken64(
+        bg_rgba: 0xE8EBEFE6, fg_rgba: 0x0E1014FF, border_rgba: 0x8E96A4FF,
+        radius_px: 0, pad_x: 16, pad_y: 12, font_px_weight: (500 << 16) | 14, z_layer: 0
+    )
+}
+
+pub fun style_for_theme(theme_id: Int) -> StyleToken64 {
+    if theme_id == THEME_CHUXUE_VERMILION { return style_chuxue_vermilion() }
+    if theme_id == THEME_CHUXUE_PURE_SNOW { return style_chuxue_pure_snow() }
+    if theme_id == THEME_PURE_WHITE_MINIMAL { return style_pure_white_minimal() }
+    if theme_id == THEME_OBSIDIAN_DARK { return style_obsidian_dark() }
+    if theme_id == THEME_TIANGONG_YUXUE { return style_tiangong_yuxue() }
+    if theme_id == THEME_TIANGONG_XUANYUAN { return style_tiangong_xuanyuan() }
+    if theme_id == THEME_TIANGONG_QIANLI { return style_tiangong_qianli() }
+    if theme_id == THEME_TIANGONG_CHIJIA { return style_tiangong_chijia() }
+    return style_tiangong_yuxue()
+}
+
+pub fun tiangong_ext_for_theme(theme_id: Int) -> TiangongThemeExt32 {
+    if theme_id == THEME_TIANGONG_XUANYUAN {
+        return TiangongThemeExt32(
+            theme_id: 6, accent_rgba: TIANGONG_ACCENT_RGBA, rim_metal_rgba: 0xD4B882FF,
+            ink_muted_rgba: 0x8B95A7FF, chamfer_px: 0, reticle_px: 0,
+            reserved0: 0, reserved1: 0, reserved2: 0
+        )
+    }
+    if theme_id == THEME_TIANGONG_QIANLI {
+        return TiangongThemeExt32(
+            theme_id: 7, accent_rgba: TIANGONG_ACCENT_RGBA, rim_metal_rgba: 0x4FB8B2FF,
+            ink_muted_rgba: 0x3A4C58FF, chamfer_px: 0, reticle_px: 0,
+            reserved0: 0, reserved1: 0, reserved2: 0
+        )
+    }
+    if theme_id == THEME_TIANGONG_CHIJIA {
+        return TiangongThemeExt32(
+            theme_id: 8, accent_rgba: TIANGONG_ACCENT_RGBA, rim_metal_rgba: 0x8E96A4FF,
+            ink_muted_rgba: 0x4E5663FF, chamfer_px: 14, reticle_px: 12,
+            reserved0: 0, reserved1: 0, reserved2: 0
+        )
+    }
+    return TiangongThemeExt32(
+        theme_id: 5, accent_rgba: TIANGONG_ACCENT_RGBA, rim_metal_rgba: 0xC8B89AFF,
+        ink_muted_rgba: 0x5A6270FF, chamfer_px: 0, reticle_px: 0,
+        reserved0: 0, reserved1: 0, reserved2: 0
+    )
+}
+
 pub fun material_for_theme(theme_id: Int, reduced_motion: Int) -> MaterialMotionToken48 {
     let rm = if reduced_motion != 0 { 1 } else { 0 }
     let stiff = if rm != 0 { 0 } else { 320 }
@@ -297,6 +392,46 @@ pub fun material_for_theme(theme_id: Int, reduced_motion: Int) -> MaterialMotion
             shadow2_rgba: 0x00000000, shadow2_off_x: 0, shadow2_off_y: 0, shadow2_blur_px: 0, shadow2_spread: 0,
             spring_stiffness: stiff, spring_damping: damp, spring_mass_q8: 256, motion_ms_max: if rm != 0 { 0 } else { 180 },
             bg_tint_rgba: 0xFFFFFFFF
+        )
+    }
+    if theme_id == THEME_TIANGONG_YUXUE {
+        return MaterialMotionToken48(
+            theme_id: 5, aa_radius_q4: 320, blur_level: if rm != 0 { 1 } else { 2 }, reduced_motion: rm,
+            shadow_layers: 2, reserved0: 0,
+            shadow1_rgba: 0x0C0E1214, shadow1_off_x: 0, shadow1_off_y: 2, shadow1_blur_px: 8, shadow1_spread: 0,
+            shadow2_rgba: 0x0C0E121A, shadow2_off_x: 0, shadow2_off_y: 14, shadow2_blur_px: 32, shadow2_spread: -6,
+            spring_stiffness: stiff, spring_damping: damp, spring_mass_q8: 256, motion_ms_max: max_ms,
+            bg_tint_rgba: 0xFFFFFFA8
+        )
+    }
+    if theme_id == THEME_TIANGONG_XUANYUAN {
+        return MaterialMotionToken48(
+            theme_id: 6, aa_radius_q4: 256, blur_level: if rm != 0 { 1 } else { 3 }, reduced_motion: rm,
+            shadow_layers: 2, reserved0: 0,
+            shadow1_rgba: 0x00000066, shadow1_off_x: 0, shadow1_off_y: 2, shadow1_blur_px: 8, shadow1_spread: 0,
+            shadow2_rgba: 0x00000080, shadow2_off_x: 0, shadow2_off_y: 14, shadow2_blur_px: 32, shadow2_spread: -4,
+            spring_stiffness: stiff, spring_damping: damp, spring_mass_q8: 256, motion_ms_max: max_ms,
+            bg_tint_rgba: 0x10141CA3
+        )
+    }
+    if theme_id == THEME_TIANGONG_QIANLI {
+        return MaterialMotionToken48(
+            theme_id: 7, aa_radius_q4: 384, blur_level: if rm != 0 { 1 } else { 2 }, reduced_motion: rm,
+            shadow_layers: 2, reserved0: 0,
+            shadow1_rgba: 0x0E161D12, shadow1_off_x: 0, shadow1_off_y: 2, shadow1_blur_px: 8, shadow1_spread: 0,
+            shadow2_rgba: 0x24333D18, shadow2_off_x: 0, shadow2_off_y: 12, shadow2_blur_px: 28, shadow2_spread: -6,
+            spring_stiffness: stiff, spring_damping: damp, spring_mass_q8: 256, motion_ms_max: max_ms,
+            bg_tint_rgba: 0xF8FBFD99
+        )
+    }
+    if theme_id == THEME_TIANGONG_CHIJIA {
+        return MaterialMotionToken48(
+            theme_id: 8, aa_radius_q4: 0, blur_level: 0, reduced_motion: rm,
+            shadow_layers: 1, reserved0: 0,
+            shadow1_rgba: 0x0E101414, shadow1_off_x: 0, shadow1_off_y: 1, shadow1_blur_px: 3, shadow1_spread: 0,
+            shadow2_rgba: 0x00000000, shadow2_off_x: 0, shadow2_off_y: 0, shadow2_blur_px: 0, shadow2_spread: 0,
+            spring_stiffness: stiff, spring_damping: damp, spring_mass_q8: 256, motion_ms_max: if rm != 0 { 0 } else { 180 },
+            bg_tint_rgba: 0xE8EBEFE6
         )
     }
     return MaterialMotionToken48(
