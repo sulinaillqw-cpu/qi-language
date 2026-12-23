@@ -381,6 +381,10 @@ export func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
     if byte_count(pack_opt) > 0 then
         var pbytes: Bytes = read_file_bytes(pack_opt)
         var plen: Int = byte_count(pbytes)
+        if plen >= 8 and to_int(byte_at(pbytes, 0)) == 72 and to_int(byte_at(pbytes, 1)) == 90 and to_int(byte_at(pbytes, 2)) == 53 and to_int(byte_at(pbytes, 3)) == 80 and (to_int(byte_at(pbytes, 4)) == 49 or to_int(byte_at(pbytes, 4)) == 50) and to_int(byte_at(pbytes, 5)) == 0 then
+            err_ln("ERR: binary HZ5P1/HZ5P2 mmap side-table passed to text --pack; mount via Jin stdlib/hz5_human_world.lyi")
+            return 2
+        end
         if plen > 0 then
             var pbuf: Buffer = buffer_new(plen + 8)
             var _pc: Int = hz5_buf_set_str(pbuf, 0, pbytes)

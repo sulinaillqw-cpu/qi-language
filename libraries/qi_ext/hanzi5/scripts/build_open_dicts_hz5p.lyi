@@ -1,0 +1,1157 @@
+module build_open_dicts_hz5p version 1
+
+# =============================================================================
+# PURE-JIN ZERO-RUST ZERO-PYTHON OPEN-DICT -> HZ5P2 10-COLUMN TSV CONVERTER
+#
+# Converts the 4 open-source Chinese dictionaries into Jin's exact frozen
+# 10-column `HZ5P2` TSV schema (consumed by Jin `tools/build_hz5p_entities.lyi`):
+#   code\tcategory\tname_zh\tphys_attrs\tsensory\tscene\tcausal_chain\taffordance\tdefault_mat\tdefault_aff
+#
+# Dict source IDs (matches Jin `stdlib/hz5_human_world.lyi`):
+#   0 = core_human_world
+#   1 = pwxcoo/chinese-xinhua   (MIT)
+#   2 = thunlp/THUOCL           (MIT)
+#   3 = cjkvi/cjkvi-ids         (GPLv2/CHISE — optional external side-table only!)
+#   4 = thunlp/OpenHowNet       (MIT repo; review extracted resources.zip terms)
+#
+# Strictly:
+#   - Zero modification to `hanzi5_full.hz5` / `hanzi5_v55.hz5` (103,575 hot cols)
+#   - Zero unsafe builtins, PE IAT strictly `['kernel32.dll', 'shell32.dll']`
+#   - Exact 10 tab-separated columns per row, UTF-8 safe truncation <= 1024 B
+#
+# Usage:
+#   qi_build_hz5p.exe thuocl   <thuocl_dir>       <out.tsv>
+#   qi_build_hz5p.exe xinhua   <kind> <json_path> <out.tsv>   (kind: word|ci|idiom|xiehouyu)
+#   qi_build_hz5p.exe ids      <ids.txt>          <out.tsv>
+#   qi_build_hz5p.exe hownet   <hownet_file>      <out.tsv>
+#   qi_build_hz5p.exe validate <tsv_path>
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import fs from "std/fs_os.lyi"
+
+func get_arg(idx: Int) -> Bytes
+    var b: Buffer = buffer_new(4096)
+    var n: Int = arg(idx, b)
+    if n < 0 then
+        return ""
+    end
+    return buffer_bytes(b, 0, n)
+end
+
+func out_s(s: Bytes) -> Unit
+    var _w: Int = write_stdout(s)
+end
+
+func out_ln(s: Bytes) -> Unit
+    var _w1: Int = write_stdout(s)
+    var _w2: Int = write_stdout("\n")
+end
+
+func err_ln(s: Bytes) -> Unit
+    var _w1: Int = write_stderr(s)
+    var _w2: Int = write_stderr("\n")
+end
+
+func str_eq(a: Bytes, b: Bytes) -> Bool
+    var na: Int = byte_count(a)
+    if na != byte_count(b) then
+        return false
+    end
+    var i: Int = 0
+    while i < na do
+        if byte_at(a, i) != byte_at(b, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func join_path(dir: Bytes, name: Bytes) -> Bytes
+    var nd: Int = byte_count(dir)
+    var nn: Int = byte_count(name)
+    var need_sep: Int = 1
+    if nd > 0 then
+        var last: Int = to_int(byte_at(dir, nd - 1))
+        if last == 47 or last == 92 then
+            need_sep = 0
+        end
+    else
+        need_sep = 0
+    end
+    var out: Buffer = buffer_new(nd + need_sep + nn + 1)
+    var i: Int = 0
+    while i < nd do
+        buffer_set(out, i, byte_at(dir, i))
+        i = i + 1
+    end
+    if need_sep == 1 then
+        buffer_set(out, nd, to_byte(47))
+    end
+    i = 0
+    while i < nn do
+        buffer_set(out, nd + need_sep + i, byte_at(name, i))
+        i = i + 1
+    end
+    return buffer_bytes(out, 0, nd + need_sep + nn)
+end
+
+func read_file_mmap(path: Bytes, out_len_box: Buffer) -> Buffer
+    var desc: Buffer = fm.mmap_open_ro_detached(path)
+    if not fm.mmap_ok(desc) then
+        store_int(out_len_box, 0, -1)
+        return buffer_new(1)
+    end
+    var vp: Int = fm.mmap_ptr(desc)
+    var fsz: Int = fm.mmap_size(desc)
+    if fsz <= 0 or fsz > 134217728 then
+        var _u0: Int = fm.mmap_unmap_view(vp, fsz)
+        store_int(out_len_box, 0, -2)
+        return buffer_new(1)
+    end
+    var b: Buffer = buffer_new(fsz + 1)
+    var rc: Int = fm.mmap_read_into(desc, 0, b, 0, fsz)
+    var _u1: Int = fm.mmap_unmap_view(vp, fsz)
+    if rc != 0 then
+        store_int(out_len_box, 0, -3)
+        return buffer_new(1)
+    end
+    store_int(out_len_box, 0, fsz)
+    return b
+end
+
+# Dynamic append writer (buffer_box[0] = Buffer, meta[0] = pos, meta[8] = cap)
+func wr_init(init_cap: Int, buf_slot: Buffer, meta: Buffer) -> Buffer
+    store_int(meta, 0, 0)
+    store_int(meta, 8, init_cap)
+    return buffer_new(init_cap)
+end
+
+func wr_ensure(cur: Buffer, meta: Buffer, extra: Int) -> Buffer
+    var pos: Int = load_int(meta, 0)
+    var cap: Int = load_int(meta, 8)
+    if pos + extra <= cap then
+        return cur
+    end
+    var ncap: Int = cap * 2
+    while ncap < pos + extra do
+        ncap = ncap * 2
+    end
+    var nb: Buffer = buffer_new(ncap)
+    var i: Int = 0
+    while i < pos do
+        buffer_set(nb, i, buffer_get(cur, i))
+        i = i + 1
+    end
+    store_int(meta, 8, ncap)
+    return nb
+end
+
+func wr_bytes(cur_in: Buffer, meta: Buffer, s: Bytes) -> Buffer
+    var n: Int = byte_count(s)
+    var cur: Buffer = wr_ensure(cur_in, meta, n + 16)
+    var pos: Int = load_int(meta, 0)
+    var i: Int = 0
+    while i < n do
+        buffer_set(cur, pos + i, byte_at(s, i))
+        i = i + 1
+    end
+    store_int(meta, 0, pos + n)
+    return cur
+end
+
+func wr_byte(cur_in: Buffer, meta: Buffer, b: Int) -> Buffer
+    var cur: Buffer = wr_ensure(cur_in, meta, 8)
+    var pos: Int = load_int(meta, 0)
+    buffer_set(cur, pos, to_byte(b))
+    store_int(meta, 0, pos + 1)
+    return cur
+end
+
+func wr_int(cur_in: Buffer, meta: Buffer, v: Int) -> Buffer
+    return wr_bytes(cur_in, meta, int_bytes(v))
+end
+
+# Append sanitized UTF-8 field (replaces \t, \r, \n, NUL with space; trims edges; caps <= max_b on UTF-8 boundary).
+func wr_sanitized_slice(cur_in: Buffer, meta: Buffer, src: Buffer, a: Int, b: Int, max_b: Int) -> Buffer
+    var s: Int = a
+    var e: Int = b
+    while s < e do
+        var c: Int = to_int(buffer_get(src, s))
+        if c == 32 or c == 9 or c == 13 or c == 10 then
+            s = s + 1
+        else
+            break
+        end
+    end
+    while e > s do
+        var c2: Int = to_int(buffer_get(src, e - 1))
+        if c2 == 32 or c2 == 9 or c2 == 13 or c2 == 10 then
+            e = e - 1
+        else
+            break
+        end
+    end
+    var raw_n: Int = e - s
+    if raw_n <= 0 then
+        return cur_in
+    end
+    if raw_n > max_b then
+        raw_n = max_b
+        # Step back off UTF-8 continuation bytes (0x80..0xBF) so we never split a codepoint
+        while raw_n > 0 and bit_and(to_int(buffer_get(src, s + raw_n)), 192) == 128 do
+            raw_n = raw_n - 1
+        end
+    end
+    var cur: Buffer = wr_ensure(cur_in, meta, raw_n + 8)
+    var pos: Int = load_int(meta, 0)
+    var i: Int = 0
+    while i < raw_n do
+        var ch: Int = to_int(buffer_get(src, s + i))
+        if ch == 9 or ch == 10 or ch == 13 or ch == 0 then
+            ch = 32
+        end
+        buffer_set(cur, pos + i, to_byte(ch))
+        i = i + 1
+    end
+    store_int(meta, 0, pos + raw_n)
+    return cur
+end
+
+func wr_header(cur_in: Buffer, meta: Buffer) -> Buffer
+    return wr_bytes(cur_in, meta, "code\tcategory\tname_zh\tphys_attrs\tsensory\tscene\tcausal_chain\taffordance\tdefault_mat\tdefault_aff\n")
+end
+
+func wr_row_buf(
+    cur_in: Buffer, meta: Buffer,
+    code: Int, cat: Int,
+    name_b: Buffer, name_n: Int,
+    phys_s: Bytes, sens_s: Bytes, scene_s: Bytes,
+    causal_b: Buffer, causal_n: Int,
+    aff_s: Bytes, dmat: Int, daff: Int
+) -> Buffer
+    var cur: Buffer = wr_int(cur_in, meta, code)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_int(cur, meta, cat)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_sanitized_slice(cur, meta, name_b, 0, name_n, 256)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_bytes(cur, meta, phys_s)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_bytes(cur, meta, sens_s)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_bytes(cur, meta, scene_s)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_sanitized_slice(cur, meta, causal_b, 0, causal_n, 1024)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_bytes(cur, meta, aff_s)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_int(cur, meta, dmat)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_int(cur, meta, daff)
+    cur = wr_byte(cur, meta, 10)
+    return cur
+end
+
+func wr_row_buf_phys(
+    cur_in: Buffer, meta: Buffer,
+    code: Int, cat: Int,
+    name_b: Buffer, name_n: Int,
+    phys_b: Buffer, phys_n: Int,
+    sens_b: Buffer, sens_n: Int,
+    scene_b: Buffer, scene_n: Int,
+    causal_b: Buffer, causal_n: Int,
+    aff_s: Bytes, dmat: Int, daff: Int
+) -> Buffer
+    var cur: Buffer = wr_int(cur_in, meta, code)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_int(cur, meta, cat)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_sanitized_slice(cur, meta, name_b, 0, name_n, 256)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_sanitized_slice(cur, meta, phys_b, 0, phys_n, 512)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_sanitized_slice(cur, meta, sens_b, 0, sens_n, 256)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_sanitized_slice(cur, meta, scene_b, 0, scene_n, 512)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_sanitized_slice(cur, meta, causal_b, 0, causal_n, 1024)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_bytes(cur, meta, aff_s)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_int(cur, meta, dmat)
+    cur = wr_byte(cur, meta, 9)
+    cur = wr_int(cur, meta, daff)
+    cur = wr_byte(cur, meta, 10)
+    return cur
+end
+
+func copy_slice_to(dst: Buffer, a: Int, b: Int, src: Buffer, max_n: Int) -> Int
+    var n: Int = b - a
+    if n > max_n then
+        n = max_n
+    end
+    var i: Int = 0
+    while i < n do
+        buffer_set(dst, i, buffer_get(src, a + i))
+        i = i + 1
+    end
+    return n
+end
+
+func append_str_to(dst: Buffer, pos: Int, s: Bytes, max_n: Int) -> Int
+    var n: Int = byte_count(s)
+    var p: Int = pos
+    var i: Int = 0
+    while i < n and p < max_n do
+        buffer_set(dst, p, byte_at(s, i))
+        p = p + 1
+        i = i + 1
+    end
+    return p
+end
+
+func append_slice_to(dst: Buffer, pos: Int, src: Buffer, a: Int, b: Int, max_n: Int) -> Int
+    var p: Int = pos
+    var i: Int = a
+    while i < b and p < max_n do
+        var ch: Int = to_int(buffer_get(src, i))
+        if ch == 9 or ch == 10 or ch == 13 or ch == 0 then
+            ch = 32
+        end
+        buffer_set(dst, p, to_byte(ch))
+        p = p + 1
+        i = i + 1
+    end
+    return p
+end
+
+func utf8_append(dst: Buffer, pos: Int, cp: Int, max_n: Int) -> Int
+    if cp < 128 then
+        if pos + 1 > max_n then return pos end
+        if cp == 9 or cp == 10 or cp == 13 or cp == 0 then
+            buffer_set(dst, pos, to_byte(32))
+        else
+            buffer_set(dst, pos, to_byte(cp))
+        end
+        return pos + 1
+    end
+    if cp < 2048 then
+        if pos + 2 > max_n then return pos end
+        buffer_set(dst, pos, to_byte(bit_or(192, bit_shr(cp, 6))))
+        buffer_set(dst, pos + 1, to_byte(bit_or(128, bit_and(cp, 63))))
+        return pos + 2
+    end
+    if cp < 65536 then
+        if pos + 3 > max_n then return pos end
+        buffer_set(dst, pos, to_byte(bit_or(224, bit_shr(cp, 12))))
+        buffer_set(dst, pos + 1, to_byte(bit_or(128, bit_and(bit_shr(cp, 6), 63))))
+        buffer_set(dst, pos + 2, to_byte(bit_or(128, bit_and(cp, 63))))
+        return pos + 3
+    end
+    if pos + 4 > max_n then return pos end
+    buffer_set(dst, pos, to_byte(bit_or(240, bit_shr(cp, 18))))
+    buffer_set(dst, pos + 1, to_byte(bit_or(128, bit_and(bit_shr(cp, 12), 63))))
+    buffer_set(dst, pos + 2, to_byte(bit_or(128, bit_and(bit_shr(cp, 6), 63))))
+    buffer_set(dst, pos + 3, to_byte(bit_or(128, bit_and(cp, 63))))
+    return pos + 4
+end
+
+func hex_nib(c: Int) -> Int
+    if c >= 48 and c <= 57 then return c - 48 end
+    if c >= 65 and c <= 70 then return c - 55 end
+    if c >= 97 and c <= 102 then return c - 87 end
+    return -1
+end
+
+# =============================================================================
+# 1. THUOCL (MIT, thunlp/THUOCL) -> 10-column HZ5P2 TSV
+# =============================================================================
+func cmd_thuocl(dir_path: Bytes, out_path: Bytes) -> Int
+    var meta: Buffer = buffer_new(16)
+    var out: Buffer = wr_init(4194304, meta, meta)
+    out = wr_header(out, meta)
+    var code: Int = 1
+    var files_ok: Int = 0
+    var lb: Buffer = buffer_new(8)
+
+    var idx: Int = 0
+    while idx < 11 do
+        var fname: Bytes = ""
+        var dom_tag: Bytes = ""
+        var cat: Int = 6
+        var dmat: Int = 0
+        var daff: Int = 1
+        if idx == 0 then
+            fname = "THUOCL_IT.txt"
+            dom_tag = "IT/计算机"
+            cat = 12
+            dmat = 128
+            daff = 1
+        end
+        if idx == 1 then
+            fname = "THUOCL_animal.txt"
+            dom_tag = "动物/生物"
+            cat = 11
+            dmat = 0
+            daff = 16
+        end
+        if idx == 2 then
+            fname = "THUOCL_caijing.txt"
+            dom_tag = "财经/金融"
+            cat = 9
+            dmat = 0
+            daff = 1
+        end
+        if idx == 3 then
+            fname = "THUOCL_car.txt"
+            dom_tag = "汽车/交通"
+            cat = 10
+            dmat = 2
+            daff = 18
+        end
+        if idx == 4 then
+            fname = "THUOCL_chengyu.txt"
+            dom_tag = "成语/典故"
+            cat = 6
+            dmat = 0
+            daff = 1
+        end
+        if idx == 5 then
+            fname = "THUOCL_diming.txt"
+            dom_tag = "地名/地理"
+            cat = 8
+            dmat = 0
+            daff = 4
+        end
+        if idx == 6 then
+            fname = "THUOCL_food.txt"
+            dom_tag = "美食/食品"
+            cat = 11
+            dmat = 0
+            daff = 1
+        end
+        if idx == 7 then
+            fname = "THUOCL_law.txt"
+            dom_tag = "法律/规范"
+            cat = 8
+            dmat = 0
+            daff = 4
+        end
+        if idx == 8 then
+            fname = "THUOCL_lishimingren.txt"
+            dom_tag = "历史人物"
+            cat = 9
+            dmat = 0
+            daff = 1
+        end
+        if idx == 9 then
+            fname = "THUOCL_medical.txt"
+            dom_tag = "医学/健康"
+            cat = 11
+            dmat = 0
+            daff = 24
+        end
+        if idx == 10 then
+            fname = "THUOCL_poem.txt"
+            dom_tag = "诗词/文学"
+            cat = 6
+            dmat = 0
+            daff = 1
+        end
+
+        var full: Bytes = join_path(dir_path, fname)
+        if fs.fs_exists(full) then
+            var data: Buffer = read_file_mmap(full, lb)
+            var n: Int = load_int(lb, 0)
+            if n > 0 then
+                files_ok = files_ok + 1
+                var pos: Int = 0
+                # Skip UTF-8 BOM
+                if n >= 3 and to_int(buffer_get(data, 0)) == 239 and to_int(buffer_get(data, 1)) == 187 and to_int(buffer_get(data, 2)) == 191 then
+                    pos = 3
+                end
+                var nm_buf: Buffer = buffer_new(300)
+                var cz_buf: Buffer = buffer_new(512)
+                var ph_buf: Buffer = buffer_new(256)
+                while pos < n do
+                    var le: Int = pos
+                    while le < n and to_int(buffer_get(data, le)) != 10 do
+                        le = le + 1
+                    end
+                    var e: Int = le
+                    if e > pos and to_int(buffer_get(data, e - 1)) == 13 then
+                        e = e - 1
+                    end
+                    if e > pos then
+                        var sep: Int = pos
+                        while sep < e do
+                            var sc: Int = to_int(buffer_get(data, sep))
+                            if sc == 9 or sc == 32 then
+                                break
+                            end
+                            sep = sep + 1
+                        end
+                        var wlen: Int = sep - pos
+                        if wlen > 0 then
+                            var nn: Int = copy_slice_to(nm_buf, pos, sep, data, 256)
+                            var fp: Int = sep
+                            while fp < e and (to_int(buffer_get(data, fp)) == 9 or to_int(buffer_get(data, fp)) == 32) do
+                                fp = fp + 1
+                            end
+                            var cp: Int = append_str_to(cz_buf, 0, "领域:", 500)
+                            cp = append_str_to(cz_buf, cp, dom_tag, 500)
+                            if fp < e then
+                                cp = append_str_to(cz_buf, cp, ";词频:", 500)
+                                cp = append_slice_to(cz_buf, cp, data, fp, e, 500)
+                            end
+                            var pp: Int = append_str_to(ph_buf, 0, "THUOCL;", 240)
+                            pp = append_str_to(ph_buf, pp, fname, 240)
+                            var sn_b: Buffer = buffer_new(4)
+                            var _sn: Int = 0
+                            out = wr_row_buf_phys(
+                                out, meta, code, cat,
+                                nm_buf, nn,
+                                ph_buf, pp,
+                                sn_b, 0,
+                                cz_buf, cp,
+                                cz_buf, cp,
+                                "词汇/领域检索", dmat, daff
+                            )
+                            code = code + 1
+                        end
+                    end
+                    pos = le + 1
+                end
+            end
+        end
+        idx = idx + 1
+    end
+
+    if files_ok == 0 then
+        err_ln("ERR: no THUOCL_*.txt files found in dir")
+        return 2
+    end
+    var total_b: Int = load_int(meta, 0)
+    if fm.write_buffer_overwrite(out_path, out, total_b) != 0 then
+        err_ln("ERR: write output TSV failed")
+        return 3
+    end
+    out_ln(concat_summary("HZ5P2_THUOCL_OK", files_ok, code - 1, total_b))
+    return 0
+end
+
+func concat_summary(tag: Bytes, a: Int, b: Int, c: Int) -> Bytes
+    var meta: Buffer = buffer_new(16)
+    var buf: Buffer = wr_init(256, meta, meta)
+    buf = wr_bytes(buf, meta, tag)
+    buf = wr_bytes(buf, meta, " files=")
+    buf = wr_int(buf, meta, a)
+    buf = wr_bytes(buf, meta, " rows=")
+    buf = wr_int(buf, meta, b)
+    buf = wr_bytes(buf, meta, " bytes=")
+    buf = wr_int(buf, meta, c)
+    return buffer_bytes(buf, 0, load_int(meta, 0))
+end
+
+# =============================================================================
+# 2. chinese-xinhua (MIT, pwxcoo/chinese-xinhua) streaming JSON array parser
+# =============================================================================
+func json_skip_ws(data: Buffer, pos_in: Int, n: Int) -> Int
+    var p: Int = pos_in
+    while p < n do
+        var c: Int = to_int(buffer_get(data, p))
+        if c == 32 or c == 9 or c == 10 or c == 13 then
+            p = p + 1
+        else
+            return p
+        end
+    end
+    return p
+end
+
+func json_parse_string(data: Buffer, pos_box: Buffer, n: Int, dst: Buffer, max_b: Int) -> Int
+    var p: Int = load_int(pos_box, 0)
+    if p >= n or to_int(buffer_get(data, p)) != 34 then
+        return -1
+    end
+    p = p + 1
+    var dp: Int = 0
+    while p < n do
+        var c: Int = to_int(buffer_get(data, p))
+        if c == 34 then
+            store_int(pos_box, 0, p + 1)
+            return dp
+        end
+        if c == 92 and p + 1 < n then
+            p = p + 1
+            var esc: Int = to_int(buffer_get(data, p))
+            if esc == 110 or esc == 114 or esc == 116 then
+                if dp < max_b then
+                    buffer_set(dst, dp, to_byte(32))
+                    dp = dp + 1
+                end
+            else
+                if esc == 117 and p + 4 < n then
+                    var h0: Int = hex_nib(to_int(buffer_get(data, p + 1)))
+                    var h1: Int = hex_nib(to_int(buffer_get(data, p + 2)))
+                    var h2: Int = hex_nib(to_int(buffer_get(data, p + 3)))
+                    var h3: Int = hex_nib(to_int(buffer_get(data, p + 4)))
+                    if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0 then
+                        var cp: Int = bit_shl(h0, 12) + bit_shl(h1, 8) + bit_shl(h2, 4) + h3
+                        dp = utf8_append(dst, dp, cp, max_b)
+                    end
+                    p = p + 4
+                else
+                    if dp < max_b then
+                        buffer_set(dst, dp, to_byte(esc))
+                        dp = dp + 1
+                    end
+                end
+            end
+            p = p + 1
+        else
+            if dp < max_b then
+                if c == 9 or c == 10 or c == 13 or c == 0 then
+                    buffer_set(dst, dp, to_byte(32))
+                else
+                    buffer_set(dst, dp, to_byte(c))
+                end
+                dp = dp + 1
+            end
+            p = p + 1
+        end
+    end
+    store_int(pos_box, 0, p)
+    return dp
+end
+
+func json_skip_value(data: Buffer, pos_box: Buffer, n: Int) -> Unit
+    var p: Int = json_skip_ws(data, load_int(pos_box, 0), n)
+    if p >= n then
+        store_int(pos_box, 0, n)
+        return
+    end
+    var c: Int = to_int(buffer_get(data, p))
+    if c == 34 then
+        var tmp: Buffer = buffer_new(16)
+        store_int(pos_box, 0, p)
+        var _sn: Int = json_parse_string(data, pos_box, n, tmp, 1)
+        return
+    end
+    if c == 123 or c == 91 then
+        var depth: Int = 1
+        p = p + 1
+        var in_str: Bool = false
+        while p < n and depth > 0 do
+            var ch: Int = to_int(buffer_get(data, p))
+            if in_str then
+                if ch == 92 then
+                    p = p + 1
+                else
+                    if ch == 34 then
+                        in_str = false
+                    end
+                end
+            else
+                if ch == 34 then
+                    in_str = true
+                else
+                    if ch == 123 or ch == 91 then
+                        depth = depth + 1
+                    end
+                    if ch == 125 or ch == 93 then
+                        depth = depth - 1
+                    end
+                end
+            end
+            p = p + 1
+        end
+        store_int(pos_box, 0, p)
+        return
+    end
+    while p < n do
+        var ch2: Int = to_int(buffer_get(data, p))
+        if ch2 == 44 or ch2 == 125 or ch2 == 93 or ch2 == 32 or ch2 == 10 or ch2 == 13 then
+            break
+        end
+        p = p + 1
+    end
+    store_int(pos_box, 0, p)
+end
+
+func buf_eq_lit(b: Buffer, n: Int, lit: Bytes) -> Bool
+    var ln: Int = byte_count(lit)
+    if n != ln then return false end
+    var i: Int = 0
+    while i < ln do
+        if buffer_get(b, i) != byte_at(lit, i) then return false end
+        i = i + 1
+    end
+    return true
+end
+
+func cmd_xinhua(kind: Bytes, json_path: Bytes, out_path: Bytes) -> Int
+    var lb: Buffer = buffer_new(8)
+    var data: Buffer = read_file_mmap(json_path, lb)
+    var n: Int = load_int(lb, 0)
+    if n <= 0 then
+        err_ln("ERR: failed to open xinhua JSON")
+        return 2
+    end
+    var meta: Buffer = buffer_new(16)
+    var out: Buffer = wr_init(8388608, meta, meta)
+    out = wr_header(out, meta)
+
+    var pbox: Buffer = buffer_new(8)
+    var kbuf: Buffer = buffer_new(64)
+    var nm_b: Buffer = buffer_new(300)
+    var ph_b: Buffer = buffer_new(512)
+    var se_b: Buffer = buffer_new(260)
+    var sc_b: Buffer = buffer_new(512)
+    var ca_b: Buffer = buffer_new(1040)
+    var rad_b: Buffer = buffer_new(32)
+    var str_b: Buffer = buffer_new(16)
+
+    var p: Int = json_skip_ws(data, 0, n)
+    if p >= n or to_int(buffer_get(data, p)) != 91 then
+        err_ln("ERR: expected JSON array '['")
+        return 2
+    end
+    p = p + 1
+    var code: Int = 1
+
+    while p < n do
+        p = json_skip_ws(data, p, n)
+        if p >= n or to_int(buffer_get(data, p)) == 93 then
+            break
+        end
+        if to_int(buffer_get(data, p)) == 44 then
+            p = p + 1
+            p = json_skip_ws(data, p, n)
+        end
+        if p >= n or to_int(buffer_get(data, p)) != 123 then
+            break
+        end
+        p = p + 1
+        var nm_n: Int = 0
+        var ph_n: Int = 0
+        var se_n: Int = 0
+        var sc_n: Int = 0
+        var ca_n: Int = 0
+        var strokes_n: Int = 0
+        var rad_n: Int = 0
+
+        while p < n do
+            p = json_skip_ws(data, p, n)
+            if p >= n or to_int(buffer_get(data, p)) == 125 then
+                p = p + 1
+                break
+            end
+            if to_int(buffer_get(data, p)) == 44 then
+                p = p + 1
+                p = json_skip_ws(data, p, n)
+            end
+            if p >= n or to_int(buffer_get(data, p)) != 34 then
+                break
+            end
+            store_int(pbox, 0, p)
+            var kn: Int = json_parse_string(data, pbox, n, kbuf, 60)
+            p = json_skip_ws(data, load_int(pbox, 0), n)
+            if p < n and to_int(buffer_get(data, p)) == 58 then
+                p = p + 1
+            end
+            p = json_skip_ws(data, p, n)
+            store_int(pbox, 0, p)
+
+            if buf_eq_lit(kbuf, kn, "word") or buf_eq_lit(kbuf, kn, "ci") or buf_eq_lit(kbuf, kn, "riddle") then
+                nm_n = json_parse_string(data, pbox, n, nm_b, 256)
+            else
+                if buf_eq_lit(kbuf, kn, "pinyin") then
+                    se_n = json_parse_string(data, pbox, n, se_b, 200)
+                else
+                    if buf_eq_lit(kbuf, kn, "radicals") then
+                        rad_n = json_parse_string(data, pbox, n, rad_b, 24)
+                    else
+                        if buf_eq_lit(kbuf, kn, "strokes") then
+                            strokes_n = json_parse_string(data, pbox, n, str_b, 12)
+                        else
+                            if buf_eq_lit(kbuf, kn, "explanation") or buf_eq_lit(kbuf, kn, "answer") then
+                                ca_n = json_parse_string(data, pbox, n, ca_b, 1024)
+                            else
+                                if buf_eq_lit(kbuf, kn, "derivation") then
+                                    sc_n = json_parse_string(data, pbox, n, sc_b, 480)
+                                else
+                                    json_skip_value(data, pbox, n)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            p = load_int(pbox, 0)
+        end
+
+        if nm_n > 0 then
+            var pp: Int = append_str_to(ph_b, 0, "xinhua:", 500)
+            pp = append_str_to(ph_b, pp, kind, 500)
+            if rad_n > 0 then
+                pp = append_str_to(ph_b, pp, ";部首:", 500)
+                pp = append_slice_to(ph_b, pp, rad_b, 0, rad_n, 500)
+            end
+            if strokes_n > 0 then
+                pp = append_str_to(ph_b, pp, ";笔画:", 500)
+                pp = append_slice_to(ph_b, pp, str_b, 0, strokes_n, 500)
+            end
+            ph_n = pp
+            if sc_n == 0 then
+                sc_n = append_str_to(sc_b, 0, "中华汉语辞书/MIT", 480)
+            end
+            if ca_n == 0 then
+                ca_n = append_str_to(ca_b, 0, "辞书释义索引", 1024)
+            end
+            var cat: Int = 6
+            if str_eq(kind, "word") then cat = 1 end
+            if str_eq(kind, "xiehouyu") then cat = 6 end
+            out = wr_row_buf_phys(
+                out, meta, code, cat,
+                nm_b, nm_n,
+                ph_b, ph_n,
+                se_b, se_n,
+                sc_b, sc_n,
+                ca_b, ca_n,
+                "字典检索/语义解释", 0, 1
+            )
+            code = code + 1
+        end
+    end
+
+    var total_b: Int = load_int(meta, 0)
+    if fm.write_buffer_overwrite(out_path, out, total_b) != 0 then
+        err_ln("ERR: write output TSV failed")
+        return 3
+    end
+    out_ln(concat_summary("HZ5P2_XINHUA_OK", 1, code - 1, total_b))
+    return 0
+end
+
+# =============================================================================
+# 3. cjkvi/cjkvi-ids (GPLv2 / CHISE — OPTIONAL EXTERNAL SIDE-TABLE ONLY!)
+#    Line format: U+XXXX\t<char>\t<IDS...>
+# =============================================================================
+func cmd_ids(ids_path: Bytes, out_path: Bytes) -> Int
+    var lb: Buffer = buffer_new(8)
+    var data: Buffer = read_file_mmap(ids_path, lb)
+    var n: Int = load_int(lb, 0)
+    if n <= 0 then
+        err_ln("ERR: failed to open ids.txt")
+        return 2
+    end
+    var meta: Buffer = buffer_new(16)
+    var out: Buffer = wr_init(4194304, meta, meta)
+    out = wr_header(out, meta)
+    var nm_b: Buffer = buffer_new(64)
+    var ph_b: Buffer = buffer_new(512)
+    var se_b: Buffer = buffer_new(128)
+    var sc_b: Buffer = buffer_new(64)
+    var ca_b: Buffer = buffer_new(512)
+    var code: Int = 1
+    var pos: Int = 0
+    while pos < n do
+        var le: Int = pos
+        while le < n and to_int(buffer_get(data, le)) != 10 do
+            le = le + 1
+        end
+        var e: Int = le
+        if e > pos and to_int(buffer_get(data, e - 1)) == 13 then
+            e = e - 1
+        end
+        if e > pos and to_int(buffer_get(data, pos)) != 35 and to_int(buffer_get(data, pos)) != 59 then
+            var t1: Int = pos
+            while t1 < e and to_int(buffer_get(data, t1)) != 9 do
+                t1 = t1 + 1
+            end
+            var t2: Int = t1 + 1
+            while t2 < e and to_int(buffer_get(data, t2)) != 9 do
+                t2 = t2 + 1
+            end
+            if t1 < e and t2 < e then
+                var t3: Int = t2 + 1
+                while t3 < e and to_int(buffer_get(data, t3)) != 9 do
+                    t3 = t3 + 1
+                end
+                var nm_n: Int = copy_slice_to(nm_b, t1 + 1, t2, data, 32)
+                if nm_n > 0 then
+                    var pp: Int = append_str_to(ph_b, 0, "IDS=", 500)
+                    pp = append_slice_to(ph_b, pp, data, t2 + 1, t3, 500)
+                    var sp: Int = append_slice_to(se_b, 0, data, pos, t1, 64)
+                    var scp: Int = append_str_to(sc_b, 0, "汉字部件结构/GPLv2-OPT-IN", 64)
+                    var cp: Int = append_str_to(ca_b, 0, "IDS:", 500)
+                    cp = append_slice_to(ca_b, cp, data, t2 + 1, e, 500)
+                    out = wr_row_buf_phys(
+                        out, meta, code, 4,
+                        nm_b, nm_n, ph_b, pp, se_b, sp, sc_b, scp, ca_b, cp,
+                        "部件拆解/字形检索", 0, 1
+                    )
+                    code = code + 1
+                end
+            end
+        end
+        pos = le + 1
+    end
+    var total_b: Int = load_int(meta, 0)
+    if fm.write_buffer_overwrite(out_path, out, total_b) != 0 then
+        err_ln("ERR: write output TSV failed")
+        return 3
+    end
+    out_ln(concat_summary("HZ5P2_IDS_GPL_OK", 1, code - 1, total_b))
+    return 0
+end
+
+# =============================================================================
+# 4. OpenHowNet sememe dictionary (`NO.=/W_C=/G_C=/DEF=` or `word\tdef` TSV)
+# =============================================================================
+func slice_starts(data: Buffer, a: Int, b: Int, lit: Bytes) -> Bool
+    var ln: Int = byte_count(lit)
+    if b - a < ln then return false end
+    var i: Int = 0
+    while i < ln do
+        if buffer_get(data, a + i) != byte_at(lit, i) then return false end
+        i = i + 1
+    end
+    return true
+end
+
+func cmd_hownet(src_path: Bytes, out_path: Bytes) -> Int
+    var lb: Buffer = buffer_new(8)
+    var data: Buffer = read_file_mmap(src_path, lb)
+    var n: Int = load_int(lb, 0)
+    if n <= 0 then
+        err_ln("ERR: failed to open OpenHowNet file")
+        return 2
+    end
+    var meta: Buffer = buffer_new(16)
+    var out: Buffer = wr_init(4194304, meta, meta)
+    out = wr_header(out, meta)
+    var nm_b: Buffer = buffer_new(260)
+    var nm_n: Int = 0
+    var pos_b: Buffer = buffer_new(64)
+    var pos_n: Int = 0
+    var def_b: Buffer = buffer_new(1040)
+    var def_n: Int = 0
+    var ph_b: Buffer = buffer_new(128)
+    var sc_b: Buffer = buffer_new(64)
+    var sc_n: Int = append_str_to(sc_b, 0, "OpenHowNet义原知识库", 64)
+    var code: Int = 1
+    var p: Int = 0
+    while p < n do
+        var le: Int = p
+        while le < n and to_int(buffer_get(data, le)) != 10 do
+            le = le + 1
+        end
+        var e: Int = le
+        if e > p and to_int(buffer_get(data, e - 1)) == 13 then
+            e = e - 1
+        end
+        if slice_starts(data, p, e, "NO.=") then
+            if nm_n > 0 and def_n > 0 then
+                var pp: Int = append_str_to(ph_b, 0, "POS=", 120)
+                pp = append_slice_to(ph_b, pp, pos_b, 0, pos_n, 120)
+                out = wr_row_buf_phys(out, meta, code, 6, nm_b, nm_n, ph_b, pp, pos_b, pos_n, sc_b, sc_n, def_b, def_n, "义原组合/概念关联", 0, 1)
+                code = code + 1
+            end
+            nm_n = 0
+            pos_n = 0
+            def_n = 0
+        else
+            if slice_starts(data, p, e, "W_C=") then
+                nm_n = copy_slice_to(nm_b, p + 4, e, data, 256)
+            else
+                if slice_starts(data, p, e, "G_C=") then
+                    pos_n = copy_slice_to(pos_b, p + 4, e, data, 48)
+                else
+                    if slice_starts(data, p, e, "DEF=") then
+                        def_n = copy_slice_to(def_b, p + 4, e, data, 1024)
+                    else
+                        # Fallback: simple word\tsememe_def TSV line
+                        var tab: Int = p
+                        while tab < e and to_int(buffer_get(data, tab)) != 9 do
+                            tab = tab + 1
+                        end
+                        if tab < e and tab > p then
+                            var wlen: Int = copy_slice_to(nm_b, p, tab, data, 256)
+                            var dlen: Int = copy_slice_to(def_b, tab + 1, e, data, 1024)
+                            var p0: Int = append_str_to(ph_b, 0, "SEMEME", 120)
+                            out = wr_row_buf_phys(out, meta, code, 6, nm_b, wlen, ph_b, p0, pos_b, 0, sc_b, sc_n, def_b, dlen, "义原组合/概念关联", 0, 1)
+                            code = code + 1
+                            nm_n = 0
+                            def_n = 0
+                        end
+                    end
+                end
+            end
+        end
+        p = le + 1
+    end
+    if nm_n > 0 and def_n > 0 then
+        var pp2: Int = append_str_to(ph_b, 0, "POS=", 120)
+        pp2 = append_slice_to(ph_b, pp2, pos_b, 0, pos_n, 120)
+        out = wr_row_buf_phys(out, meta, code, 6, nm_b, nm_n, ph_b, pp2, pos_b, pos_n, sc_b, sc_n, def_b, def_n, "义原组合/概念关联", 0, 1)
+        code = code + 1
+    end
+    var total_b: Int = load_int(meta, 0)
+    if fm.write_buffer_overwrite(out_path, out, total_b) != 0 then
+        err_ln("ERR: write output TSV failed")
+        return 3
+    end
+    out_ln(concat_summary("HZ5P2_HOWNET_OK", 1, code - 1, total_b))
+    return 0
+end
+
+# =============================================================================
+# 5. Strict 10-column HZ5P2 TSV validator (mirrors Jin `hz5e_build_tsv_bytes`)
+# =============================================================================
+func parse_i64_check(b: Buffer, a: Int, len: Int, ok_box: Buffer) -> Int
+    if len <= 0 then
+        store_int(ok_box, 0, 0)
+        return 0
+    end
+    var i: Int = 0
+    var neg: Bool = false
+    if to_int(buffer_get(b, a)) == 45 then
+        neg = true
+        i = 1
+        if len == 1 then
+            store_int(ok_box, 0, 0)
+            return 0
+        end
+    end
+    var v: Int = 0
+    while i < len do
+        var c: Int = to_int(buffer_get(b, a + i))
+        if c < 48 or c > 57 then
+            store_int(ok_box, 0, 0)
+            return 0
+        end
+        v = v * 10 + (c - 48)
+        i = i + 1
+    end
+    store_int(ok_box, 0, 1)
+    if neg then return 0 - v end
+    return v
+end
+
+func cmd_validate(tsv_path: Bytes) -> Int
+    var lb: Buffer = buffer_new(8)
+    var data: Buffer = read_file_mmap(tsv_path, lb)
+    var n: Int = load_int(lb, 0)
+    if n <= 0 then
+        err_ln("ERR: cannot open TSV")
+        return 2
+    end
+    var pos: Int = 0
+    var first: Bool = true
+    var rows: Int = 0
+    var ok_box: Buffer = buffer_new(8)
+    var coff: Buffer = buffer_new(80)
+    var clen: Buffer = buffer_new(80)
+    while pos < n do
+        var le: Int = pos
+        while le < n and to_int(buffer_get(data, le)) != 10 do
+            le = le + 1
+        end
+        var e: Int = le
+        if e > pos and to_int(buffer_get(data, e - 1)) == 13 then
+            e = e - 1
+        end
+        if e > pos then
+            if first then
+                first = false
+                if not slice_starts(data, pos, e, "code\tcategory\tname_zh\t") then
+                    err_ln("ERR: missing HZ5P2 10-column header")
+                    return 3
+                end
+            else
+                var c: Int = 0
+                var cs: Int = pos
+                var p: Int = pos
+                while p <= e do
+                    if p == e or to_int(buffer_get(data, p)) == 9 then
+                        if c >= 10 then
+                            err_ln("ERR: row has more than 10 tab columns")
+                            return 4
+                        end
+                        store_int(coff, c * 8, cs)
+                        store_int(clen, c * 8, p - cs)
+                        c = c + 1
+                        cs = p + 1
+                    end
+                    p = p + 1
+                end
+                if c != 10 then
+                    err_ln("ERR: row does not have exactly 10 tab columns")
+                    return 4
+                end
+                var code: Int = parse_i64_check(data, load_int(coff, 0), load_int(clen, 0), ok_box)
+                if load_int(ok_box, 0) == 0 or code <= 0 then
+                    err_ln("ERR: invalid code column")
+                    return 5
+                end
+                var _cat: Int = parse_i64_check(data, load_int(coff, 8), load_int(clen, 8), ok_box)
+                if load_int(ok_box, 0) == 0 then
+                    err_ln("ERR: invalid category column")
+                    return 6
+                end
+                var _dm: Int = parse_i64_check(data, load_int(coff, 64), load_int(clen, 64), ok_box)
+                if load_int(ok_box, 0) == 0 then
+                    err_ln("ERR: invalid default_mat column")
+                    return 7
+                end
+                var _da: Int = parse_i64_check(data, load_int(coff, 72), load_int(clen, 72), ok_box)
+                if load_int(ok_box, 0) == 0 then
+                    err_ln("ERR: invalid default_aff column")
+                    return 8
+                end
+                var fi: Int = 2
+                while fi <= 7 do
+                    if load_int(clen, fi * 8) > 65535 then
+                        err_ln("ERR: UTF-8 field exceeds u16 65535 B limit")
+                        return 9
+                    end
+                    fi = fi + 1
+                end
+                rows = rows + 1
+            end
+        end
+        pos = le + 1
+    end
+    out_ln(concat_summary("HZ5P2_TSV_VALID_OK", 1, rows, n))
+    return 0
+end
+
+func main() -> Int
+    var ac: Int = argc()
+    if ac < 2 then
+        err_ln("Usage: qi_build_hz5p <thuocl <dir> <out.tsv> | xinhua <word|ci|idiom|xiehouyu> <json> <out.tsv> | ids <ids.txt> <out.tsv> | hownet <file> <out.tsv> | validate <tsv>>")
+        return 1
+    end
+    var cmd: Bytes = get_arg(0)
+    if str_eq(cmd, "thuocl") and ac >= 3 then
+        return cmd_thuocl(get_arg(1), get_arg(2))
+    end
+    if str_eq(cmd, "xinhua") and ac >= 4 then
+        return cmd_xinhua(get_arg(1), get_arg(2), get_arg(3))
+    end
+    if str_eq(cmd, "ids") and ac >= 3 then
+        return cmd_ids(get_arg(1), get_arg(2))
+    end
+    if str_eq(cmd, "hownet") and ac >= 3 then
+        return cmd_hownet(get_arg(1), get_arg(2))
+    end
+    if str_eq(cmd, "validate") and ac >= 2 then
+        return cmd_validate(get_arg(1))
+    end
+    err_ln("ERR: unknown subcommand or missing args")
+    return 1
+end
