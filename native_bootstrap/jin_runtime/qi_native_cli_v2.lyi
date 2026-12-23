@@ -5608,7 +5608,7 @@ func cmd_build_aot_target(lybc_path: Bytes, out_path: Bytes, target: Bytes, entr
     var out_dir_a: Bytes = parent_dir(lyi_out)
     var slim_dst: Bytes = concat2(out_dir_a, "\\qi_aot_runtime_slim.lyi")
     var copied_slim: Bool = false
-    if not fs.fs_exists(slim_dst) and fs.fs_exists(slim_src) then
+    if (not is_bm_t) and (not fs.fs_exists(slim_dst)) and fs.fs_exists(slim_src) then
         var _ws: Int = fm.write_file_overwrite(slim_dst, read_file_bytes(slim_src))
         copied_slim = true
     end

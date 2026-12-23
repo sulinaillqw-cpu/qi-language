@@ -203,16 +203,45 @@ func bm_flat_struct_fields(prog: Buffer, tid: Int) -> Int
     return m_cnt
 end
 
+func bm_flat_list_elem_bytes(prog: Buffer, lid: Int) -> Int
+    var list_cnt: Int = load_int(prog, 104)
+    if lid < 0 or lid >= list_cnt then
+        return -1
+    end
+    var le: Int = load_int(prog, 96) + lid * 16
+    var et: Int = load_int(prog, le + 0)
+    var etid: Int = load_int(prog, le + 8)
+    if et == 2 or et == 3 then
+        return 8
+    end
+    if et == 6 then
+        var fc: Int = bm_flat_struct_fields(prog, etid)
+        if fc >= 0 then
+            return fc * 8
+        end
+    end
+    return -1
+end
+
 export func emit_baremetal_invoke_buf(ob: Buffer, pos_box: Buffer, prog: Buffer, id_entry: Int) -> Unit
     var supported: Bool = false
     var in_bytes: Int = 0
+    var in_stride: Int = 0
+    var in_list_tag: Int = 0
+    var in_list_tid: Int = 0
+    var in_list_fc: Int = 0
     var out_bytes: Int = 0
+    var out_stride: Int = 0
+    var out_list_tag: Int = 0
+    var out_list_fc: Int = 0
+    var fixed_pcnt: Int = 0
     var p_start: Int = 0
     var p_cnt: Int = 0
     var ret_tag: Int = 0
     var ret_tid: Int = 0
     var ret_fc: Int = 0
     var param_sig_tbl: Int = load_int(prog, 88)
+    var list_tbl: Int = load_int(prog, 96)
 
     if id_entry >= 0 then
         var fn_sig_tbl: Int = load_int(prog, 80)
@@ -221,6 +250,7 @@ export func emit_baremetal_invoke_buf(ob: Buffer, pos_box: Buffer, prog: Buffer,
         p_cnt = load_int(prog, fs_off + 8)
         ret_tag = load_int(prog, fs_off + 16)
         ret_tid = load_int(prog, fs_off + 24)
+        fixed_pcnt = p_cnt
         if p_cnt >= 0 and p_cnt <= 16 then
             supported = true
             var pi: Int = 0
@@ -238,8 +268,23 @@ export func emit_baremetal_invoke_buf(ob: Buffer, pos_box: Buffer, prog: Buffer,
                         end
                         in_bytes = in_bytes + fc * 8
                     else
-                        supported = false
-                        break
+                        if pt == 7 and pi == p_cnt - 1 then
+                            var ebytes: Int = bm_flat_list_elem_bytes(prog, ptid)
+                            if ebytes <= 0 then
+                                supported = false
+                                break
+                            end
+                            in_stride = ebytes
+                            in_list_tag = load_int(prog, list_tbl + ptid * 16 + 0)
+                            in_list_tid = load_int(prog, list_tbl + ptid * 16 + 8)
+                            if in_list_tag == 6 then
+                                in_list_fc = bm_flat_struct_fields(prog, in_list_tid)
+                            end
+                            fixed_pcnt = p_cnt - 1
+                        else
+                            supported = false
+                            break
+                        end
                     end
                 end
                 pi = pi + 1
@@ -260,18 +305,38 @@ export func emit_baremetal_invoke_buf(ob: Buffer, pos_box: Buffer, prog: Buffer,
                             out_bytes = ret_fc * 8
                         end
                     else
-                        supported = false
+                        if ret_tag == 7 then
+                            var obytes: Int = bm_flat_list_elem_bytes(prog, ret_tid)
+                            if obytes <= 0 then
+                                supported = false
+                            else
+                                out_stride = obytes
+                                out_bytes = 0
+                                out_list_tag = load_int(prog, list_tbl + ret_tid * 16 + 0)
+                                if out_list_tag == 6 then
+                                    out_list_fc = bm_flat_struct_fields(prog, load_int(prog, list_tbl + ret_tid * 16 + 8))
+                                end
+                            end
+                        else
+                            supported = false
+                        end
                     end
                 end
             end
         end
     end
 
-    es(ob, pos_box, "# Flat little-endian i64-word caller-buffer ABI (Bool/Int/flat Struct of Bool/Int)\n")
+    es(ob, pos_box, "# Flat little-endian caller-buffer ABI (Bool/Int/flat Struct + optional trailing List<FlatStruct> -> List<FlatStruct>)\n")
     es(ob, pos_box, "# Returns >=0 bytes written to out_buf, or negative error: -10=SCRATCH -11=FUEL -12=CAP -13=APP -14=BAD_IN -15=BAD_OUT -16=UNSUPPORTED_SIG\n")
     es(ob, pos_box, "export func qi_bm_in_bytes() -> Int\n    return ")
     if supported then
         ei(ob, pos_box, in_bytes)
+    else
+        es(ob, pos_box, "-16")
+    end
+    es(ob, pos_box, "\nend\n\nexport func qi_bm_in_stride() -> Int\n    return ")
+    if supported then
+        ei(ob, pos_box, in_stride)
     else
         es(ob, pos_box, "-16")
     end
@@ -281,15 +346,31 @@ export func emit_baremetal_invoke_buf(ob: Buffer, pos_box: Buffer, prog: Buffer,
     else
         es(ob, pos_box, "-16")
     end
+    es(ob, pos_box, "\nend\n\nexport func qi_bm_out_stride() -> Int\n    return ")
+    if supported then
+        ei(ob, pos_box, out_stride)
+    else
+        es(ob, pos_box, "-16")
+    end
     es(ob, pos_box, "\nend\n\nexport func qi_bm_invoke_buf(scratch: Buffer, in_buf: Buffer, in_off: Int, in_len: Int, out_buf: Buffer, out_off: Int, out_cap: Int) -> Int\n")
     es(ob, pos_box, "    if buffer_len(scratch) < 512 then\n        return -10\n    end\n")
     if not supported then
         es(ob, pos_box, "    store_int(scratch, 0, 16)\n    store_int(scratch, 472, 16)\n    return -16\nend\n")
         return
     end
-    es(ob, pos_box, "    if in_off < 0 or in_len < ")
-    ei(ob, pos_box, in_bytes)
-    es(ob, pos_box, " or in_off + in_len > buffer_len(in_buf) then\n        store_int(scratch, 0, 14)\n        store_int(scratch, 472, 14)\n        return -14\n    end\n")
+    if in_stride > 0 then
+        es(ob, pos_box, "    if in_off < 0 or in_len < ")
+        ei(ob, pos_box, in_bytes)
+        es(ob, pos_box, " or in_off + in_len > buffer_len(in_buf) or ((in_len - ")
+        ei(ob, pos_box, in_bytes)
+        es(ob, pos_box, ") % ")
+        ei(ob, pos_box, in_stride)
+        es(ob, pos_box, ") != 0 then\n        store_int(scratch, 0, 14)\n        store_int(scratch, 472, 14)\n        return -14\n    end\n")
+    else
+        es(ob, pos_box, "    if in_off < 0 or in_len < ")
+        ei(ob, pos_box, in_bytes)
+        es(ob, pos_box, " or in_off + in_len > buffer_len(in_buf) then\n        store_int(scratch, 0, 14)\n        store_int(scratch, 472, 14)\n        return -14\n    end\n")
+    end
     es(ob, pos_box, "    if out_off < 0 or out_cap < ")
     ei(ob, pos_box, out_bytes)
     es(ob, pos_box, " or out_off + out_cap > buffer_len(out_buf) then\n        store_int(scratch, 0, 15)\n        store_int(scratch, 472, 15)\n        return -15\n    end\n")
@@ -298,7 +379,7 @@ export func emit_baremetal_invoke_buf(ob: Buffer, pos_box: Buffer, prog: Buffer,
     var type_tbl_e: Int = load_int(prog, 64)
     var cur_in: Int = 0
     var ej: Int = 0
-    while ej < p_cnt do
+    while ej < fixed_pcnt do
         var ept: Int = load_int(prog, param_sig_tbl + (p_start + ej) * 24 + 0)
         var eptid: Int = load_int(prog, param_sig_tbl + (p_start + ej) * 24 + 8)
         if ept == 2 or ept == 3 then
@@ -339,6 +420,48 @@ export func emit_baremetal_invoke_buf(ob: Buffer, pos_box: Buffer, prog: Buffer,
         ej = ej + 1
     end
 
+    if in_stride > 0 then
+        es(ob, pos_box, "    var _bl_n: Int = (in_len - ")
+        ei(ob, pos_box, in_bytes)
+        es(ob, pos_box, ") / ")
+        ei(ob, pos_box, in_stride)
+        es(ob, pos_box, "\n    var _bp_")
+        ei(ob, pos_box, fixed_pcnt)
+        es(ob, pos_box, ": Int = ln(scratch)\n    var _bi: Int = 0\n    while _bi < _bl_n do\n        var _boff: Int = in_off + ")
+        ei(ob, pos_box, in_bytes)
+        es(ob, pos_box, " + _bi * ")
+        ei(ob, pos_box, in_stride)
+        es(ob, pos_box, "\n")
+        if in_list_tag == 6 then
+            es(ob, pos_box, "        var _belem: Int = mk(scratch, ")
+            ei(ob, pos_box, in_list_tid)
+            es(ob, pos_box, ", ")
+            ei(ob, pos_box, in_list_fc)
+            es(ob, pos_box, ")\n        if load_int(scratch, 0) != 0 then\n            var _bler: Int = load_int(scratch, 0)\n            store_int(scratch, 472, _bler)\n            return 0 - _bler\n        end\n")
+            var lfk: Int = 0
+            while lfk < in_list_fc do
+                es(ob, pos_box, "        wf(scratch, _belem, ")
+                ei(ob, pos_box, lfk)
+                es(ob, pos_box, ", load_int(in_buf, _boff + ")
+                ei(ob, pos_box, lfk * 8)
+                es(ob, pos_box, "))\n")
+                lfk = lfk + 1
+            end
+            es(ob, pos_box, "        _bp_")
+            ei(ob, pos_box, fixed_pcnt)
+            es(ob, pos_box, " = la(scratch, _bp_")
+            ei(ob, pos_box, fixed_pcnt)
+            es(ob, pos_box, ", _belem)\n")
+        else
+            es(ob, pos_box, "        _bp_")
+            ei(ob, pos_box, fixed_pcnt)
+            es(ob, pos_box, " = la(scratch, _bp_")
+            ei(ob, pos_box, fixed_pcnt)
+            es(ob, pos_box, ", load_int(in_buf, _boff))\n")
+        end
+        es(ob, pos_box, "        if load_int(scratch, 0) != 0 then\n            var _bla: Int = load_int(scratch, 0)\n            store_int(scratch, 472, _bla)\n            return 0 - _bla\n        end\n        _bi = _bi + 1\n    end\n")
+    end
+
     if ret_tag == 0 then
         es(ob, pos_box, "    qf_")
     else
@@ -360,18 +483,40 @@ export func emit_baremetal_invoke_buf(ob: Buffer, pos_box: Buffer, prog: Buffer,
         if ret_tag == 2 or ret_tag == 3 then
             es(ob, pos_box, "    store_int(out_buf, out_off, _bres)\n    return 8\nend\n")
         else
-            var rf_i: Int = 0
-            while rf_i < ret_fc do
-                es(ob, pos_box, "    store_int(out_buf, out_off + ")
-                ei(ob, pos_box, rf_i * 8)
-                es(ob, pos_box, ", rf(scratch, _bres, ")
-                ei(ob, pos_box, rf_i)
-                es(ob, pos_box, "))\n")
-                rf_i = rf_i + 1
+            if ret_tag == 6 then
+                var rf_i: Int = 0
+                while rf_i < ret_fc do
+                    es(ob, pos_box, "    store_int(out_buf, out_off + ")
+                    ei(ob, pos_box, rf_i * 8)
+                    es(ob, pos_box, ", rf(scratch, _bres, ")
+                    ei(ob, pos_box, rf_i)
+                    es(ob, pos_box, "))\n")
+                    rf_i = rf_i + 1
+                end
+                es(ob, pos_box, "    return ")
+                ei(ob, pos_box, out_bytes)
+                es(ob, pos_box, "\nend\n")
+            else
+                es(ob, pos_box, "    var _bout_n: Int = ll(scratch, _bres)\n    var _bout_bytes: Int = _bout_n * ")
+                ei(ob, pos_box, out_stride)
+                es(ob, pos_box, "\n    if out_cap < _bout_bytes then\n        store_int(scratch, 0, 15)\n        store_int(scratch, 472, 15)\n        return -15\n    end\n    var _oi: Int = 0\n    while _oi < _bout_n do\n        var _ooff: Int = out_off + _oi * ")
+                ei(ob, pos_box, out_stride)
+                es(ob, pos_box, "\n        var _ov: Int = lg(scratch, _bres, _oi)\n")
+                if out_list_tag == 6 then
+                    var ofk: Int = 0
+                    while ofk < out_list_fc do
+                        es(ob, pos_box, "        store_int(out_buf, _ooff + ")
+                        ei(ob, pos_box, ofk * 8)
+                        es(ob, pos_box, ", rf(scratch, _ov, ")
+                        ei(ob, pos_box, ofk)
+                        es(ob, pos_box, "))\n")
+                        ofk = ofk + 1
+                    end
+                else
+                    es(ob, pos_box, "        store_int(out_buf, _ooff, _ov)\n")
+                end
+                es(ob, pos_box, "        _oi = _oi + 1\n    end\n    return _bout_bytes\nend\n")
             end
-            es(ob, pos_box, "    return ")
-            ei(ob, pos_box, out_bytes)
-            es(ob, pos_box, "\nend\n")
         end
     end
 end

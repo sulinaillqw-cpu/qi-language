@@ -1,6 +1,6 @@
 # 奇语言 Qi v3.3 现役实测与验收报告
 
-> 更新日期：2026-12-23 · 引擎版本：`3.2.3-native` · 平台：Windows x64 + WSL2 Ubuntu 6.6 x86_64 · 工具链：Jin `0.59.0-self-dev / v55.11`（`9744f76`，含 `035ab40` 严格 RFC 3629 `hz5_security_normalize`、`eee9e00` Linux x64 SysV AVX-512F `DLUT1` 与 `ac_simd` 便携回退/`AC_FLAG_ASCII_CI`，4 GiB 编译器 Arena + `region`/token 复用，100% `--strict-unsafe`，零 `--allow-legacy-unsafe`）
+> 更新日期：2026-12-23 · 引擎版本：`3.2.3-native` · 平台：Windows x64 + WSL2 Ubuntu 6.6 x86_64 · 工具链：Jin `0.59.0-self-dev / v55.11`（`a835b36`，含 `035ab40` 严格 RFC 3629 `hz5_security_normalize`、`eee9e00` Linux x64 SysV AVX-512F `DLUT1`、`9744f76` `ac_simd` 便携回退/`AC_FLAG_ASCII_CI` 与 `baremetal-arm64` EL1 增强，4 GiB 编译器 Arena + `region`/token 复用，100% `--strict-unsafe`，零 `--allow-legacy-unsafe`）
 >
 > 历史 `3.2.1-native`（2026-12-17）逐轮计时与原始证据保留于 [verification/releases/qi_v321_native/](verification/releases/qi_v321_native/) 与 Git 历史（`git show 022019d:CHECK_REPORT.md`）。
 
@@ -9,13 +9,13 @@
 | 项目 | 实测值 |
 |---|---|
 | 自举编译器 `qic_v2.lybc` | `1,401,753 B`（`274` 函数 / `76,353` 指令，`C2=1,299 ms`、`C3=1,376 ms`，`C2 == C3` SHA-256 `E9C17982E4307ACB6EDA5E53572D066142A3073B4C6133BBDDD475F1841058C4`） |
-| 原生 AOT 编译器库 `qic_v2_aot.dll/.so` | Win `3,184,640 B` / Linux `3,191,496 B`（`AOT_GEN_OK elapsed_ms=81`；同步 `aot_link_and_merge` 导入别名遮蔽，修复 C7 `AOT_ON` 偏差） |
+| 原生 AOT 编译器库 `qic_v2_aot.dll/.so` | Win `3,185,152 B` / Linux `3,191,496 B`（`AOT_GEN_OK elapsed_ms=282`；同步 `aot_link_and_merge` 导入别名遮蔽，修复 C7 `AOT_ON` 偏差） |
 | 预编译标准库 `qi_std.qlib` | `954,465 B`（`14` 个具体 EN 模块，绑定 `qic_v2.lybc` SHA-256 `e9c17982...` + 双重 CRC-32C，失配 Fail-Closed 回退源码；`-CompilerOnly` 现自动重编/清理过期 `.qlib`） |
-| 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.59.0-self-dev`、`9744f76`、`lyi.exe` SHA-256 `5BA3F3B5...`、`stdlib.jlib` `280952DA...`） |
-| 单核 CLI & 运行时体积（`0` 条 `std/qi_*` 静态依赖） | `qi-native.exe` `4,536,832 B` / `qi-native-linux` `4,350,664 B`；`qi_runtime_jin.dll` `2,287,104 B` / `libqi_runtime_jin.so` `2,269,896 B`；`qi_lybc_aot_to_jin.exe` `830,976 B` |
+| 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.59.0-self-dev`、`a835b36`、`lyi.exe` SHA-256 `E398AD40...`、`stdlib.jlib` `8B9CF16A...`） |
+| 单核 CLI & 运行时体积（`0` 条 `std/qi_*` 静态依赖） | `qi-native.exe` `4,537,344 B` / `qi-native-linux` `4,350,664 B`；`qi_runtime_jin.dll` `2,287,104 B` / `libqi_runtime_jin.so` `2,269,896 B`；`qi_lybc_aot_to_jin.exe` `859,136 B` |
 | 编译峰值 WS（`--opt=2`，Slice 4 收口时历史基线） | `qi-native` Win `351.6 MiB`（较 `484.9 MiB` **-133.3 MiB**）/ Linux `345.1 MiB`（较 `482.1 MiB` **-137.0 MiB**）；`qi_runtime_jin` Win `338.6 MiB` / Linux `333.6 MiB` |
 | Windows 原生二进制纯净度 | `8/8` PE IAT 严格为 `["kernel32.dll", "shell32.dll"]`，0% Rust / 0% Python / 0% CRT |
-| WSL2 Linux x64 实测 | `Linux 6.6.87.2-microsoft-standard-WSL2`：`libqi_runtime_jin.so` **`EXPORTS=123`（`72` 旧导出零改动 + `51` 个 `qi_runtime_rt_*`）**，`ldd` 仅 `libc.so.6`，`live0=0 live1=0`；硬化版 `verify_linux_wsl.ps1` 硬断言跨 OS `.qicart v3`、`ZH_BUILD_SHA` & `ZH3G_BUILD_SHA` 比特一致 + Phase 3g 运行、多参 `run-artifact` & `rc=2` (exit `12`)、`check --json`/`policy-report`/`replay 30/30` (`rps=2933`)/`qi_std 32/32`/`code_lint 2/2`/`jqc1` pack+verify+tamper (exit `3`)/`hanzi5` (`enc16_ns=113`)/`pcc-bench` **AVX-512F `545M_RPS` (`avx512=1`, `code_bytes=1326`, `--out-pcc` `1,570 B`, `tamper_3of3=PASS`, `73/73+23/23`)** 全绿 |
+| WSL2 Linux x64 实测 | `Linux 6.6.87.2-microsoft-standard-WSL2`：`libqi_runtime_jin.so` **`EXPORTS=123`（`72` 旧导出零改动 + `51` 个 `qi_runtime_rt_*`）**，`ldd` 仅 `libc.so.6`，`live0=0 live1=0`；硬化版 `verify_linux_wsl.ps1` 硬断言跨 OS `.qicart v3`、`ZH_BUILD_SHA` & `ZH3G_BUILD_SHA` 比特一致 + Phase 3g 运行、多参 `run-artifact` & `rc=2` (exit `12`)、`check --json`/`policy-report`/`replay 30/30` (`rps=1995`)/`qi_std 32/32`/`code_lint 2/2`/`jqc1` pack+verify+tamper (exit `3`)/`hanzi5` (`enc16_ns=73`)/`pcc-bench` **AVX-512F `424M_RPS` (`avx512=1`, `code_bytes=1326`, `--out-pcc` `1,570 B`, `tamper_3of3=PASS`, `73/73+23/23`)** 全绿 |
 | 官方库测试 | `libraries/qi_std/`：`32/32`（`169 ms`）；`libraries/qi_ext/`：`18/18` 包（含 `phys_guard`、`prosody_intent`、`rel_query_guard`、`code_lint/gen_stop_guard` 等） |
 | 端到端门禁与正确性 | `verify_zero_rust_v20.ps1`：`ALL 29/29 PASS`；`verify_correctness.ps1`：`QI_CORRECTNESS_OK checks=177`；`sdk/python/test_native.py`：`NATIVE_PYTHON_OK ABI=1 live_handles=0`；最小联调模板 [examples/qi_jin_minimal_starter/](examples/qi_jin_minimal_starter/)：`STARTER_E2E_OK`（`4/4`, `qbp1`, `.qicart v3`, `2684M_RPS` / `372 ps/op`） |
 

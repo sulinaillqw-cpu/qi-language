@@ -675,6 +675,189 @@ pub fun solve_grid(
     return out
 }
 
+// =============================================================================
+// lianyiOS Wave 3 Bare-Metal Zero-TLV Flat Node Array ABI:
+//   - QiosNode7Flat64 (64 B = 1 cache line, zero strings, zero pointers)
+//   - LayoutBox32     (32 B = 2 per cache line, feeds QIOS7BIN / rasterizer)
+//   - Direct trailing-list ABI via qi_bm_invoke_buf (hdr_bytes + N * 64 -> M * 32)
+// =============================================================================
+
+@layout(c, size = 64)
+pub struct QiosNode7Flat64 {
+    node_id: u32
+    kind: u16
+    layout_mode: u16
+    style_id: u32
+    parent_id: u32
+    base_w: i32
+    base_h: i32
+    flex_grow: i32
+    z_layer: i32
+    on_click_cb: u32
+    on_input_cb: u32
+    text_off: u32
+    text_len: u32
+    flags: u32             // bit0=visible, bit1=disabled, bit2=dirty
+    draft_owner: u32
+    reserved0: u32
+    reserved1: u32
+}
+
+@layout(c, size = 32)
+pub struct LayoutBox32 {
+    node_id: u32
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+    z_layer: i32
+    flags: u32             // bit0=visible, bit1=clipped
+    reserved0: u32
+}
+
+pub fun solve_flex_row_flat(
+    vx: Int, vy: Int, vw: Int, vh: Int,
+    pad_x: Int, pad_y: Int, gap: Int,
+    children: List<QiosNode7Flat64>
+) -> List<LayoutBox32> {
+    let n = list_length(children)
+    let out: List<LayoutBox32> = []
+    if n == 0 { return out }
+    let inner_w = vw - pad_x * 2
+    let inner_h = vh - pad_y * 2
+    if inner_w < 0 { inner_w = 0 }
+    if inner_h < 0 { inner_h = 0 }
+    let total_base = 0
+    let total_grow = 0
+    let i = 0
+    while i < n {
+        total_base = total_base + children[i].base_w
+        total_grow = total_grow + children[i].flex_grow
+        i = i + 1
+    }
+    let total_gaps = if n > 1 { gap * (n - 1) } else { 0 }
+    let free_w = inner_w - total_base - total_gaps
+    if free_w < 0 { free_w = 0 }
+    let cur_x = vx + pad_x
+    let j = 0
+    while j < n {
+        let ch = children[j]
+        let extra = if total_grow > 0 && ch.flex_grow > 0 { (free_w * ch.flex_grow) / total_grow } else { 0 }
+        let cw = ch.base_w + extra
+        let ch_h = if ch.base_h > 0 && ch.base_h <= inner_h { ch.base_h } else { inner_h }
+        out = list_append(out, LayoutBox32(node_id: ch.node_id, x: cur_x, y: vy + pad_y, w: cw, h: ch_h, z_layer: ch.z_layer, flags: 1, reserved0: 0))
+        cur_x = cur_x + cw + gap
+        j = j + 1
+    }
+    return out
+}
+
+pub fun solve_flex_col_flat(
+    vx: Int, vy: Int, vw: Int, vh: Int,
+    pad_x: Int, pad_y: Int, gap: Int,
+    children: List<QiosNode7Flat64>
+) -> List<LayoutBox32> {
+    let n = list_length(children)
+    let out: List<LayoutBox32> = []
+    if n == 0 { return out }
+    let inner_w = vw - pad_x * 2
+    let inner_h = vh - pad_y * 2
+    if inner_w < 0 { inner_w = 0 }
+    if inner_h < 0 { inner_h = 0 }
+    let total_base = 0
+    let total_grow = 0
+    let i = 0
+    while i < n {
+        total_base = total_base + children[i].base_h
+        total_grow = total_grow + children[i].flex_grow
+        i = i + 1
+    }
+    let total_gaps = if n > 1 { gap * (n - 1) } else { 0 }
+    let free_h = inner_h - total_base - total_gaps
+    if free_h < 0 { free_h = 0 }
+    let cur_y = vy + pad_y
+    let j = 0
+    while j < n {
+        let ch = children[j]
+        let extra = if total_grow > 0 && ch.flex_grow > 0 { (free_h * ch.flex_grow) / total_grow } else { 0 }
+        let ch_h = ch.base_h + extra
+        let cw = if ch.base_w > 0 && ch.base_w <= inner_w { ch.base_w } else { inner_w }
+        out = list_append(out, LayoutBox32(node_id: ch.node_id, x: vx + pad_x, y: cur_y, w: cw, h: ch_h, z_layer: ch.z_layer, flags: 1, reserved0: 0))
+        cur_y = cur_y + ch_h + gap
+        j = j + 1
+    }
+    return out
+}
+
+pub fun solve_grid_flat(
+    vx: Int, vy: Int, vw: Int,
+    pad_x: Int, pad_y: Int, gap: Int,
+    cols: Int, row_h: Int,
+    children: List<QiosNode7Flat64>
+) -> List<LayoutBox32> {
+    let eff_cols = if cols < 1 { 1 } else { cols }
+    let n = list_length(children)
+    let out: List<LayoutBox32> = []
+    if n == 0 { return out }
+    let inner_w = vw - pad_x * 2 - gap * (eff_cols - 1)
+    if inner_w < eff_cols { inner_w = eff_cols }
+    let cell_w = inner_w / eff_cols
+    let i = 0
+    while i < n {
+        let ch = children[i]
+        let r = i / eff_cols
+        let c = i % eff_cols
+        let bx = vx + pad_x + c * (cell_w + gap)
+        let by = vy + pad_y + r * (row_h + gap)
+        out = list_append(out, LayoutBox32(node_id: ch.node_id, x: bx, y: by, w: cell_w, h: row_h, z_layer: ch.z_layer, flags: 1, reserved0: 0))
+        i = i + 1
+    }
+    return out
+}
+
+pub fun solve_scroll_flat(
+    vx: Int, vy: Int, vw: Int, vh: Int,
+    pad_x: Int, pad_y: Int, gap: Int,
+    scroll_y: Int,
+    children: List<QiosNode7Flat64>
+) -> List<LayoutBox32> {
+    let n = list_length(children)
+    let out: List<LayoutBox32> = []
+    if n == 0 { return out }
+    let inner_w = vw - pad_x * 2
+    let inner_h = vh - pad_y * 2
+    if inner_w < 0 { inner_w = 0 }
+    if inner_h <= 0 { return out }
+    let eff_gap = if gap < 0 { 0 } else { gap }
+    let content_h = 0
+    let i = 0
+    while i < n {
+        let bh = children[i].base_h
+        if bh > 0 { content_h = content_h + bh }
+        i = i + 1
+    }
+    if n > 1 { content_h = content_h + eff_gap * (n - 1) }
+    let sy = clamp_scroll_y(scroll_y, content_h, inner_h)
+    let clip_top = vy + pad_y
+    let clip_bot = clip_top + inner_h
+    let cur_y = clip_top
+    let j = 0
+    while j < n {
+        let ch = children[j]
+        let ch_h = if ch.base_h < 0 { 0 } else { ch.base_h }
+        let box_top = cur_y - sy
+        let box_bot = box_top + ch_h
+        if ch_h > 0 && box_bot > clip_top && box_top < clip_bot {
+            let cw = if ch.base_w > 0 && ch.base_w <= inner_w { ch.base_w } else { inner_w }
+            let fl = if box_top < clip_top || box_bot > clip_bot { 3 } else { 1 }
+            out = list_append(out, LayoutBox32(node_id: ch.node_id, x: vx + pad_x, y: box_top, w: cw, h: ch_h, z_layer: ch.z_layer, flags: fl, reserved0: 0))
+        }
+        cur_y = cur_y + ch_h + eff_gap
+        j = j + 1
+    }
+    return out
+}
+
 // Incremental Tree Diff (emits ONLY changed properties/nodes -> Jin GPU/framebuffer zero-overdraw!)
 pub fun diff_qios_v7_trees(old_nodes: List<QiosNode7>, new_nodes: List<QiosNode7>) -> List<QiosPatch7> {
     let patches: List<QiosPatch7> = []

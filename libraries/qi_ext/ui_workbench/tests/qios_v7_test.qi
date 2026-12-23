@@ -216,5 +216,20 @@ pub fun main() {
     assert(ext7.rim_metal_rgba == 0x4FB8B2FF && ext7.ink_muted_rgba == 0x3A4C58FF)
     assert(ext8.chamfer_px == 14 && ext8.reticle_px == 12 && ext8.rim_metal_rgba == 0x8E96A4FF)
 
+    // Wave 3 flat cache-line-aligned node array solvers (QiosNode7Flat64 -> LayoutBox32)
+    let flat_nodes = [
+        q7.QiosNode7Flat64(node_id: 301, kind: 1, layout_mode: 2, style_id: 5, parent_id: 0, base_w: 0, base_h: 100, flex_grow: 0, z_layer: 1, on_click_cb: 11, on_input_cb: 0, text_off: 0, text_len: 4, flags: 1, draft_owner: 0, reserved0: 0, reserved1: 0),
+        q7.QiosNode7Flat64(node_id: 302, kind: 2, layout_mode: 2, style_id: 6, parent_id: 0, base_w: 200, base_h: 100, flex_grow: 1, z_layer: 2, on_click_cb: 12, on_input_cb: 0, text_off: 4, text_len: 4, flags: 1, draft_owner: 0, reserved0: 0, reserved1: 0),
+        q7.QiosNode7Flat64(node_id: 303, kind: 3, layout_mode: 2, style_id: 7, parent_id: 0, base_w: 0, base_h: 100, flex_grow: 2, z_layer: 3, on_click_cb: 13, on_input_cb: 0, text_off: 8, text_len: 4, flags: 1, draft_owner: 0, reserved0: 0, reserved1: 0)
+    ]
+    let fc_flat = q7.solve_flex_col_flat(0, 0, 640, 460, 10, 10, 10, flat_nodes)
+    assert(list_length(fc_flat) == 3 && fc_flat[0].h == 100 && fc_flat[1].w == 200 && fc_flat[1].h == 140 && fc_flat[2].y == 270 && fc_flat[2].h == 180 && fc_flat[2].z_layer == 3)
+    let fr_flat = q7.solve_flex_row_flat(0, 0, 640, 220, 10, 10, 10, flat_nodes)
+    assert(list_length(fr_flat) == 3 && fr_flat[0].x == 10 && fr_flat[1].w == 333 && fr_flat[2].w == 266)
+    let gd_flat = q7.solve_grid_flat(0, 0, 640, 10, 10, 10, 2, 80, flat_nodes)
+    assert(list_length(gd_flat) == 3 && gd_flat[0].w == 305 && gd_flat[1].x == 325 && gd_flat[2].y == 100)
+    let sc_flat = q7.solve_scroll_flat(0, 0, 320, 220, 10, 10, 10, 50, flat_nodes)
+    assert(list_length(sc_flat) == 3 && sc_flat[0].y == -40 && sc_flat[0].flags == 3 && sc_flat[1].y == 70 && sc_flat[1].flags == 1 && sc_flat[2].y == 180 && sc_flat[2].flags == 3)
+
     println("QIOS_V7_ABI_OK")
 }
