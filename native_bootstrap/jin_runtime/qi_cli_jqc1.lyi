@@ -117,6 +117,10 @@ export func cmd_jqc1_dispatch(ac: Int) -> Int
             return 1
         end
         var _wo: Int = fm.write_file_overwrite(out_p, buffer_bytes(outb, 0, rsz))
+        if _wo != 0 then
+            bu.err_ln(bu.concat2("ERR: jqc1 failed to write: ", out_p))
+            return 1
+        end
         var out_flags: Int = jqc1.jqc1_get_u16_le(outb, 10)
         bu.out_kv("JQC1_PACK_OK bytes=", rsz)
         bu.out_kv(" src_id=", sid)
@@ -136,6 +140,11 @@ export func cmd_jqc1_dispatch(ac: Int) -> Int
             return 1
         end
         var fsz: Int = fm.mmap_size(mm)
+        if fsz <= 0 then
+            var _c0e: Int = fm.mmap_close(mm)
+            bu.err_ln("ERR: jqc1 empty file rc=-1")
+            return 1
+        end
         var chunk_cap: Int = 1048576
         if fsz < chunk_cap then
             chunk_cap = fsz + 64

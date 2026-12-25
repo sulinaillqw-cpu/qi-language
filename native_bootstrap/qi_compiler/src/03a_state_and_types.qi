@@ -1052,6 +1052,9 @@ fun eval_const_mul(st: Comp, p_in: Int) -> ConstEval {
         if cur.ty != 3 || rhs.ty != 3 {
             return ConstEval(ok: false, err: "const * / requires Int", pos: cur.pos, ty: 0, iv: 0, sv: "")
         }
+        if op == 40 && rhs.iv == 0 {
+            return ConstEval(ok: false, err: "const division by zero", pos: cur.pos, ty: 0, iv: 0, sv: "")
+        }
         let v = if op == 39 { cur.iv * rhs.iv } else { cur.iv / rhs.iv }
         cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: v, sv: "")
     }
@@ -1082,20 +1085,50 @@ fun eval_const_shift(st: Comp, p_in: Int) -> ConstEval {
         let op = st.toks[cur.pos].k
         let rhs = eval_const_add(st, cur.pos + 1)
         if !rhs.ok { return rhs }
+        if cur.ty != 3 || rhs.ty != 3 {
+            return ConstEval(ok: false, err: "const shift requires Int", pos: cur.pos, ty: 0, iv: 0, sv: "")
+        }
         let v = if op == 45 { cur.iv << rhs.iv } else { cur.iv >> rhs.iv }
         cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: v, sv: "")
     }
     return cur
 }
 
-fun eval_const_expr(st: Comp, p_in: Int) -> ConstEval {
+fun eval_const_bit_and(st: Comp, p_in: Int) -> ConstEval {
     let cur = eval_const_shift(st, p_in)
-    while cur.ok && cur.pos < st.tok_cnt && (st.toks[cur.pos].k == 42 || st.toks[cur.pos].k == 43 || st.toks[cur.pos].k == 44) {
-        let op = st.toks[cur.pos].k
+    while cur.ok && cur.pos < st.tok_cnt && st.toks[cur.pos].k == 42 {
         let rhs = eval_const_shift(st, cur.pos + 1)
         if !rhs.ok { return rhs }
-        let v = if op == 42 { cur.iv & rhs.iv } else if op == 43 { cur.iv | rhs.iv } else { cur.iv ^ rhs.iv }
-        cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: v, sv: "")
+        if cur.ty != 3 || rhs.ty != 3 {
+            return ConstEval(ok: false, err: "const & requires Int", pos: cur.pos, ty: 0, iv: 0, sv: "")
+        }
+        cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: cur.iv & rhs.iv, sv: "")
+    }
+    return cur
+}
+
+fun eval_const_bit_xor(st: Comp, p_in: Int) -> ConstEval {
+    let cur = eval_const_bit_and(st, p_in)
+    while cur.ok && cur.pos < st.tok_cnt && st.toks[cur.pos].k == 44 {
+        let rhs = eval_const_bit_and(st, cur.pos + 1)
+        if !rhs.ok { return rhs }
+        if cur.ty != 3 || rhs.ty != 3 {
+            return ConstEval(ok: false, err: "const ^ requires Int", pos: cur.pos, ty: 0, iv: 0, sv: "")
+        }
+        cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: cur.iv ^ rhs.iv, sv: "")
+    }
+    return cur
+}
+
+fun eval_const_expr(st: Comp, p_in: Int) -> ConstEval {
+    let cur = eval_const_bit_xor(st, p_in)
+    while cur.ok && cur.pos < st.tok_cnt && st.toks[cur.pos].k == 43 {
+        let rhs = eval_const_bit_xor(st, cur.pos + 1)
+        if !rhs.ok { return rhs }
+        if cur.ty != 3 || rhs.ty != 3 {
+            return ConstEval(ok: false, err: "const | requires Int", pos: cur.pos, ty: 0, iv: 0, sv: "")
+        }
+        cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: cur.iv | rhs.iv, sv: "")
     }
     return cur
 }

@@ -1731,16 +1731,16 @@ fun compile_primary(st_in: Comp) -> Comp {
                 let idn = st.toks[scan_i].s
                 let prev_k = st.toks[scan_i - 1].k
                 let next_k = st.toks[scan_i + 1].k
-                if prev_k != 28 && prev_k != 51 && prev_k != 6 && next_k != 20 &&
+                if prev_k != 28 && prev_k != 51 && prev_k != 6 &&
                    list_str_index(lp_names, idn) < 0 && list_str_index(cap_names, idn) < 0 {
                     let li_c = find_local(st, idn)
-                    if li_c >= 0 {
+                    if li_c >= 0 && (next_k != 20 || st.cur_loc_types[li_c] >= 10000) {
                         cap_names = list_append(cap_names, idn)
                         cap_types = list_append(cap_types, st.cur_loc_types[li_c])
                         st = emit(st, 15, li_c, 0, "")
-                    } else {
+                    } else if li_c < 0 {
                         let pi_c = find_param(st, idn)
-                        if pi_c >= 0 {
+                        if pi_c >= 0 && (next_k != 20 || st.par_types[st.cur_pstart + pi_c] >= 10000) {
                             cap_names = list_append(cap_names, idn)
                             cap_types = list_append(cap_types, st.par_types[st.cur_pstart + pi_c])
                             st = emit(st, 10, pi_c, 0, "")
@@ -3067,7 +3067,7 @@ fun compile_unary(st_in: Comp) -> Comp {
                             } else if r_vty == 3 {
                                 st = emit(st, 20, 0, 0, "")
                             } else if r_vty == 8 {
-                                st = emit(st, 60, 0, 0, "")
+                                st = emit(st, 62, 0, 0, "")
                             } else {
                                 return fail_comp(st, "QI4702: cross-type await requires primitive Poll return value type")
                             }

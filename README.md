@@ -1,4 +1,4 @@
-# Qi 奇语言 · 3.2.3-native
+# Qi 奇语言 · 3.3.0-native
 
 Qi 用于编写规则、受控应用逻辑与 AI 工具调用策略。可以用中文整句起步，也可以用中英文函数、结构体、策略表和泛型编写模块。
 
@@ -25,11 +25,12 @@ Windows x64 的解压包可直接使用 `bin/qi.exe`。在源码仓库中，构�
 
 - Qi 编译器由 Qi 编写，可以用上一代编译器编译自身。Jin 提供原生 CLI、运行时、JIT 和生成机器码所需的工具链。
 - 本版本原生构建、编译、自举和规则执行不需要 Rust 或 Python。源码构建依赖 Jin 和 PowerShell。Python 仅在选择 Python SDK 或相应的宿主测试时需要。
-- [原生构建说明](native_bootstrap/README.md) 包含工具链锁定方式、生成文件、门禁与交付包。当前已实跑验证的目标：**Windows x64**（主栈、`29/29` 门禁 + `177` 正确性）、**WSL2 Ubuntu 6.6 x86_64**（`123` 导出 + AVX-512F `DLUT1`）、以及 **baremetal AOT** 在 `lianyiOS` `QEMU x86-64 q35` 与 `QEMU ARM64 virt cortex-a72` 双架构的仿真验收。非 WSL 裸机 Linux、ARM64 Linux、物理 ARM64/Android 16 KiB 与 macOS/iOS 尚未在本机实跑验证。
-- `qi_runtime_jin.h` 由 `build-native.ps1` 自动合并 [qi_runtime_jin_rt.h](native_bootstrap/jin_runtime/qi_runtime_jin_rt.h)，完整覆盖 `123` 导出（`72` 旧导出 + `51` `qi_runtime_rt_*`）。
+- [原生构建说明](native_bootstrap/README.md) 包含工具链锁定方式、生成文件、门禁与交付包。当前已实跑验证的目标：**Windows x64**（主栈、`30/30` 门禁 + `177` 正确性）、**WSL2 Ubuntu 6.6 x86_64**（`127` 导出 + AVX-512F `DLUT1` + `.qicart v3/v4` + `media`）、以及 **baremetal AOT** 在 `lianyiOS` `QEMU x86-64 q35` 与 `QEMU ARM64 virt cortex-a72` 双架构的仿真验收。非 WSL 裸机 Linux、ARM64 Linux、物理 ARM64/Android 16 KiB 与 macOS/iOS 尚未在本机实跑验证。
+- `qi_runtime_jin.h` 由 `build-native.ps1` 通过 `lyi.exe header` 自动生成并与 [qi_runtime_jin_rt.h](native_bootstrap/jin_runtime/qi_runtime_jin_rt.h) 强校验，完整覆盖 `127` 导出（`72` 旧导出 + `55` `qi_runtime_rt_*`）。
 - [Python SDK](sdk/python/README.md) 已适配当前 DLL 的单文件编译、绑定、调用、取消和释放。其他宿主目录（`sdk/dotnet`、`sdk/go`、`sdk/java`、`sdk/node`）仍面向归档的 v1.9 Rust C ABI，使用前需单独迁移与验证。
 - 严格回放要求每行含 `args` 数组和 `expected`，按名称核对所有对象字段并保留列表顺序。仅测执行时可显式加 `--execute-only`。退出码非零表示命令失败。
-- `.qicart v3` 二进制零拷贝卡带验签与加载默认 **fail-closed**：空信任公钥拒收（`rc=8`）、支持逗号分隔多钥轮换与 `--revoked-key-ids` 吊销（`rc=9`）、请求 `--allow-permission` 权限白名单时因 v3 320B 头无权限清单而拒收（`rc=10`）。
+- `.qicart v3` / `.qicart v4` 二进制零拷贝卡带验签与加载默认 **fail-closed**：空信任公钥拒收（`rc=8`）、支持逗号分隔多钥轮换与 `--revoked-key-ids` 吊销（`rc=9`）；v3（320B 头）在请求 `--allow-permission` 时拒收（`rc=10`），**v4（384B 头）**支持 64 位 `cap_mask`（含高位十六进制 `0x...`、`--allow-cap-mask` / `--allow-permission` 累加合并，越权拒收 `rc=11`）与 `--min-revocation-epoch` 吊销纪元门禁（`rc=12`）。
+- 原生优先媒体工具 `qi-native media inspect|verify <file>` 优先按 CRC-32C + SHA-256 严格验签无相（`WXLYR1`/`WXPRG1`/`WXV1`）与无影（`WYF1`/`WYF2`）封装（篡改退出 `6`），兼容只读识别外部 `PNG`/`MP4`（`verify` 返回 `3`）。
 - [English](README_EN.md) · [语言参考](docs/language-reference/REFERENCE.md) · [3.2.2 联调与实测](verification/releases/qi_v322_native/REPORT.md) · [v3.3 实测与验收报告](CHECK_REPORT.md) · [AI 速查卡](llms.txt)
 
 <details>
@@ -41,7 +42,7 @@ Windows x64 的解压包可直接使用 `bin/qi.exe`。在源码仓库中，构�
 
 **Qi（鳍 / 奇语言）** 是一门面向软件开发者的**安全可控、强确定性规则与受控应用编程语言**——在双语言协同体系中，**奇语言（Qi）主攻「人类意图 / 业务规则 / AI 护栏 / 受控交互层 ↔ 计算系统」**，**金语言（Jin）主攻「计算语言 ↔ 机器硬件 / 操作系统原生 I/O 与算子内核」**，两者共享同一套 Typed IR、受检字节码（`v10–v17`）与高性能虚拟机底座。
 
-> **v3.3 现役基线（`3.2.3-native` 引擎 · Jin `0.59.0-self-dev` 零 `--allow-legacy-unsafe` · `29/29` 零 Rust 零 Python 门禁全绿）**：详见 [`CHECK_REPORT.md`](CHECK_REPORT.md)（含 Phase 3a–3g 自然中文清单/映射/步骤/规则/记录/枚举/匹配/`整数结果`/`可选整数` 与增强静态证明、`policy-report` 非零掩码与 `gcd` 分析、结构化 `check --json` 与 LSP、`QLB1` 预编译、`18/18` `qi_ext` 外库、WSL2 Ubuntu 6.6 `123` 导出 + AVX-512F `DLUT1` 及 [`examples/qi_jin_minimal_starter/`](examples/qi_jin_minimal_starter/)）。
+> **v3.3 现役基线（`3.3.0-native` 引擎 · Jin `0.59.0-self-dev` 零 `--allow-legacy-unsafe` · `30/30` 零 Rust 零 Python 门禁全绿）**：详见 [`CHECK_REPORT.md`](CHECK_REPORT.md)（含 Phase 3a–3g 自然中文清单/映射/步骤/规则/记录/枚举/匹配/`整数结果`/`可选整数` 与增强静态证明、`policy-report` 非零掩码与 `gcd` 分析、结构化 `check --json` 与 LSP、`QLB1` 预编译、`18/18` `qi_ext` 外库、`.qicart v4` 64 位能力掩码、`media inspect|verify`、WSL2 Ubuntu 6.6 `127` 导出 + AVX-512F `DLUT1` 及 [`examples/qi_jin_minimal_starter/`](examples/qi_jin_minimal_starter/)）。
 >
 > **历史里程碑 · v2.7.0-native（面向 `lianyi code` / 涟漪天工 · 当时 11/11 门禁）**：
 > - **【P0-1】QIOS v6 确定性声明式桌面 UI 与增量 Diff 外库**（[`libraries/qi_ext/ui_workbench/`](libraries/qi_ext/ui_workbench/)）：纯函数式桌面工作台节点树、虚拟滚动窗口、零 JSON `"QIO6"` 64B `UiPatchOp64` 增量补丁帧与 `policy table guard_ui_mutation`（代际单调 + 跨会话/未保存草稿 `DraftOwner` 强隔离，14/14 黄金回放全过，AVX-512F `DLUT1` 单核 **`512M RPS` / `1.95 ns/op`**）；

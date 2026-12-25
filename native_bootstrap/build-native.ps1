@@ -66,24 +66,30 @@ try {
     }
     if (!$CompilerOnly) {
         Build-JinFile "$jr/qi_runtime_jin_v2.lyi" "$dest/qi_runtime_jin.dll"
+        Invoke-NativeTool $lyi @('header',"$jr/qi_runtime_jin_v2.lyi",'-o',"$dest/qi_runtime_jin.h")
         Build-JinFile "$jr/qi_runtime_jin_v2.lyi" "$dest/libqi_runtime_jin.so" @('--target','linux-x64')
         Build-JinFile "$jr/qi_native_cli_v2.lyi" "$dest/qi-native-linux" @('--target','linux-x64')
         Build-JinFile "$bench/qi_verify_native.lyi" "$dest/qi_verify_native.exe"
         Build-JinFile "$bench/bench_capi_head2head.lyi" "$dest/bench_capi_head2head.exe"
         Build-JinFile "$bench/qi_harness_workers.lyi" "$dest/qi_harness_workers.dll"
         Build-JinFile "$root/libraries/qi_ext/hanzi5/scripts/build_hanzi5_hz5.lyi" "$dest/qi_build_hanzi5.exe"
+        Build-JinFile "$root/libraries/qi_ext/hanzi5/scripts/build_open_dicts_hz5p.lyi" "$dest/qi_build_hz5p.exe"
     }
     [IO.Directory]::CreateDirectory($Out) | Out-Null
     Get-ChildItem $dest -File | Copy-Item -Destination $Out -Force
     $rtHdrSrc = "$jr/qi_runtime_jin_rt.h"
     $hdrOut = "$Out/qi_runtime_jin.h"
-    if (!$CompilerOnly -and (Test-Path -LiteralPath $rtHdrSrc) -and (Test-Path -LiteralPath $hdrOut)) {
-        $hdrText = [IO.File]::ReadAllText($hdrOut, [Text.UTF8Encoding]::new($false))
-        if ($hdrText -notmatch 'qi_runtime_rt_sha256_tier_raw') {
-            $rtDecls = [IO.File]::ReadAllText($rtHdrSrc, [Text.UTF8Encoding]::new($false))
-            $hdrText = $hdrText -replace '(?s)(#ifdef __cplusplus\r?\n\}\r?\n#endif\r?\n#endif\s*)$', ($rtDecls.TrimEnd() + "`n`$1")
-            [IO.File]::WriteAllText($hdrOut, $hdrText, [Text.UTF8Encoding]::new($false))
+    if (!$CompilerOnly) {
+        if (!(Test-Path -LiteralPath $hdrOut)) { throw "Missing generated header: $hdrOut" }
+        $hdrLines = [IO.File]::ReadAllLines($hdrOut)
+        $hdrAllDecls = @($hdrLines | Where-Object { $_ -match '^int(32|64)_t [a-z0-9_]+\(' }).Count
+        $hdrRtDecls = @($hdrLines | Where-Object { $_ -match '^int64_t qi_runtime_rt_[a-z0-9_]+\(' }).Count
+        $srcRtExports = ([regex]::Matches([IO.File]::ReadAllText("$jr/qi_runtime_jin_v2.lyi"), 'export (?:unsafe )?func qi_runtime_rt_[a-z0-9_]+\(')).Count
+        $refRtDecls = if (Test-Path -LiteralPath $rtHdrSrc) { ([regex]::Matches([IO.File]::ReadAllText($rtHdrSrc), 'int64_t qi_runtime_rt_[a-z0-9_]+\(')).Count } else { $srcRtExports }
+        if ($hdrRtDecls -ne $srcRtExports -or $hdrRtDecls -ne $refRtDecls -or $hdrAllDecls -ne (72 + $srcRtExports)) {
+            throw "Header export mismatch: out/qi_runtime_jin.h has $hdrAllDecls total ($hdrRtDecls rt), expected $(72 + $srcRtExports) total ($srcRtExports rt, ref=$refRtDecls)"
         }
+        Write-Host "HEADER_OK out/qi_runtime_jin.h total=$hdrAllDecls legacy=72 rt=$hdrRtDecls"
     }
     if (!$CompilerOnly) {
         Push-Location $root

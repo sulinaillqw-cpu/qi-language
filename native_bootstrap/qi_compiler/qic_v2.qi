@@ -2509,6 +2509,14 @@ fun pol_arms_overlap(all_b: List<PolBound>, as1: Int, ac1: Int, as2: Int, ac2: I
     return pol_arms_overlap_kind(all_b, as1, ac1, as2, ac2) != 0
 }
 
+fun pol_json_hex4(c: Int) -> String {
+    let h1 = (c >> 4) & 15
+    let h0 = c & 15
+    let d1 = if h1 < 10 { string_from_char(48 + h1) } else { string_from_char(87 + h1) }
+    let d0 = if h0 < 10 { string_from_char(48 + h0) } else { string_from_char(87 + h0) }
+    return "\\u00" + d1 + d0
+}
+
 fun pol_report_json_str(s: String) -> String {
     let n = string_length(s)
     let out = "\""
@@ -2520,6 +2528,7 @@ fun pol_report_json_str(s: String) -> String {
         else if c == 10 { out = out + "\\n" }
         else if c == 13 { out = out + "\\r" }
         else if c == 9 { out = out + "\\t" }
+        else if c >= 0 && c < 32 { out = out + pol_json_hex4(c) }
         else { out = out + string_from_char(c) }
         i = i + 1
     }
@@ -3047,6 +3056,51 @@ fun desugar_if_let_and_assign(toks: List<Tok>) -> LexOut {
             }
             out = list_append(out, mk_tok(23, "}", 0, ln))
             i = next_i
+        } else if toks[i].k == 8 && i + 2 < n && toks[i + 1].k == 7 && toks[i + 2].k == 6 {
+            // `else if let ...` after normal `if`: wrap desugared `match` chain inside `{ ... }`
+            let ln_el = toks[i].ln
+            out = list_append(out, toks[i])
+            let ci2 = i + 1
+            let scan_el2 = true
+            while ci2 < n && scan_el2 {
+                let cb2 = ci2
+                let cd2 = 0
+                while cb2 < n && !(toks[cb2].k == 22 && cd2 == 0) {
+                    if toks[cb2].k == 20 || toks[cb2].k == 24 { cd2 = cd2 + 1 }
+                    else if toks[cb2].k == 21 || toks[cb2].k == 25 { cd2 = cd2 - 1 }
+                    cb2 = cb2 + 1
+                }
+                let ce2 = find_matching_tok(toks, cb2, 22, 23)
+                if ce2 < 0 { return LexOut(ok: false, err: "unterminated else if let", toks: out) }
+                ci2 = ce2 + 1
+                if ci2 < n && toks[ci2].k == 8 {
+                    if ci2 + 1 < n && toks[ci2 + 1].k == 7 {
+                        ci2 = ci2 + 1
+                    } else if ci2 + 1 < n && toks[ci2 + 1].k == 22 {
+                        let fe2 = find_matching_tok(toks, ci2 + 1, 22, 23)
+                        if fe2 < 0 { return LexOut(ok: false, err: "unterminated final else", toks: out) }
+                        ci2 = fe2 + 1
+                        scan_el2 = false
+                    } else {
+                        scan_el2 = false
+                    }
+                } else {
+                    scan_el2 = false
+                }
+            }
+            let chain_t2 = List<Tok>()
+            let cj2 = i + 1
+            while cj2 < ci2 {
+                chain_t2 = list_append(chain_t2, toks[cj2])
+                cj2 = cj2 + 1
+            }
+            chain_t2 = list_append(chain_t2, mk_tok(99, "", 0, ln_el))
+            let chain_res2 = desugar_if_let_and_assign(chain_t2)
+            if !chain_res2.ok { return chain_res2 }
+            out = list_append(out, mk_tok(22, "{", 0, ln_el))
+            out = append_toks(out, chain_res2.toks)
+            out = list_append(out, mk_tok(23, "}", 0, ln_el))
+            i = ci2
         } else {
             out = list_append(out, toks[i])
             i = i + 1
@@ -7572,6 +7626,9 @@ fun eval_const_mul(st: Comp, p_in: Int) -> ConstEval {
         if cur.ty != 3 || rhs.ty != 3 {
             return ConstEval(ok: false, err: "const * / requires Int", pos: cur.pos, ty: 0, iv: 0, sv: "")
         }
+        if op == 40 && rhs.iv == 0 {
+            return ConstEval(ok: false, err: "const division by zero", pos: cur.pos, ty: 0, iv: 0, sv: "")
+        }
         let v = if op == 39 { cur.iv * rhs.iv } else { cur.iv / rhs.iv }
         cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: v, sv: "")
     }
@@ -7602,20 +7659,50 @@ fun eval_const_shift(st: Comp, p_in: Int) -> ConstEval {
         let op = st.toks[cur.pos].k
         let rhs = eval_const_add(st, cur.pos + 1)
         if !rhs.ok { return rhs }
+        if cur.ty != 3 || rhs.ty != 3 {
+            return ConstEval(ok: false, err: "const shift requires Int", pos: cur.pos, ty: 0, iv: 0, sv: "")
+        }
         let v = if op == 45 { cur.iv << rhs.iv } else { cur.iv >> rhs.iv }
         cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: v, sv: "")
     }
     return cur
 }
 
-fun eval_const_expr(st: Comp, p_in: Int) -> ConstEval {
+fun eval_const_bit_and(st: Comp, p_in: Int) -> ConstEval {
     let cur = eval_const_shift(st, p_in)
-    while cur.ok && cur.pos < st.tok_cnt && (st.toks[cur.pos].k == 42 || st.toks[cur.pos].k == 43 || st.toks[cur.pos].k == 44) {
-        let op = st.toks[cur.pos].k
+    while cur.ok && cur.pos < st.tok_cnt && st.toks[cur.pos].k == 42 {
         let rhs = eval_const_shift(st, cur.pos + 1)
         if !rhs.ok { return rhs }
-        let v = if op == 42 { cur.iv & rhs.iv } else if op == 43 { cur.iv | rhs.iv } else { cur.iv ^ rhs.iv }
-        cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: v, sv: "")
+        if cur.ty != 3 || rhs.ty != 3 {
+            return ConstEval(ok: false, err: "const & requires Int", pos: cur.pos, ty: 0, iv: 0, sv: "")
+        }
+        cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: cur.iv & rhs.iv, sv: "")
+    }
+    return cur
+}
+
+fun eval_const_bit_xor(st: Comp, p_in: Int) -> ConstEval {
+    let cur = eval_const_bit_and(st, p_in)
+    while cur.ok && cur.pos < st.tok_cnt && st.toks[cur.pos].k == 44 {
+        let rhs = eval_const_bit_and(st, cur.pos + 1)
+        if !rhs.ok { return rhs }
+        if cur.ty != 3 || rhs.ty != 3 {
+            return ConstEval(ok: false, err: "const ^ requires Int", pos: cur.pos, ty: 0, iv: 0, sv: "")
+        }
+        cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: cur.iv ^ rhs.iv, sv: "")
+    }
+    return cur
+}
+
+fun eval_const_expr(st: Comp, p_in: Int) -> ConstEval {
+    let cur = eval_const_bit_xor(st, p_in)
+    while cur.ok && cur.pos < st.tok_cnt && st.toks[cur.pos].k == 43 {
+        let rhs = eval_const_bit_xor(st, cur.pos + 1)
+        if !rhs.ok { return rhs }
+        if cur.ty != 3 || rhs.ty != 3 {
+            return ConstEval(ok: false, err: "const | requires Int", pos: cur.pos, ty: 0, iv: 0, sv: "")
+        }
+        cur = ConstEval(ok: true, err: "", pos: rhs.pos, ty: 3, iv: cur.iv | rhs.iv, sv: "")
     }
     return cur
 }
@@ -9889,16 +9976,16 @@ fun compile_primary(st_in: Comp) -> Comp {
                 let idn = st.toks[scan_i].s
                 let prev_k = st.toks[scan_i - 1].k
                 let next_k = st.toks[scan_i + 1].k
-                if prev_k != 28 && prev_k != 51 && prev_k != 6 && next_k != 20 &&
+                if prev_k != 28 && prev_k != 51 && prev_k != 6 &&
                    list_str_index(lp_names, idn) < 0 && list_str_index(cap_names, idn) < 0 {
                     let li_c = find_local(st, idn)
-                    if li_c >= 0 {
+                    if li_c >= 0 && (next_k != 20 || st.cur_loc_types[li_c] >= 10000) {
                         cap_names = list_append(cap_names, idn)
                         cap_types = list_append(cap_types, st.cur_loc_types[li_c])
                         st = emit(st, 15, li_c, 0, "")
-                    } else {
+                    } else if li_c < 0 {
                         let pi_c = find_param(st, idn)
-                        if pi_c >= 0 {
+                        if pi_c >= 0 && (next_k != 20 || st.par_types[st.cur_pstart + pi_c] >= 10000) {
                             cap_names = list_append(cap_names, idn)
                             cap_types = list_append(cap_types, st.par_types[st.cur_pstart + pi_c])
                             st = emit(st, 10, pi_c, 0, "")
@@ -11225,7 +11312,7 @@ fun compile_unary(st_in: Comp) -> Comp {
                             } else if r_vty == 3 {
                                 st = emit(st, 20, 0, 0, "")
                             } else if r_vty == 8 {
-                                st = emit(st, 60, 0, 0, "")
+                                st = emit(st, 62, 0, 0, "")
                             } else {
                                 return fail_comp(st, "QI4702: cross-type await requires primitive Poll return value type")
                             }
@@ -11957,7 +12044,7 @@ fun compile_value_block(st_in: Comp) -> Comp {
         let k = peek_k(st)
         if k == 58 {
             st = set_pos(st, st.pos + 1)
-        } else if k == 6 || k == 9 || k == 10 || k == 63 || k == 65 || k == 66 || (k == 1 && peek_k_at(st, 1) == 30) {
+        } else if k == 6 || k == 9 || k == 10 || k == 63 || k == 65 || k == 66 || (k == 1 && (peek_k_at(st, 1) == 30 || (peek_k_at(st, 1) >= 80 && peek_k_at(st, 1) <= 89))) {
             st = compile_stmt(st)
             if st.last_ty == 1 {
                 val_ty = -2
@@ -13559,6 +13646,12 @@ fun kw_to_en(k: Int, s: String) -> String {
     return s
 }
 
+fun hex_nibble_lc(n: Int) -> String {
+    let v = n & 15
+    if v < 10 { return string_from_char(48 + v) }
+    return string_from_char(87 + v)
+}
+
 fun escape_qi_str(s: String) -> String {
     let out = ""
     let n = string_length(s)
@@ -13570,6 +13663,7 @@ fun escape_qi_str(s: String) -> String {
         else if c == 9 { out = out + "\\t" }
         else if c == 34 { out = out + "\\\"" }
         else if c == 92 { out = out + "\\\\" }
+        else if c >= 0 && c < 32 { out = out + "\\u00" + hex_nibble_lc(c >> 4) + hex_nibble_lc(c) }
         else { out = out + string_from_char(c) }
         i = i + 1
     }

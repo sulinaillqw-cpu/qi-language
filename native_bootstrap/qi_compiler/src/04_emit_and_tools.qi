@@ -566,6 +566,12 @@ fun kw_to_en(k: Int, s: String) -> String {
     return s
 }
 
+fun hex_nibble_lc(n: Int) -> String {
+    let v = n & 15
+    if v < 10 { return string_from_char(48 + v) }
+    return string_from_char(87 + v)
+}
+
 fun escape_qi_str(s: String) -> String {
     let out = ""
     let n = string_length(s)
@@ -577,6 +583,7 @@ fun escape_qi_str(s: String) -> String {
         else if c == 9 { out = out + "\\t" }
         else if c == 34 { out = out + "\\\"" }
         else if c == 92 { out = out + "\\\\" }
+        else if c >= 0 && c < 32 { out = out + "\\u00" + hex_nibble_lc(c >> 4) + hex_nibble_lc(c) }
         else { out = out + string_from_char(c) }
         i = i + 1
     }

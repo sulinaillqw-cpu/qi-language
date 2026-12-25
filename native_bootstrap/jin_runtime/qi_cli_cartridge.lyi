@@ -94,18 +94,49 @@ export func cmd_cartridge_inspect_cli(ac: Int) -> Int
     return ext.cmd_cartridge_inspect(fp_i, json_i)
 end
 
-func parse_cap_token_v4(tok: Bytes) -> Int
+func parse_cap_token_v4_into(tok: Bytes, out_v8: Buffer) -> Bool
     var n: Int = byte_count(tok)
-    if n == 0 then return 0 end
-    if bu.str_eq(tok, "pure") or bu.str_eq(tok, "none") then return 0 end
-    if bu.str_eq(tok, "read") or bu.str_eq(tok, "fs.read") then return 1 end
-    if bu.str_eq(tok, "write") or bu.str_eq(tok, "fs.write") then return 2 end
-    if bu.str_eq(tok, "net") or bu.str_eq(tok, "network") then return 4 end
-    if bu.str_eq(tok, "exec") or bu.str_eq(tok, "process") then return 8 end
-    if bu.str_eq(tok, "gpu") then return 16 end
-    if bu.str_eq(tok, "audio") then return 32 end
-    if bu.str_eq(tok, "model") then return 64 end
-    if n >= 3 and to_int(byte_at(tok, 0)) == 48 and (to_int(byte_at(tok, 1)) == 120 or to_int(byte_at(tok, 1)) == 88) then
+    if n == 0 then
+        store_int(out_v8, 0, 0)
+        return true
+    end
+    if bu.str_eq(tok, "pure") or bu.str_eq(tok, "none") then
+        store_int(out_v8, 0, 0)
+        return true
+    end
+    if bu.str_eq(tok, "read") or bu.str_eq(tok, "fs.read") then
+        store_int(out_v8, 0, 1)
+        return true
+    end
+    if bu.str_eq(tok, "write") or bu.str_eq(tok, "fs.write") then
+        store_int(out_v8, 0, 2)
+        return true
+    end
+    if bu.str_eq(tok, "net") or bu.str_eq(tok, "network") then
+        store_int(out_v8, 0, 4)
+        return true
+    end
+    if bu.str_eq(tok, "exec") or bu.str_eq(tok, "process") then
+        store_int(out_v8, 0, 8)
+        return true
+    end
+    if bu.str_eq(tok, "gpu") then
+        store_int(out_v8, 0, 16)
+        return true
+    end
+    if bu.str_eq(tok, "audio") then
+        store_int(out_v8, 0, 32)
+        return true
+    end
+    if bu.str_eq(tok, "model") then
+        store_int(out_v8, 0, 64)
+        return true
+    end
+    if n >= 2 and to_int(byte_at(tok, 0)) == 48 and (to_int(byte_at(tok, 1)) == 120 or to_int(byte_at(tok, 1)) == 88) then
+        var hex_digits: Int = n - 2
+        if hex_digits <= 0 or hex_digits > 16 then
+            return false
+        end
         var hv: Int = 0
         var hi: Int = 2
         while hi < n do
@@ -114,22 +145,38 @@ func parse_cap_token_v4(tok: Bytes) -> Int
             if hc >= 48 and hc <= 57 then d = hc - 48 end
             if hc >= 65 and hc <= 70 then d = hc - 55 end
             if hc >= 97 and hc <= 102 then d = hc - 87 end
-            if d < 0 then return -1 end
-            hv = hv * 16 + d
+            if d < 0 then return false end
+            hv = bit_or(bit_shl(hv, 4), d)
             hi = hi + 1
         end
-        return hv
+        store_int(out_v8, 0, hv)
+        return true
     end
-    var pv: Int = bu.parse_int_arg(tok, -1)
-    if pv < 0 then return -1 end
-    return pv
+    var dv: Int = 0
+    var di: Int = 0
+    while di < n do
+        var dc: Int = to_int(byte_at(tok, di))
+        if dc < 48 or dc > 57 then
+            return false
+        end
+        var dd: Int = dc - 48
+        if dv > 922337203685477580 or (dv == 922337203685477580 and dd > 7) then
+            return false
+        end
+        dv = dv * 10 + dd
+        di = di + 1
+    end
+    store_int(out_v8, 0, dv)
+    return true
 end
 
-export func parse_cap_mask_csv_v4(s: Bytes) -> Int
+export func parse_cap_mask_csv_v4_into(s: Bytes, out_mask8: Buffer) -> Bool
     var n: Int = byte_count(s)
-    if n == 0 then return 0 end
+    store_int(out_mask8, 0, 0)
+    if n == 0 then return true end
     var mask: Int = 0
     var pos: Int = 0
+    var tv_buf: Buffer = buffer_new(8)
     while pos < n do
         while pos < n and (to_int(byte_at(s, pos)) == 32 or to_int(byte_at(s, pos)) == 9 or to_int(byte_at(s, pos)) == 44) do
             pos = pos + 1
@@ -149,12 +196,22 @@ export func parse_cap_mask_csv_v4(s: Bytes) -> Int
                 buffer_set(tb, ti, byte_at(s, start + ti))
                 ti = ti + 1
             end
-            var tv: Int = parse_cap_token_v4(buffer_bytes(tb, 0, end_p - start))
-            if tv < 0 then return -1 end
-            mask = bit_or(mask, tv)
+            if not parse_cap_token_v4_into(buffer_bytes(tb, 0, end_p - start), tv_buf) then
+                return false
+            end
+            mask = bit_or(mask, load_int(tv_buf, 0))
         end
     end
-    return mask
+    store_int(out_mask8, 0, mask)
+    return true
+end
+
+export func parse_cap_mask_csv_v4(s: Bytes) -> Int
+    var m_buf: Buffer = buffer_new(8)
+    if not parse_cap_mask_csv_v4_into(s, m_buf) then
+        return -1
+    end
+    return load_int(m_buf, 0)
 end
 
 func trim_ascii_tail(s: Bytes) -> Bytes
@@ -291,7 +348,11 @@ export func cmd_cartridge_verify_cli(ac: Int) -> Int
                         vi = vi + 2
                     else
                         if (bu.str_eq(a, "--allow-caps") or bu.str_eq(a, "--allow-cap-mask")) and vi + 1 < ac then
-                            allow_caps_arg = get_arg_c(vi + 1)
+                            if byte_count(allow_caps_arg) > 0 then
+                                allow_caps_arg = bu.concat3(allow_caps_arg, ",", get_arg_c(vi + 1))
+                            else
+                                allow_caps_arg = get_arg_c(vi + 1)
+                            end
                             has_caps_arg = true
                             vi = vi + 2
                         else
@@ -342,17 +403,22 @@ export func cmd_cartridge_verify_cli(ac: Int) -> Int
     if rt.qicart_is_v4_buf(cb_c, clen_c) then
         var pk_clean4: Bytes = trim_ascii_tail(pk_hex)
         var enf_caps4: Bool = has_caps_arg or enf_p_c
-        var allow_mask4: Int = 0
-        if has_caps_arg then
-            allow_mask4 = parse_cap_mask_csv_v4(allow_caps_arg)
-        else
-            if enf_p_c then
-                allow_mask4 = parse_cap_mask_csv_v4(perms_arg)
+        var combined_caps4: Bytes = allow_caps_arg
+        if enf_p_c then
+            if byte_count(combined_caps4) > 0 then
+                combined_caps4 = bu.concat3(combined_caps4, ",", perms_arg)
+            else
+                combined_caps4 = perms_arg
             end
         end
-        if enf_caps4 and allow_mask4 < 0 then
-            bu.err_ln("ERR: invalid capability mask/name in --allow-caps / --allow-permission")
-            return 1
+        var mask4_buf: Buffer = buffer_new(8)
+        var allow_mask4: Int = 0
+        if enf_caps4 then
+            if not parse_cap_mask_csv_v4_into(combined_caps4, mask4_buf) then
+                bu.err_ln("ERR: invalid capability mask/name in --allow-caps / --allow-permission")
+                return 1
+            end
+            allow_mask4 = load_int(mask4_buf, 0)
         end
         var vrc4: Int = rt.qicart_v4_verify_buf_policy(cb_c, clen_c, pk_clean4, revoked_arg, mseq, min_rev_epoch, allow_mask4, enf_caps4, 33554432, false)
         if vrc4 != 0 then

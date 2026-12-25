@@ -2381,7 +2381,20 @@ func parse_i64_slice_strict(s: Bytes, lo: Int, hi: Int, out_box: Buffer) -> Bool
         if c < 48 or c > 57 then
             return false
         end
-        acc = acc * 10 + (c - 48)
+        var dig: Int = c - 48
+        if acc > 922337203685477580 then
+            return false
+        end
+        if acc == 922337203685477580 then
+            if neg and dig == 8 and a + 1 == b then
+                store_int(out_box, 0, -9223372036854775807 - 1)
+                return true
+            end
+            if dig > 7 then
+                return false
+            end
+        end
+        acc = acc * 10 + dig
         a = a + 1
     end
     if neg then
@@ -5112,7 +5125,8 @@ func print_help() -> Unit
     out_ln("  qi-native audit <file.qi> [--dataset <file.jsonl>]")
     out_ln("  qi-native fmt <file.qi> [--lang preserve|zh|en] [-o out.qi]")
     out_ln("  qi-native bindgen <file.qi> [--lang jin-bridge|manifest-json|c|rust|all] [--stdlib-prefix std/] [--policy-version V] [--caps CSV] [--sig-status S] [--key-id ID] [-o out]")
-    out_ln("  qi-native cartridge keygen|pack|verify|inspect ...")
+    out_ln("  qi-native cartridge keygen|pack [--format v2|v3|v4]|verify|inspect ...")
+    out_ln("  qi-native media inspect|verify <file>")
     out_ln("  qi-native hzdoc encode <text> <out.hzdoc> [--soa] | decode <file> [output] | info <doc> | batch <files...>")
     out_ln("  qi-native hzdoc ime [pinyin|wubi] <key|--stdio> [limit]")
     out_ln("  qi-native hzdoc find <file> [pinyin|wubi] <key> | query <file> <index.json> [suggest|pinyin|wubi|text] <key|--stdio> [app] [--sense word] [--image local-file]")
@@ -5833,7 +5847,7 @@ func cmd_mcp() -> Int
         end
         var method: Bytes = ext.json_extract_str(line, "method")
         var id_raw: Bytes = ext.json_extract_id_raw(line)
-        if str_eq(method, "notifications/initialized") then
+        if starts_with(method, "notifications/") then
             continue
         end
         if str_eq(method, "initialize") then
@@ -5841,7 +5855,7 @@ func cmd_mcp() -> Int
             continue
         end
         if str_eq(method, "tools/list") then
-            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, concat3(",\"result\":{\"tools\":[{\"name\":\"qi_spec\",\"description\":\"Return Qi v", qmeta.version(), " zero-Rust language spec card\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"qi_check\",\"description\":\"Type-check Qi source code with qic_v2 zero-Rust compiler\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},{\"name\":\"qi_eval\",\"description\":\"Evaluate a Qi expression inside bounded zero-unsafe VM\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"qi_cartridge_inspect\",\"description\":\"Inspect and verify an Ed25519 .qicart v2/v3 file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}}")))
+            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, concat3(",\"result\":{\"tools\":[{\"name\":\"qi_spec\",\"description\":\"Return Qi v", qmeta.version(), " zero-Rust language spec card\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"qi_check\",\"description\":\"Type-check Qi source code with qic_v2 zero-Rust compiler\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},{\"name\":\"qi_eval\",\"description\":\"Evaluate a Qi expression inside bounded zero-unsafe VM\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"qi_cartridge_inspect\",\"description\":\"Inspect and verify an Ed25519 .qicart v2/v3/v4 file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}}")))
             continue
         end
         if str_eq(method, "tools/call") then
@@ -5870,11 +5884,41 @@ func cmd_mcp() -> Int
             end
             if str_eq(tname, "qi_cartridge_inspect") then
                 var cp_m: Bytes = ext.json_extract_str(line, "path")
-                var ij_m: Bytes = rt.inspect_qicart_v2_json(read_file_bytes(cp_m))
+                var cb_raw_m: Bytes = read_file_bytes(cp_m)
+                var clen_m2: Int = byte_count(cb_raw_m)
+                var ij_m: Bytes = ""
+                if clen_m2 >= 384 then
+                    var cbuf_m: Buffer = buffer_new(clen_m2 + 16)
+                    var _cm: Int = buf_append_bytes(cbuf_m, 0, cb_raw_m)
+                    if rt.qicart_is_v4_buf(cbuf_m, clen_m2) then
+                        ij_m = rt.qicart_v4_inspect_json_policy(cbuf_m, clen_m2, "", "", 1, 0, 0, false, true)
+                    else
+                        if rt.qicart_is_v3_buf(cbuf_m, clen_m2) then
+                            ij_m = rt.qicart_v3_inspect_json_policy(cbuf_m, clen_m2, "", "", 1, false, "", true)
+                        else
+                            ij_m = rt.inspect_qicart_v2_json(cb_raw_m)
+                        end
+                    end
+                else
+                    if clen_m2 >= 320 then
+                        var cbuf_m3: Buffer = buffer_new(clen_m2 + 16)
+                        var _cm3: Int = buf_append_bytes(cbuf_m3, 0, cb_raw_m)
+                        if rt.qicart_is_v3_buf(cbuf_m3, clen_m2) then
+                            ij_m = rt.qicart_v3_inspect_json_policy(cbuf_m3, clen_m2, "", "", 1, false, "", true)
+                        else
+                            ij_m = rt.inspect_qicart_v2_json(cb_raw_m)
+                        end
+                    else
+                        ij_m = rt.inspect_qicart_v2_json(cb_raw_m)
+                    end
+                end
                 mcp_reply_text(id_raw, ij_m, not starts_with(ij_m, "{\"ok\":true"))
                 continue
             end
             mcp_reply_text(id_raw, concat2("unknown MCP tool: ", tname), true)
+            continue
+        end
+        if str_eq(id_raw, "null") then
             continue
         end
         out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"))
@@ -5926,6 +5970,9 @@ func cmd_lsp() -> Int
             continue
         end
         var body: Bytes = ext.stdin_read_exact(os_lib, h_in, clen)
+        if byte_count(body) < clen then
+            return 0
+        end
         var method: Bytes = ext.json_extract_str(body, "method")
         var id_raw: Bytes = ext.json_extract_id_raw(body)
         if str_eq(method, "exit") then
@@ -5952,6 +5999,9 @@ func cmd_lsp() -> Int
             var rlb_l: Buffer = buffer_new(8)
             var rb_l: Buffer = check_buf_json_cached(sb_l, tlen, true, rlb_l)
             var rs_l: Bytes = buffer_bytes(rb_l, 0, load_int(rlb_l, 0))
+            if byte_count(rs_l) == 0 then
+                continue
+            end
             var db: Buffer = buffer_new(byte_count(rs_l) * 2 + 512)
             var _di: Int = bb.init(db)
             var _d0: Int = bb.push_bytes(db, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
@@ -6720,6 +6770,10 @@ func cmd_export_jqcr1(ac: Int) -> Int
     store_int(out_buf, 24, 0)
     rt.sha256_jit_buf_into(out_buf, 64, ridx * 64, out_buf, 32)
     var _wj: Int = fm.write_file_overwrite(out_path, buffer_bytes(out_buf, 0, total_b))
+    if _wj != 0 then
+        err_ln(concat2("ERR: export-jqf1 failed to write: ", out_path))
+        return 1
+    end
     out_kv("JQF1_EXPORT_OK records=", ridx)
     out_kv(" syntax_ok=", syn_sum)
     out_kv(" verify_ok=", ver_sum)
@@ -6806,7 +6860,11 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                                             pi = pi + 2
                                         else
                                             if str_eq(a, "--permissions") and pi + 1 < ac then
-                                                c_perms = get_arg(pi + 1)
+                                                if byte_count(c_perms) > 0 then
+                                                    c_perms = concat3(c_perms, ",", get_arg(pi + 1))
+                                                else
+                                                    c_perms = get_arg(pi + 1)
+                                                end
                                                 pi = pi + 2
                                             else
                                                 if str_eq(a, "--entry") and pi + 1 < ac then
@@ -6846,7 +6904,11 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                                                                                     pi = pi + 2
                                                                                 else
                                                                                     if str_eq(a, "--cap-mask") and pi + 1 < ac then
-                                                                                        c_cap_mask_s = get_arg(pi + 1)
+                                                                                        if byte_count(c_cap_mask_s) > 0 then
+                                                                                            c_cap_mask_s = concat3(c_cap_mask_s, ",", get_arg(pi + 1))
+                                                                                        else
+                                                                                            c_cap_mask_s = get_arg(pi + 1)
+                                                                                        end
                                                                                         pi = pi + 2
                                                                                     else
                                                                                         if str_eq(a, "--policy-ver") and pi + 1 < ac then
@@ -6929,14 +6991,19 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
         end
         if str_eq(c_fmt, "v4") then
             var cap_src4: Bytes = c_cap_mask_s
-            if byte_count(cap_src4) == 0 then
-                cap_src4 = c_perms
+            if byte_count(c_perms) > 0 then
+                if byte_count(cap_src4) > 0 then
+                    cap_src4 = concat3(cap_src4, ",", c_perms)
+                else
+                    cap_src4 = c_perms
+                end
             end
-            var cap_m4: Int = qcart.parse_cap_mask_csv_v4(cap_src4)
-            if cap_m4 < 0 then
+            var cap_m4_buf: Buffer = buffer_new(8)
+            if not qcart.parse_cap_mask_csv_v4_into(cap_src4, cap_m4_buf) then
                 err_ln("ERR: invalid --cap-mask / --permissions for .qicart v4")
                 return 4
             end
+            var cap_m4: Int = load_int(cap_m4_buf, 0)
             return qcart.cmd_cartridge_sign_and_write_v4(c_id, c_ver, c_seq, c_entry, c_max_i, c_tms, cap_m4, c_pol_ver, c_rev_ep, c_mvp, art_buf, art_len, c_key, c_out, c_json)
         end
         return qcart.cmd_cartridge_sign_and_write(c_id, c_name, c_author, c_ver, c_seq, c_dom, c_desc, c_tags, c_perms, c_entry, c_max_i, c_tms, c_abi, art_buf, art_len, c_key, c_out, c_fmt, c_json)
@@ -7772,6 +7839,10 @@ func main() -> Int
         var body_f: Bytes = buffer_bytes(rbuf_f, 3, rlen_f - 3)
         if byte_count(out_f) > 0 then
             var _wof: Int = fm.write_file_overwrite(out_f, body_f)
+            if _wof != 0 then
+                err_ln(concat2("ERR: fmt failed to write: ", out_f))
+                return 1
+            end
         else
             out_s(body_f)
         end

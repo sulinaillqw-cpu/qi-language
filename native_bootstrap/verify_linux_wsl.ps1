@@ -7,10 +7,10 @@
     2. `nm -D` preserves all 72 legacy exports + 55 new `qi_runtime_rt_*` exports (total 127)
     3. `qi-native-linux --version`
     4. Live `qi_linux_so_probe.lyi` C ABI (abi, caps, ed_tier, cancel, pod_layout 16->16, invoke1/2, live0=0, live1=0)
-    5. Live `.qicart v3` cross-OS verify (packed on Windows, verified on Linux `qi-native-linux`)
+    5. Live `.qicart v3` & `.qicart v4` (64-bit cap_mask + revocation_epoch) cross-OS verify (packed on Windows, verified on Linux `qi-native-linux`)
     6. Live `qi-native-linux` core CLI regression: `build` (bit-exact vs Windows), `check --json` (QI4801),
        `policy-report --json` (`rel_query_guard` 22/22), `replay` (30/30), `test libraries/qi_std` (32/32 via `qic_v2_aot.so`),
-       `test libraries/qi_ext/code_lint` (2/2), `jqc1 pack+verify`, `hanzi5 bench`, `pcc-bench` (3-way parity)
+       `test libraries/qi_ext/code_lint` (2/2), `jqc1 pack+verify`, `media inspect|verify`, `hanzi5 bench`, `pcc-bench` (3-way parity)
   Note: Does NOT claim bare-metal non-WSL Linux or ARM64 Linux verification.
 #>
 $ErrorActionPreference = 'Stop'
@@ -57,14 +57,19 @@ try {
     & $CliWin build --no-cache $MultiQi -o $MultiLy | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Windows build of multi.qi failed' }
 
-    # 2. Pack `.qicart v3` on Windows for cross-OS Linux verify
+    # 2. Pack `.qicart v3` & `.qicart v4` on Windows for cross-OS Linux verify
     $KPriv = Join-Path $Tmp 'k.priv'
     $KPub = Join-Path $Tmp 'k.pub'
     $CartV3 = Join-Path $Tmp 'probe_v3.qicart'
+    $CartV4 = Join-Path $Tmp 'probe_v4.qicart'
+    $SamplePng = Join-Path $Tmp 'sample.png'
+    [IO.File]::WriteAllBytes($SamplePng, [byte[]](0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x00))
     & $CliWin cartridge keygen --private $KPriv --public $KPub --force | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'cartridge keygen failed' }
     & $CliWin cartridge pack --source $PodQi --sign-key $KPriv --id wsl-v3-smoke --version 3.3.0 --version-seq 1 --format v3 --force --out $CartV3 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'cartridge pack --format v3 failed' }
+    & $CliWin cartridge pack --source $PodQi --sign-key $KPriv --id wsl-v4-smoke --version 3.3.0 --version-seq 2 --format v4 --cap-mask "read" --cap-mask "0x8000000000000000" --revocation-epoch 2 --force --out $CartV4 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'cartridge pack --format v4 failed' }
 
     # 3. Compile `qi_linux_so_probe.lyi` for linux-x64 using pinned Jin
     $ProbeBin = Join-Path $Tmp 'qi_so_probe'
@@ -82,6 +87,8 @@ try {
     $wProbe = ConvertTo-WslPath $ProbeBin
     $wLy = ConvertTo-WslPath $PodLy
     $wCart = ConvertTo-WslPath $CartV3
+    $wCartV4 = ConvertTo-WslPath $CartV4
+    $wPng = ConvertTo-WslPath $SamplePng
     $wPub = ConvertTo-WslPath $KPub
     $wMultiLy = ConvertTo-WslPath $MultiLy
 
@@ -114,6 +121,26 @@ mkdir -p "`$TMPDIR"
 /tmp/qi-native-linux --version
 /tmp/qi_so_probe
 /tmp/qi-native-linux cartridge verify --envelope '$wCart' --public-key '$wPub' --min-version-seq 1 --json
+/tmp/qi-native-linux cartridge verify --envelope '$wCartV4' --public-key '$wPub' --min-version-seq 2 --min-revocation-epoch 2 --allow-cap-mask "read" --allow-cap-mask "0x8000000000000000" --json | grep -q '"schema_version":4'
+set +e
+V4_CAP_OUT=`$(/tmp/qi-native-linux cartridge verify --envelope '$wCartV4' --public-key '$wPub' --allow-cap-mask "read,net" --json 2>&1)
+V4_CAP_RC=`$?
+V4_EP_OUT=`$(/tmp/qi-native-linux cartridge verify --envelope '$wCartV4' --public-key '$wPub' --allow-cap-mask "0xFFFFFFFFFFFFFFFF" --min-revocation-epoch 3 --json 2>&1)
+V4_EP_RC=`$?
+set -e
+test "`$V4_CAP_RC" -eq 1
+echo "`$V4_CAP_OUT" | grep -q '"rc":11'
+test "`$V4_EP_RC" -eq 1
+echo "`$V4_EP_OUT" | grep -q '"rc":12'
+echo "LINUX_QICART_V4=OK"
+/tmp/qi-native-linux media --help | grep -q 'Usage: qi-native media'
+/tmp/qi-native-linux media inspect '$wPng' | grep -q 'INTEROP_INFO fmt=PNG_INTEROP'
+set +e
+/tmp/qi-native-linux media verify '$wPng' >/dev/null 2>&1
+MV_RC=`$?
+set -e
+test "`$MV_RC" -eq 3
+echo "LINUX_MEDIA_CLI=OK"
 /tmp/qi-native-linux build --no-cache examples/中文清单与步骤.qi -o /tmp/qi_zh_lin.lybc
 ZH_SHA=`$(sha256sum /tmp/qi_zh_lin.lybc | awk '{print `$1}')
 echo "ZH_BUILD_SHA=`$ZH_SHA"
@@ -164,7 +191,7 @@ echo "LINUX_JINPCC_BYTES=`$(wc -c < /tmp/qi_lin.jinpcc)"
     $rc = $LASTEXITCODE
     $out = ($lines | Out-String).Trim()
     Write-Host $out
-    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]') {
+    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_QICART_V4=OK' -or $out -notmatch 'LINUX_MEDIA_CLI=OK' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]') {
         throw "WSL2 Linux verification failed (rc=$rc)"
     }
     Write-Host "`nWSL2_LINUX_VERIFY_OK (bare-metal non-WSL Linux & ARM64 Linux remain unverified)"

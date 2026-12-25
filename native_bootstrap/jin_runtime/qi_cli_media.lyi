@@ -22,6 +22,15 @@ func get_arg_m(idx: Int) -> Bytes
 end
 
 export func cmd_media_dispatch(ac: Int) -> Int
+    if ac >= 2 then
+        var sub0: Bytes = get_arg_m(1)
+        if bu.str_eq(sub0, "--help") or bu.str_eq(sub0, "-h") or bu.str_eq(sub0, "help") then
+            bu.out_ln("Usage: qi-native media <inspect|verify> <file>")
+            bu.out_ln("  Priority 1 (native fail-closed CRC-32C+SHA-256): WXLYR1, WXPRG1, WXV1, WYF1, WYF2")
+            bu.out_ln("  Priority 2 (external interop): PNG_INTEROP, MP4_INTEROP (verify returns rc=3)")
+            return 0
+        end
+    end
     if ac < 3 then
         bu.err_ln("Usage: qi-native media <inspect|verify> <file>")
         return 2

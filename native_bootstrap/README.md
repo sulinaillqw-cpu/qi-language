@@ -1,10 +1,10 @@
-# Qi v3.3 (`3.2.3-native`) 原生工具链
+# Qi v3.3 (`3.3.0-native`) 原生工具链
 
 ## 从干净源码构建
 
-本分支使用 Windows x64（含交叉编译 WSL2 Linux x64 产物）、PowerShell 7、Jin `0.59.0-self-dev`（`v55.11`，锁定提交 `0062d48`，含 `eee9e00` Linux x64 SysV AVX-512F `DLUT1`，100% `--strict-unsafe` 零 `--allow-legacy-unsafe`）。运行时和 CLI 使用 Jin 标准库中的 VM 和机器码生成模块，Jin 工具链需独立取得。依赖摘要在 [toolchain.lock.json](toolchain.lock.json)。
+本分支使用 Windows x64（含交叉编译 WSL2 Linux x64 产物）、PowerShell 7、Jin `0.59.0-self-dev`（`v55.11`，锁定提交 `98428e0`，含 `eee9e00` Linux x64 SysV AVX-512F `DLUT1`、`QICART4` 64 位能力掩码、`jin_native_media.lyi` 与严格 RFC 3629 UTF-8，100% `--strict-unsafe` 零 `--allow-legacy-unsafe`）。运行时和 CLI 使用 Jin 标准库中的 VM 和机器码生成模块，Jin 工具链需独立取得。依赖摘要在 [toolchain.lock.json](toolchain.lock.json)。
 
-1. 将已授权的 Jin 安装目录放到同级 `lianyi编程语言`，或指定环境变量 `JIN_ROOT`。目录内应含 `bin/lyi.exe`、`bin/stdlib.jlib` 和锁文件列出的 `36` 个 `stdlib/*.lyi` 模块。打包还需 `LICENSE` 和 `NOTICE`。CI 可设置仓库变量 `JIN_TOOLCHAIN_URL`，指向包含上述相对路径的已授权 HTTPS ZIP。脚本在执行编译器前核对上述工具与模块的 SHA-256。若未显式设置路径，优先使用本地 `target/jin-版本号-编译器哈希前12位-标准库哈希前12位` 中锁定的副本，再查找同级目录。
+1. 将已授权的 Jin 安装目录放到同级 `lianyi编程语言`，或指定环境变量 `JIN_ROOT`。目录内应含 `bin/lyi.exe`、`bin/stdlib.jlib` 和锁文件列出的 `38` 个 `stdlib/*.lyi` 模块。打包还需 `LICENSE` 和 `NOTICE`。CI 可设置仓库变量 `JIN_TOOLCHAIN_URL`，指向包含上述相对路径的已授权 HTTPS ZIP。脚本在执行编译器前核对上述工具与模块的 SHA-256。若未显式设置路径，优先使用本地 `target/jin-版本号-编译器哈希前12位-标准库哈希前12位` 中锁定的副本，再查找同级目录。
 2. 在 Qi 根目录运行 `./native_bootstrap/build-native.ps1 -Verify`。构建不需要 Cargo、Python、旧输出目录或外部 Rust 仓库。构建阶段在独立临时目录完成。
 3. 若还需验证 Python 宿主，用 `./scripts/ci.ps1` 执行完整构建、原生验收和 Python 冒烟测试。生成 Windows 解压包用 `./scripts/package-native.ps1`（含 `qi_runtime_jin.dll`、`qi_runtime_jin.h`、`qic_v2.lybc`、`qi_std.qlib`、`qic_v2_aot.dll`、`qi_lybc_aot_to_jin.exe` 与全部中文示例及 `examples/qi_jin_minimal_starter`），产物在 `target/release-native`，含 SHA-256 清单。
 
@@ -12,11 +12,11 @@
 
 - `qi_compiler/src/*.qi`（9 个文件，其中原 `03_compiler_core.qi` 已拆分为 `03a`/`03b`/`03c`/`03d`）按文件名以单个 LF 连接，生成 `qi_compiler/qic_v2.qi`。源码变更后执行 `./native_bootstrap/build-native.ps1 -RefreshCompiler -Verify` 同步合并源码与生成的 AOT 源码，提交时包含两者。
 - 从仓库中跟踪的 `jin_runtime/qic_v2_native_aot.lyi` 构建种子编译器。CLI 生成 C1，runner 用相同的原始合并源码分别自编译出 C2 和 C3，强制核对 C2 与 C3 的 SHA-256，再生成并构建新的 AOT (`qic_v2_aot.dll/.so`) 与预编译标准库 (`qi_std.qlib`)。
-- 常规构建还会检查生成源码是否与仓库一致。单独编译可用 `-CompilerOnly`（注意重编 `qic_v2.lybc` 时会同步重建 `qi_std.qlib` 或失效旧包）或 `-RuntimeOnly`。完整验收使用 `verify_zero_rust_v20.ps1`（29/29 门禁）、`verify_correctness.ps1`（177 断言）和 `verify_linux_wsl.ps1`（WSL2 Ubuntu 6.6 x86_64）。
+- 常规构建还会检查生成源码是否与仓库一致。单独编译可用 `-CompilerOnly`（注意重编 `qic_v2.lybc` 时会同步重建 `qi_std.qlib` 或失效旧包）或 `-RuntimeOnly`。完整验收使用 `verify_zero_rust_v20.ps1`（30/30 门禁）、`verify_correctness.ps1`（177 断言）和 `verify_linux_wsl.ps1`（WSL2 Ubuntu 6.6 x86_64）。
 - 槽位 `8/9/10/11/12/30/31` 懒初始化已全部切换为原子 `raw_global_cas`（槽位 `31` 已在 Jin `1c9e748` `docs/RAW_GLOBAL_REGISTRY.md` 登记为双语义，后续奇侧新槽位请从 `32..63` 分配）。
-- `qi_runtime_jin.dll` / `libqi_runtime_jin.so` 导出 `123` 个符号（`72` 旧导出 + `51` `qi_runtime_rt_*` 内部 C ABI）；`qi-native` 静态零 `std/qi_*` 依赖，通过 `qi_rt_client.lyi` 动态调度。最新精确体积与 SHA-256 见 [CHECK_REPORT.md](../CHECK_REPORT.md)。
+- `qi_runtime_jin.dll` / `libqi_runtime_jin.so` 导出 `127` 个符号（`72` 旧导出 + `55` `qi_runtime_rt_*` 内部 C ABI）；`qi_runtime_jin.h` 由 `build-native.ps1` 通过 `lyi.exe header` 自动生成并强校验导出数；`qi-native` 静态零 `std/qi_*` 依赖，通过 `qi_rt_client.lyi` 动态调度。最新精确体积与 SHA-256 见 [CHECK_REPORT.md](../CHECK_REPORT.md)。
 - 旧 Rust 相关流程保存在 `_ci/legacy-rust/workflows`，不参与当前分支的原生验收。
-- `.qicart v3` 验签与加载默认严格 fail-closed：空信任公钥返回 `rc=8`，支持逗号分隔多钥轮换，匹配 `--revoked-key-ids` 返回 `rc=9`，请求 `--allow-permission` 权限白名单时返回 `rc=10`（v3 320B 头不含权限清单）；诊断命令 `cartridge inspect` 会明确输出 `trusted_key_checked` 与 `self_signed`。
+- `.qicart v3` / `.qicart v4` 验签与加载默认严格 fail-closed：空信任公钥返回 `rc=8`，支持逗号分隔多钥轮换，匹配 `--revoked-key-ids` 返回 `rc=9`；v3（320B 头）请求 `--allow-permission` 返回 `rc=10`；v4（384B 头）校验 64 位 `cap_mask`（含高位十六进制 `0x...`、`--allow-cap-mask` / `--allow-permission` 合并，越权返回 `rc=11`）与 `--min-revocation-epoch`（`rc=12`）；诊断命令 `cartridge inspect` 会明确输出 `trusted_key_checked` 与 `self_signed`。
 - `native_bootstrap/jin_runtime/qi_ac_simd_jit.lyi`、`qi_qicart_v3.lyi` 历史独立副本已移除，全部直连 Jin `std/qi_v17_jit_x64.lyi`、`std/qi_qicart_fast.lyi` 与 `std/qi_hanzi5_soa.lyi`。
 
 <details>

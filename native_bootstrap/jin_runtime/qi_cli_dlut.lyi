@@ -357,6 +357,11 @@ export func run_pcc_bench(prog: Buffer, fn_opt: Bytes, n_items: Int, out_pcc: By
         end
         if byte_count(out_pcc) > 0 then
             var _wp: Int = fm.write_file_overwrite(out_pcc, buffer_bytes(pcc_pkt, 0, pcc_len))
+            if _wp != 0 then
+                rt.dlut_jit_free(djh)
+                bu.err_ln(bu.concat2("ERR: failed to write --out-pcc: ", out_pcc))
+                return 4
+            end
         end
     else
         if byte_count(out_pcc) > 0 then
@@ -527,6 +532,7 @@ export func run_pcc_bench(prog: Buffer, fn_opt: Bytes, n_items: Int, out_pcc: By
         rs = rs + 1
     end
     var dt_simd_ns: Int = monotonic_ns() - ts0
+    if dt_simd_ns <= 0 then dt_simd_ns = 1 end
     var tot_simd: Int = rounds_simd * bn
     var simd_ps: Int = (dt_simd_ns * 1000) / tot_simd
     var simd_mrps: Int = (tot_simd * 1000) / dt_simd_ns
@@ -549,6 +555,7 @@ export func run_pcc_bench(prog: Buffer, fn_opt: Bytes, n_items: Int, out_pcc: By
             rj = rj + 1
         end
         var dt_sj_ns: Int = monotonic_ns() - tj0
+        if dt_sj_ns <= 0 then dt_sj_ns = 1 end
         var tot_sj: Int = rounds_sj * bn
         sj_ps = (dt_sj_ns * 1000) / tot_sj
         sj_mrps = (tot_sj * 1000) / dt_sj_ns
@@ -597,5 +604,6 @@ export func run_pcc_bench(prog: Buffer, fn_opt: Bytes, n_items: Int, out_pcc: By
     bu.out_ln("")
     if has_sj then rt.jit_free(s_jh) end
     rt.dlut_jit_free(djh)
+    rt.buf_free(vm_ws)
     return 0
 end

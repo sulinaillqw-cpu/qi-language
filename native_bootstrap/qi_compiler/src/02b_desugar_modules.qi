@@ -1123,6 +1123,14 @@ fun pol_arms_overlap(all_b: List<PolBound>, as1: Int, ac1: Int, as2: Int, ac2: I
     return pol_arms_overlap_kind(all_b, as1, ac1, as2, ac2) != 0
 }
 
+fun pol_json_hex4(c: Int) -> String {
+    let h1 = (c >> 4) & 15
+    let h0 = c & 15
+    let d1 = if h1 < 10 { string_from_char(48 + h1) } else { string_from_char(87 + h1) }
+    let d0 = if h0 < 10 { string_from_char(48 + h0) } else { string_from_char(87 + h0) }
+    return "\\u00" + d1 + d0
+}
+
 fun pol_report_json_str(s: String) -> String {
     let n = string_length(s)
     let out = "\""
@@ -1134,6 +1142,7 @@ fun pol_report_json_str(s: String) -> String {
         else if c == 10 { out = out + "\\n" }
         else if c == 13 { out = out + "\\r" }
         else if c == 9 { out = out + "\\t" }
+        else if c >= 0 && c < 32 { out = out + pol_json_hex4(c) }
         else { out = out + string_from_char(c) }
         i = i + 1
     }
@@ -1661,6 +1670,51 @@ fun desugar_if_let_and_assign(toks: List<Tok>) -> LexOut {
             }
             out = list_append(out, mk_tok(23, "}", 0, ln))
             i = next_i
+        } else if toks[i].k == 8 && i + 2 < n && toks[i + 1].k == 7 && toks[i + 2].k == 6 {
+            // `else if let ...` after normal `if`: wrap desugared `match` chain inside `{ ... }`
+            let ln_el = toks[i].ln
+            out = list_append(out, toks[i])
+            let ci2 = i + 1
+            let scan_el2 = true
+            while ci2 < n && scan_el2 {
+                let cb2 = ci2
+                let cd2 = 0
+                while cb2 < n && !(toks[cb2].k == 22 && cd2 == 0) {
+                    if toks[cb2].k == 20 || toks[cb2].k == 24 { cd2 = cd2 + 1 }
+                    else if toks[cb2].k == 21 || toks[cb2].k == 25 { cd2 = cd2 - 1 }
+                    cb2 = cb2 + 1
+                }
+                let ce2 = find_matching_tok(toks, cb2, 22, 23)
+                if ce2 < 0 { return LexOut(ok: false, err: "unterminated else if let", toks: out) }
+                ci2 = ce2 + 1
+                if ci2 < n && toks[ci2].k == 8 {
+                    if ci2 + 1 < n && toks[ci2 + 1].k == 7 {
+                        ci2 = ci2 + 1
+                    } else if ci2 + 1 < n && toks[ci2 + 1].k == 22 {
+                        let fe2 = find_matching_tok(toks, ci2 + 1, 22, 23)
+                        if fe2 < 0 { return LexOut(ok: false, err: "unterminated final else", toks: out) }
+                        ci2 = fe2 + 1
+                        scan_el2 = false
+                    } else {
+                        scan_el2 = false
+                    }
+                } else {
+                    scan_el2 = false
+                }
+            }
+            let chain_t2 = List<Tok>()
+            let cj2 = i + 1
+            while cj2 < ci2 {
+                chain_t2 = list_append(chain_t2, toks[cj2])
+                cj2 = cj2 + 1
+            }
+            chain_t2 = list_append(chain_t2, mk_tok(99, "", 0, ln_el))
+            let chain_res2 = desugar_if_let_and_assign(chain_t2)
+            if !chain_res2.ok { return chain_res2 }
+            out = list_append(out, mk_tok(22, "{", 0, ln_el))
+            out = append_toks(out, chain_res2.toks)
+            out = list_append(out, mk_tok(23, "}", 0, ln_el))
+            i = ci2
         } else {
             out = list_append(out, toks[i])
             i = i + 1

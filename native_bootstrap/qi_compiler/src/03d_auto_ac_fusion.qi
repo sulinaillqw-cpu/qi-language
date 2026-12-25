@@ -223,7 +223,7 @@ fun compile_value_block(st_in: Comp) -> Comp {
         let k = peek_k(st)
         if k == 58 {
             st = set_pos(st, st.pos + 1)
-        } else if k == 6 || k == 9 || k == 10 || k == 63 || k == 65 || k == 66 || (k == 1 && peek_k_at(st, 1) == 30) {
+        } else if k == 6 || k == 9 || k == 10 || k == 63 || k == 65 || k == 66 || (k == 1 && (peek_k_at(st, 1) == 30 || (peek_k_at(st, 1) >= 80 && peek_k_at(st, 1) <= 89))) {
             st = compile_stmt(st)
             if st.last_ty == 1 {
                 val_ty = -2

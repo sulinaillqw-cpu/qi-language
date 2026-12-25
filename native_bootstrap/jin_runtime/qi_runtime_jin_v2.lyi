@@ -1768,6 +1768,137 @@ func resolve_pubkey_csv(pub_raw: Bytes) -> Bytes
     return buffer_bytes(fb, 0, fn_l)
 end
 
+func rt_str_eq(a: Bytes, b: Bytes) -> Bool
+    var na: Int = byte_count(a)
+    if na != byte_count(b) then
+        return false
+    end
+    var i: Int = 0
+    while i < na do
+        if to_int(byte_at(a, i)) != to_int(byte_at(b, i)) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func parse_cap_token_v4_rt_into(tok: Bytes, out_v8: Buffer) -> Bool
+    var n: Int = byte_count(tok)
+    if n == 0 then
+        store_int(out_v8, 0, 0)
+        return true
+    end
+    if rt_str_eq(tok, "pure") or rt_str_eq(tok, "none") then
+        store_int(out_v8, 0, 0)
+        return true
+    end
+    if rt_str_eq(tok, "read") or rt_str_eq(tok, "fs.read") then
+        store_int(out_v8, 0, 1)
+        return true
+    end
+    if rt_str_eq(tok, "write") or rt_str_eq(tok, "fs.write") then
+        store_int(out_v8, 0, 2)
+        return true
+    end
+    if rt_str_eq(tok, "net") or rt_str_eq(tok, "network") then
+        store_int(out_v8, 0, 4)
+        return true
+    end
+    if rt_str_eq(tok, "exec") or rt_str_eq(tok, "process") then
+        store_int(out_v8, 0, 8)
+        return true
+    end
+    if rt_str_eq(tok, "gpu") then
+        store_int(out_v8, 0, 16)
+        return true
+    end
+    if rt_str_eq(tok, "audio") then
+        store_int(out_v8, 0, 32)
+        return true
+    end
+    if rt_str_eq(tok, "model") then
+        store_int(out_v8, 0, 64)
+        return true
+    end
+    if n >= 2 and to_int(byte_at(tok, 0)) == 48 and (to_int(byte_at(tok, 1)) == 120 or to_int(byte_at(tok, 1)) == 88) then
+        var hex_digits: Int = n - 2
+        if hex_digits <= 0 or hex_digits > 16 then
+            return false
+        end
+        var hv: Int = 0
+        var hi: Int = 2
+        while hi < n do
+            var hc: Int = to_int(byte_at(tok, hi))
+            var d: Int = -1
+            if hc >= 48 and hc <= 57 then d = hc - 48 end
+            if hc >= 65 and hc <= 70 then d = hc - 55 end
+            if hc >= 97 and hc <= 102 then d = hc - 87 end
+            if d < 0 then
+                return false
+            end
+            hv = bit_or(bit_shl(hv, 4), d)
+            hi = hi + 1
+        end
+        store_int(out_v8, 0, hv)
+        return true
+    end
+    var dv: Int = 0
+    var di: Int = 0
+    while di < n do
+        var dc: Int = to_int(byte_at(tok, di))
+        if dc < 48 or dc > 57 then
+            return false
+        end
+        var dd: Int = dc - 48
+        if dv > 922337203685477580 or (dv == 922337203685477580 and dd > 7) then
+            return false
+        end
+        dv = dv * 10 + dd
+        di = di + 1
+    end
+    store_int(out_v8, 0, dv)
+    return true
+end
+
+func parse_cap_mask_csv_v4_rt_into(s: Bytes, out_mask8: Buffer) -> Bool
+    var n: Int = byte_count(s)
+    store_int(out_mask8, 0, 0)
+    if n == 0 then
+        return true
+    end
+    var mask: Int = 0
+    var pos: Int = 0
+    var tv_buf: Buffer = buffer_new(8)
+    while pos < n do
+        while pos < n and (to_int(byte_at(s, pos)) == 32 or to_int(byte_at(s, pos)) == 9 or to_int(byte_at(s, pos)) == 44) do
+            pos = pos + 1
+        end
+        var start: Int = pos
+        while pos < n and to_int(byte_at(s, pos)) != 44 do
+            pos = pos + 1
+        end
+        var end_p: Int = pos
+        while end_p > start and (to_int(byte_at(s, end_p - 1)) == 32 or to_int(byte_at(s, end_p - 1)) == 9) do
+            end_p = end_p - 1
+        end
+        if end_p > start then
+            var tb: Buffer = buffer_new(end_p - start + 1)
+            var ti: Int = 0
+            while ti < end_p - start do
+                buffer_set(tb, ti, byte_at(s, start + ti))
+                ti = ti + 1
+            end
+            if not parse_cap_token_v4_rt_into(buffer_bytes(tb, 0, end_p - start), tv_buf) then
+                return false
+            end
+            mask = bit_or(mask, load_int(tv_buf, 0))
+        end
+    end
+    store_int(out_mask8, 0, mask)
+    return true
+end
+
 # `QiByteBuffer qi_runtime_load_qicart_v2_file_policy(path, path_len, pub, pub_len, revoked, revoked_len, min_ver_seq, perms, perms_len, handle_out)`
 export unsafe func qi_runtime_load_qicart_v3_policy(
     sret: Int,
@@ -1789,6 +1920,35 @@ export unsafe func qi_runtime_load_qicart_v3_policy(
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"cannot read qicart file\"}")
     end
     var pub_csv: Bytes = resolve_pubkey_csv(pub_raw)
+    if qc.qicart_is_v4_buf(cb, clen) then
+        var enf_p4: Bool = byte_count(perms_csv) > 0
+        var allow_m4: Int = 0
+        if enf_p4 then
+            var m4_box: Buffer = buffer_new(8)
+            if not parse_cap_mask_csv_v4_rt_into(perms_csv, m4_box) then
+                return write_qibuf_bytes(sret, "{\"ok\":false,\"schema_version\":4,\"error\":\"qicart_v4_invalid_cap_mask\",\"code\":11}")
+            end
+            allow_m4 = load_int(m4_box, 0)
+        end
+        var vrc4: Int = qc.qicart_v4_verify_buf_policy(cb, clen, pub_csv, revoked_csv, min_ver_seq, 0, allow_m4, enf_p4, 33554432, false)
+        if vrc4 != 0 then
+            return write_qibuf_bytes(sret, concat3("{\"ok\":false,\"schema_version\":4,\"error\":\"qicart_v4_verify_failed\",\"code\":", int_bytes(vrc4), "}"))
+        end
+        var sa4: Int = ensure_state()
+        var plen4: Int = load_int(cb, 24)
+        var ab4: Buffer = raw_buffer_view(c_buffer_address(cb) + 368)
+        var sha_hex4: Bytes = qb.hex_encode_buf(cb, 56, 32)
+        state_lock(sa4)
+        var ph4: Int = persist_program_locked_core(sa4, ab4, plen4, load_int(cb, 32), load_int(cb, 40), load_int(cb, 16), true, sha_hex4)
+        state_unlock(sa4)
+        if ph4 <= 0 then
+            return write_qibuf_bytes(sret, "{\"ok\":false,\"schema_version\":4,\"error\":\"failed to load verified v4 .lybc\"}")
+        end
+        if handle_out != 0 then
+            write_u64_raw(handle_out, ph4)
+        end
+        return write_qibuf_bytes(sret, concat3("{\"ok\":true,\"schema_version\":4,\"zero_copy\":true,\"program_handle\":", int_bytes(ph4), concat3(",\"cap_mask\":", int_bytes(load_int(cb, 240)), concat3(",\"version_seq\":", int_bytes(load_int(cb, 16)), "}"))))
+    end
     if qc.qicart_is_v3_buf(cb, clen) then
         var enf_p3: Bool = byte_count(perms_csv) > 0
         var vrc3: Int = qc.qicart_v3_verify_buf_policy(cb, clen, pub_csv, revoked_csv, min_ver_seq, enf_p3, perms_csv, 33554432, false)
@@ -3208,6 +3368,8 @@ export unsafe func qi_runtime_registry_invoke_pod(
         var rj_ob: Int = -1
         var rj_found: Bool = false
         var rji: Int = 0
+        state_lock(sa)
+        var free_rj: Int = -1
         while rji < 32 do
             var rjo: Int = rj_base + rji * 64
             if load_int(st, rjo + 0) == act_ph and load_int(st, rjo + 8) == fn_id then
@@ -3217,47 +3379,42 @@ export unsafe func qi_runtime_registry_invoke_pod(
                 rj_found = true
                 break
             end
+            if load_int(st, rjo + 0) == 0 and free_rj < 0 then
+                free_rj = rji
+            end
             rji = rji + 1
         end
         if not rj_found then
-            state_lock(sa)
-            rji = 0
-            var free_rj: Int = -1
-            while rji < 32 do
-                var rjo2: Int = rj_base + rji * 64
-                if load_int(st, rjo2 + 0) == act_ph and load_int(st, rjo2 + 8) == fn_id then
-                    rj_rx = load_int(st, rjo2 + 16)
-                    rj_ib = load_int(st, rjo2 + 24)
-                    rj_ob = load_int(st, rjo2 + 32)
-                    rj_found = true
-                    break
-                end
-                if load_int(st, rjo2 + 0) == 0 and free_rj < 0 then
-                    free_rj = rji
-                end
-                rji = rji + 1
-            end
-            if not rj_found then
-                var jh_r: Buffer = jit.jit_compile_lybc_fn(prog, fn_id)
-                if jit.jit_ok(jh_r) then
+            var jh_r: Buffer = jit.jit_compile_lybc_fn(prog, fn_id)
+            if jit.jit_ok(jh_r) then
+                if free_rj >= 0 then
                     rj_rx = load_int(jh_r, 8)
                     rj_ib = jit.jit_exp_in_bytes(jh_r)
                     rj_ob = jit.jit_exp_out_bytes(jh_r)
+                    var foff: Int = rj_base + free_rj * 64
+                    store_int(st, foff + 16, rj_rx)
+                    store_int(st, foff + 24, rj_ib)
+                    store_int(st, foff + 32, rj_ob)
+                    store_int(st, foff + 8, fn_id)
+                    store_int(st, foff + 0, act_ph)
                 else
+                    # Pool full: do not overwrite slot 0 (may be referenced by OFF_REG_FAST); free temp RX page & fall back cleanly.
+                    jit.jit_free(jh_r)
                     rj_rx = -1
                 end
-                if free_rj < 0 then
-                    free_rj = 0
+            else
+                rj_rx = -1
+                if free_rj >= 0 then
+                    var foff_n: Int = rj_base + free_rj * 64
+                    store_int(st, foff_n + 16, -1)
+                    store_int(st, foff_n + 24, -1)
+                    store_int(st, foff_n + 32, -1)
+                    store_int(st, foff_n + 8, fn_id)
+                    store_int(st, foff_n + 0, act_ph)
                 end
-                var foff: Int = rj_base + free_rj * 64
-                store_int(st, foff + 16, rj_rx)
-                store_int(st, foff + 24, rj_ib)
-                store_int(st, foff + 32, rj_ob)
-                store_int(st, foff + 8, fn_id)
-                store_int(st, foff + 0, act_ph)
             end
-            state_unlock(sa)
         end
+        state_unlock(sa)
         if rj_rx > 0 and in_len == rj_ib and out_cap >= rj_ob then
             # Populate 64-slot FNV-1a fast lookup entry so subsequent calls bypass string copy + fn scan!
             if can_fast then
@@ -4621,6 +4778,24 @@ export func qi_runtime_verify_qicart_v2_json(sret: Int, req_ptr: Int, req_len: I
         return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"FileNotFound\",\"message\":\"cannot read cartridge\"}")
     end
     var cblen: Int = byte_count(cart_bytes)
+    if cblen >= 384 and to_int(byte_at(cart_bytes, 0)) == 81 and to_int(byte_at(cart_bytes, 1)) == 73 and to_int(byte_at(cart_bytes, 2)) == 67 and to_int(byte_at(cart_bytes, 3)) == 65 and to_int(byte_at(cart_bytes, 4)) == 82 and to_int(byte_at(cart_bytes, 5)) == 84 and to_int(byte_at(cart_bytes, 6)) == 52 and to_int(byte_at(cart_bytes, 7)) == 0 then
+        var cb4: Buffer = buffer_new(cblen + 16)
+        var i4: Int = 0
+        while i4 < cblen do
+            buffer_set(cb4, i4, byte_at(cart_bytes, i4))
+            i4 = i4 + 1
+        end
+        var enf_v4: Bool = byte_count(perms) > 0
+        var allow_v4: Int = 0
+        if enf_v4 then
+            var mv4_box: Buffer = buffer_new(8)
+            if not parse_cap_mask_csv_v4_rt_into(perms, mv4_box) then
+                return write_qibuf_bytes(sret, "{\"ok\":false,\"schema_version\":4,\"rc\":11,\"message\":\"invalid capability mask/name\"}")
+            end
+            allow_v4 = load_int(mv4_box, 0)
+        end
+        return write_qibuf_bytes(sret, qc.qicart_v4_inspect_json_policy(cb4, cblen, trusted, revoked, min_seq, 0, allow_v4, enf_v4, allow_self))
+    end
     if cblen >= 320 and to_int(byte_at(cart_bytes, 0)) == 81 and to_int(byte_at(cart_bytes, 1)) == 73 and to_int(byte_at(cart_bytes, 2)) == 67 and to_int(byte_at(cart_bytes, 3)) == 65 and to_int(byte_at(cart_bytes, 4)) == 82 and to_int(byte_at(cart_bytes, 5)) == 84 and to_int(byte_at(cart_bytes, 6)) == 51 and to_int(byte_at(cart_bytes, 7)) == 0 then
         var cb3: Buffer = buffer_new(cblen + 16)
         var i3: Int = 0
@@ -4818,33 +4993,39 @@ export unsafe func qi_runtime_vault_invoke_pod(
         eff_i = 50000000
     end
     var nh: Int = nv.fnv1a_raw(node_id_ptr, node_id_len)
-    # 1. LOCK-FREE HOT RESIDENT HIT PATH (0 locks, 0 alloc, W^X JIT!)
+    # 1. Resident hit path protected by state_lock so concurrent eviction cannot free RX pages mid-exec (zero UAF / race).
+    state_lock(sa)
     var hslot: Int = nv.vault_hot_probe_lockfree(vraw, node_id_ptr, node_id_len, nh)
     if hslot >= 0 then
         var tslot_h: Int = get_tls_slot(sa, st)
         var tbuf_h: Buffer = get_jit_tls_buf(sa, st, tslot_h)
-        return nv.vault_exec_hot_slot(vraw, hslot, in_ptr, in_len, out_ptr, out_cap, out_len_written, eff_i, cptr, tbuf_h)
+        var hrc: Int = nv.vault_exec_hot_slot(vraw, hslot, in_ptr, in_len, out_ptr, out_cap, out_len_written, eff_i, cptr, tbuf_h)
+        state_unlock(sa)
+        return hrc
     end
     # 2. COLD MISS PATH: promote / Markov-2 observe+prefetch / admission-bypass VM fallback
     var exec_info: Buffer = buffer_new(40)
-    state_lock(sa)
     var rrc: Int = nv.vault_resolve_miss_locked(vraw, node_id_ptr, node_id_len, nh, exec_info)
-    state_unlock(sa)
     if rrc != 0 then
+        state_unlock(sa)
         return rrc
     end
     var mode: Int = load_int(exec_info, 0)
     var ib: Int = load_int(exec_info, 24)
     var ob: Int = load_int(exec_info, 32)
     if in_len != ib or out_cap < ob then
+        state_unlock(sa)
         return 2
     end
     if mode == 1 then
         var rx: Int = load_int(exec_info, 8)
         var tslot_m: Int = get_tls_slot(sa, st)
         var tbuf_m: Buffer = get_jit_tls_buf(sa, st, tslot_m)
-        return jit.jit_exec_raw_reentrant_out(rx, ib, ob, 1, in_ptr, out_ptr, out_len_written, eff_i, cptr, tbuf_m)
+        var mrc: Int = jit.jit_exec_raw_reentrant_out(rx, ib, ob, 1, in_ptr, out_ptr, out_len_written, eff_i, cptr, tbuf_m)
+        state_unlock(sa)
+        return mrc
     end
+    state_unlock(sa)
     # Mode 2: Admission-bypassed cold execution via Pure-Jin VM (zero hot-pool eviction!)
     var prog_p: Int = load_int(exec_info, 8)
     var fn_id: Int = load_int(exec_info, 16)

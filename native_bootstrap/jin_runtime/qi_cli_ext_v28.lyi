@@ -846,11 +846,12 @@ func ce_parse_atom(s: Bytes, pos: Buffer, ok: Buffer) -> Int
     while p < n do
         var d: Int = to_int(byte_at(s, p))
         if d >= 48 and d <= 57 then
-            if acc > 922337203685477580 then
+            var dig: Int = d - 48
+            if acc > 922337203685477580 or (acc == 922337203685477580 and dig > 7) then
                 store_int(ok, 0, 0)
                 return 0
             end
-            acc = acc * 10 + (d - 48)
+            acc = acc * 10 + dig
             digs = digs + 1
             p = p + 1
         else
