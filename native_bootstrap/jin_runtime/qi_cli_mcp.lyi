@@ -1,0 +1,173 @@
+module qi_cli_mcp version 1
+
+# =============================================================================
+# qi_cli_mcp.lyi — 10-Tool AI Engineering Sandbox over JSON-RPC 2.0 (MCP stdio)
+# Keeps JSON-RPC framing, tool schema manifest, integer arg extraction, and
+# fail-closed `.qicart v2/v3/v4` inspection isolated from `qi_native_cli_v2.lyi`.
+# =============================================================================
+
+import bu from "./qi_bytes_util.lyi"
+import bb from "std/bytes_builder.lyi"
+import fs from "std/fs_os.lyi"
+import fm from "std/file_mmap.lyi"
+import rt from "./qi_rt_client.lyi"
+import qcart from "./qi_cli_cartridge.lyi"
+import qmeta from "./qi_meta.lyi"
+
+export func init_reply_json(id_raw: Bytes) -> Bytes
+    return bu.concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, bu.concat3(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"qi-native-mcp\",\"version\":\"", qmeta.version(), "\"}}}"))
+end
+
+export func tools_list_json(id_raw: Bytes) -> Bytes
+    var b: Buffer = buffer_new(8192)
+    var _i: Int = bb.init(b)
+    var _p0: Int = bb.push_bytes(b, "{\"jsonrpc\":\"2.0\",\"id\":")
+    var _p1: Int = bb.push_bytes(b, id_raw)
+    var _p2: Int = bb.push_bytes(b, ",\"result\":{\"tools\":[")
+    var _t1: Int = bb.push_bytes(b, "{\"name\":\"qi_spec\",\"description\":\"Return full Qi v3.4 machine-readable AI spec card (syntax, ZH DSL templates, commands, extensions, MCP tools)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    var _t2: Int = bb.push_bytes(b, "{\"name\":\"qi_check\",\"description\":\"Type-check Qi source code with qic_v2 zero-Rust compiler and return structured JSON diagnostics (code, line, column, fix_hint, auto_fixable)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},")
+    var _t3: Int = bb.push_bytes(b, "{\"name\":\"qi_fix\",\"description\":\"Run deterministic zero-guessing auto-fixer in memory (semicolons, fullwidth punct, fn/elif/def, positional-to-named struct args, missing ZH end, Hanzi5 typos) and re-check\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},")
+    var _t4: Int = bb.push_bytes(b, "{\"name\":\"qi_policy_report\",\"description\":\"Static proof report for policy tables / 策略表 (empty ranges, dead arms, overlaps, @invariant and @range/@范围 violations)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},")
+    var _t5: Int = bb.push_bytes(b, "{\"name\":\"qi_fmt_to_qi\",\"description\":\"Convert natural Chinese Qi source code into canonical standard .qi source\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},")
+    var _t6: Int = bb.push_bytes(b, "{\"name\":\"qi_eval\",\"description\":\"Evaluate a Qi expression inside the bounded zero-unsafe VM\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},")
+    var _t7: Int = bb.push_bytes(b, "{\"name\":\"qi_run_bounded\",\"description\":\"Compile and execute a complete Qi module inside the bounded zero-unsafe VM and return stdout + return value\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"},\"max_instructions\":{\"type\":\"integer\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}},")
+    var _t8: Int = bb.push_bytes(b, "{\"name\":\"qi_replay\",\"description\":\"Run strict field-by-field golden JSONL replay against a Qi policy source file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source_path\":{\"type\":\"string\"},\"dataset_path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"}},\"required\":[\"source_path\",\"dataset_path\"]}},")
+    var _t9: Int = bb.push_bytes(b, "{\"name\":\"qi_bindgen_manifest\",\"description\":\"Emit qi.manifest/1 JSON contract (including @range/@范围 field min/max bounds) from Qi source\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"policy_version\":{\"type\":\"string\"},\"caps\":{\"type\":\"string\"}},\"required\":[\"code\"]}},")
+    var _t10: Int = bb.push_bytes(b, "{\"name\":\"qi_cartridge_inspect\",\"description\":\"Inspect and optionally verify an Ed25519 .qicart v2/v3/v4 cartridge (fail-closed trust, 64-bit cap_mask, revocation_epoch)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"public_key\":{\"type\":\"string\"},\"revoked_key_ids\":{\"type\":\"string\"},\"allow_cap_mask\":{\"type\":\"string\"},\"min_version_seq\":{\"type\":\"integer\"},\"min_revocation_epoch\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}")
+    var _pe: Int = bb.push_bytes(b, "]}}")
+    return bb.to_bytes(b)
+end
+
+export func reply_text_json(id_raw: Bytes, txt: Bytes, is_err: Bool) -> Bytes
+    var b: Buffer = buffer_new(byte_count(txt) * 2 + 256)
+    var _i: Int = bb.init(b)
+    var _p0: Int = bb.push_bytes(b, "{\"jsonrpc\":\"2.0\",\"id\":")
+    var _p1: Int = bb.push_bytes(b, id_raw)
+    var _p2: Int = bb.push_bytes(b, ",\"result\":{\"isError\":")
+    if is_err then
+        var _pe: Int = bb.push_bytes(b, "true")
+    else
+        var _po: Int = bb.push_bytes(b, "false")
+    end
+    var _p3: Int = bb.push_bytes(b, ",\"content\":[{\"type\":\"text\",\"text\":")
+    var _p4: Int = bb.push_json_escaped(b, txt)
+    var _p5: Int = bb.push_bytes(b, "}]}}")
+    return bb.to_bytes(b)
+end
+
+export func json_extract_int_or(js: Bytes, key: Bytes, def_v: Int) -> Int
+    var pat: Bytes = bu.concat3("\"", key, "\"")
+    var p: Int = bu.find_sub(js, pat)
+    if p < 0 then return def_v end
+    var n: Int = byte_count(js)
+    var i: Int = p + byte_count(pat)
+    while i < n and to_int(byte_at(js, i)) != 58 do
+        i = i + 1
+    end
+    if i >= n then return def_v end
+    i = i + 1
+    while i < n and (to_int(byte_at(js, i)) == 32 or to_int(byte_at(js, i)) == 9) do
+        i = i + 1
+    end
+    if i >= n then return def_v end
+    var neg: Bool = false
+    if to_int(byte_at(js, i)) == 45 then
+        neg = true
+        i = i + 1
+    end
+    var start: Int = i
+    var acc: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(js, i))
+        if c < 48 or c > 57 then break end
+        var d: Int = c - 48
+        if acc > 922337203685477580 or (acc == 922337203685477580 and d > 7) then
+            return def_v
+        end
+        acc = acc * 10 + d
+        i = i + 1
+    end
+    if i == start then return def_v end
+    if neg then return 0 - acc end
+    return acc
+end
+
+func read_file_raw_m(path: Bytes) -> Bytes
+    var mm: Buffer = fm.mmap_open_ro(path)
+    if not fm.mmap_ok(mm) then return "" end
+    var sz: Int = fm.mmap_size(mm)
+    if sz <= 0 or sz > 33554432 then
+        var _c0: Int = fm.mmap_close(mm)
+        return ""
+    end
+    var b: Buffer = buffer_new(sz + 1)
+    var rc: Int = fm.mmap_read_into(mm, 0, b, 0, sz)
+    var _c1: Int = fm.mmap_close(mm)
+    if rc != 0 then return "" end
+    return buffer_bytes(b, 0, sz)
+end
+
+func trim_tail_m(s: Bytes) -> Bytes
+    var n: Int = byte_count(s)
+    while n > 0 and (to_int(byte_at(s, n - 1)) == 10 or to_int(byte_at(s, n - 1)) == 13 or to_int(byte_at(s, n - 1)) == 32) do
+        n = n - 1
+    end
+    if n == byte_count(s) then return s end
+    var b: Buffer = buffer_new(n + 1)
+    var i: Int = 0
+    while i < n do
+        buffer_set(b, i, byte_at(s, i))
+        i = i + 1
+    end
+    return buffer_bytes(b, 0, n)
+end
+
+export func cartridge_inspect_json(path: Bytes, pub_arg: Bytes, revoked: Bytes, allow_caps: Bytes, min_seq: Int, min_rev_ep: Int) -> Bytes
+    var raw: Bytes = read_file_raw_m(path)
+    var clen: Int = byte_count(raw)
+    if clen <= 0 then
+        return "{\"ok\":false,\"error\":\"cannot read cartridge file\"}"
+    end
+    var pk_hex: Bytes = pub_arg
+    if byte_count(pub_arg) > 0 and byte_count(pub_arg) != 64 and fs.fs_exists(pub_arg) then
+        pk_hex = read_file_raw_m(pub_arg)
+    end
+    pk_hex = trim_tail_m(pk_hex)
+    var allow_self: Bool = (byte_count(pk_hex) == 0)
+    var enf_caps: Bool = (byte_count(allow_caps) > 0)
+    if clen >= 384 then
+        var cb4: Buffer = buffer_new(clen + 16)
+        var i4: Int = 0
+        while i4 < clen do
+            buffer_set(cb4, i4, byte_at(raw, i4))
+            i4 = i4 + 1
+        end
+        if rt.qicart_is_v4_buf(cb4, clen) then
+            var m4_box: Buffer = buffer_new(8)
+            var m4: Int = 0
+            if enf_caps then
+                if not qcart.parse_cap_mask_csv_v4_into(allow_caps, m4_box) then
+                    return "{\"ok\":false,\"schema_version\":4,\"rc\":11,\"error\":\"invalid allow_cap_mask\"}"
+                end
+                m4 = load_int(m4_box, 0)
+            end
+            return rt.qicart_v4_inspect_json_policy(cb4, clen, pk_hex, revoked, min_seq, min_rev_ep, m4, enf_caps, allow_self)
+        end
+        if rt.qicart_is_v3_buf(cb4, clen) then
+            return rt.qicart_v3_inspect_json_policy(cb4, clen, pk_hex, revoked, min_seq, enf_caps, allow_caps, allow_self)
+        end
+        return rt.inspect_qicart_v2_json(raw)
+    end
+    if clen >= 320 then
+        var cb3: Buffer = buffer_new(clen + 16)
+        var i3: Int = 0
+        while i3 < clen do
+            buffer_set(cb3, i3, byte_at(raw, i3))
+            i3 = i3 + 1
+        end
+        if rt.qicart_is_v3_buf(cb3, clen) then
+            return rt.qicart_v3_inspect_json_policy(cb3, clen, pk_hex, revoked, min_seq, enf_caps, allow_caps, allow_self)
+        end
+    end
+    return rt.inspect_qicart_v2_json(raw)
+end

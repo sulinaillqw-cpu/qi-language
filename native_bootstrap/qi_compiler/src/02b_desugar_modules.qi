@@ -547,6 +547,10 @@ fun pol_zh_out_range() -> String {
     return string_from_char(36755) + string_from_char(20986) + string_from_char(33539) + string_from_char(22260)
 }
 
+fun pol_zh_range() -> String {
+    return string_from_char(33539) + string_from_char(22260)
+}
+
 fun pol_zh_weight_sum() -> String {
     return string_from_char(26435) + string_from_char(37325) + string_from_char(21644)
 }
@@ -1149,6 +1153,168 @@ fun pol_report_json_str(s: String) -> String {
     return out + "\""
 }
 
+struct PolFieldRange {
+    sname: String
+    fname: String
+    lo: Int
+    hi: Int
+}
+
+struct PolFieldRangeScan {
+    ok: Bool
+    err: String
+    items: List<PolFieldRange>
+}
+
+fun pol_collect_field_ranges(toks: List<Tok>) -> PolFieldRangeScan {
+    let n = list_length(toks)
+    let items = List<PolFieldRange>()
+    let i = 0
+    while i < n {
+        if toks[i].k == 5 && i + 2 < n && toks[i + 1].k == 1 && toks[i + 2].k == 22 {
+            let sname = toks[i + 1].s
+            let bend = find_matching_tok(toks, i + 2, 22, 23)
+            if bend > i + 2 {
+                let p = i + 3
+                while p < bend {
+                    if toks[p].k == 50 && p + 2 < bend && toks[p + 1].k == 1 && (toks[p + 1].s == "range" || toks[p + 1].s == pol_zh_range()) {
+                        if toks[p + 2].k != 20 {
+                            return PolFieldRangeScan(ok: false, err: "QI4803: expected '(' after @range/@范围 at line " + int_to_string(toks[p].ln), items: items)
+                        }
+                        let pend = find_matching_tok(toks, p + 2, 20, 21)
+                        if pend < 0 || pend >= bend {
+                            return PolFieldRangeScan(ok: false, err: "QI4803: unterminated @range/@范围 at line " + int_to_string(toks[p].ln), items: items)
+                        }
+                        let rpos = -1
+                        let is_inc = true
+                        let ri = p + 3
+                        while ri < pend && rpos < 0 {
+                            if toks[ri].k == 55 || toks[ri].k == 56 {
+                                rpos = ri
+                                is_inc = toks[ri].k == 56
+                            }
+                            ri = ri + 1
+                        }
+                        if rpos <= p + 3 || rpos + 1 >= pend {
+                            return PolFieldRangeScan(ok: false, err: "QI4803: invalid @range/@范围 syntax at line " + int_to_string(toks[p].ln) + " (应写作 @范围(lo..=hi))", items: items)
+                        }
+                        let lo_v = pol_parse_int_lit(toks, p + 3, rpos)
+                        let hi_v = pol_parse_int_lit(toks, rpos + 1, pend)
+                        if !lo_v.ok || !hi_v.ok {
+                            return PolFieldRangeScan(ok: false, err: "QI4803: @range/@范围 bounds must be integer literals at line " + int_to_string(toks[p].ln), items: items)
+                        }
+                        let eff_hi = if is_inc { hi_v.v } else { hi_v.v - 1 }
+                        if lo_v.v > eff_hi {
+                            return PolFieldRangeScan(ok: false, err: "QI4803: @range/@范围 lower bound exceeds upper bound at line " + int_to_string(toks[p].ln), items: items)
+                        }
+                        if pend + 1 < bend && toks[pend + 1].k == 1 {
+                            items = list_append(items, PolFieldRange(sname: sname, fname: toks[pend + 1].s, lo: lo_v.v, hi: eff_hi))
+                        }
+                        p = pend + 1
+                    } else {
+                        p = p + 1
+                    }
+                }
+                i = bend + 1
+                continue
+            }
+        }
+        i = i + 1
+    }
+    return PolFieldRangeScan(ok: true, err: "", items: items)
+}
+
+fun pol_find_field_range(frs: List<PolFieldRange>, sname: String, fname: String) -> Int {
+    let i = 0
+    let n = list_length(frs)
+    while i < n {
+        if frs[i].sname == sname && frs[i].fname == fname { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fun pol_struct_has_ranges(frs: List<PolFieldRange>, sname: String) -> Bool {
+    let i = 0
+    let n = list_length(frs)
+    while i < n {
+        if frs[i].sname == sname { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fun pol_check_field_ranges_expr(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int, frs: List<PolFieldRange>, bounds: List<PolBound>, depth: Int) -> PolInvCheck {
+    if list_length(frs) == 0 || depth > 8 { return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0) }
+    let es = es_in
+    let ee = ee_in
+    while ee > es && toks[ee - 1].k == 26 { ee = ee - 1 }
+    if es >= ee { return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0) }
+    if toks[es].k == 7 {
+        let b1 = es + 1
+        while b1 < ee && toks[b1].k != 22 { b1 = b1 + 1 }
+        let e1 = if b1 < ee { find_matching_tok(toks, b1, 22, 23) } else { -1 }
+        if e1 > b1 && e1 + 2 < ee && toks[e1 + 1].k == 8 {
+            let ca = pol_check_field_ranges_expr(toks, b1 + 1, e1, ln, frs, bounds, depth + 1)
+            if !ca.ok { return ca }
+            let cb = PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0)
+            if toks[e1 + 2].k == 22 {
+                let e2 = find_matching_tok(toks, e1 + 2, 22, 23)
+                if e2 > e1 + 2 && e2 + 1 == ee {
+                    cb = pol_check_field_ranges_expr(toks, e1 + 3, e2, ln, frs, bounds, depth + 1)
+                }
+            } else if toks[e1 + 2].k == 7 {
+                cb = pol_check_field_ranges_expr(toks, e1 + 2, ee, ln, frs, bounds, depth + 1)
+            }
+            if !cb.ok { return cb }
+            return PolInvCheck(ok: true, err: "", checked: ca.checked + cb.checked, dynamic_skipped: ca.dynamic_skipped + cb.dynamic_skipped)
+        }
+        return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0)
+    }
+    if ee - es >= 4 && toks[es].k == 1 && toks[es + 1].k == 20 && toks[ee - 1].k == 21 {
+        let sname = toks[es].s
+        if !pol_struct_has_ranges(frs, sname) {
+            return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0)
+        }
+        let checked = 0
+        let skipped = 0
+        let ap = es + 2
+        let aps = ap
+        let ad = 0
+        while ap <= ee - 1 {
+            let is_sep = (ap == ee - 1) || (ad == 0 && toks[ap].k == 26)
+            if ap < ee - 1 {
+                let ak = toks[ap].k
+                if ak == 20 || ak == 24 || ak == 22 { ad = ad + 1 }
+                else if ak == 21 || ak == 25 || ak == 23 { ad = ad - 1 }
+            }
+            if is_sep && ap > aps {
+                if ap - aps >= 3 && toks[aps].k == 1 && toks[aps + 1].k == 27 {
+                    let fname = toks[aps].s
+                    let fri = pol_find_field_range(frs, sname, fname)
+                    if fri >= 0 {
+                        let fr = frs[fri]
+                        let rng = pol_eval_range_expr(toks, aps + 2, ap, bounds, 0)
+                        if rng.ok {
+                            if rng.lo < fr.lo || rng.hi > fr.hi {
+                                let v_s = if rng.lo == rng.hi { int_to_string(rng.lo) } else { int_to_string(rng.lo) + "..=" + int_to_string(rng.hi) }
+                                return PolInvCheck(ok: false, err: "QI4803: policy table field '" + sname + "." + fname + "' output " + v_s + " at line " + int_to_string(ln) + " violates @range/@范围(" + int_to_string(fr.lo) + "..=" + int_to_string(fr.hi) + ") (策略表字段输出越出注解值域)", checked: checked + 1, dynamic_skipped: skipped)
+                            }
+                            checked = checked + 1
+                        } else {
+                            skipped = skipped + 1
+                        }
+                    }
+                }
+            }
+            if is_sep { aps = ap + 1 }
+            ap = ap + 1
+        }
+        return PolInvCheck(ok: true, err: "", checked: checked, dynamic_skipped: skipped)
+    }
+    return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0)
+}
+
 fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
     let n = list_length(toks)
     let tbl_chunks = List<String>()
@@ -1157,6 +1323,16 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
     let total_overlap = 0
     let total_empty = 0
     let total_inv_err = 0
+    let fr_scan = pol_collect_field_ranges(toks)
+    let frs = fr_scan.items
+    if !fr_scan.ok {
+        total_inv_err = total_inv_err + 1
+        if as_json {
+            tbl_chunks = list_append(tbl_chunks, "{\"name\":\"<@range>\",\"error\":" + pol_report_json_str(fr_scan.err) + "}")
+        } else {
+            tbl_chunks = list_append(tbl_chunks, "INV_ERR: " + fr_scan.err + "\n")
+        }
+    }
     let pending_inv = pol_empty_inv()
     let i = 0
     while i < n {
@@ -1265,6 +1441,15 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
                             inv_items = list_append(inv_items, if as_json { "{\"line\":" + int_to_string(wln) + ",\"message\":" + pol_report_json_str(ic.err) + "}" } else { "  [QI4803 INV] line " + int_to_string(wln) + ": " + ic.err + "\n" })
                         }
                     }
+                    if list_length(frs) > 0 {
+                        let ic_fr = pol_check_field_ranges_expr(toks, es, ee, wln, frs, bres.bounds, 0)
+                        inv_checked = inv_checked + ic_fr.checked
+                        inv_dyn = inv_dyn + ic_fr.dynamic_skipped
+                        if !ic_fr.ok {
+                            total_inv_err = total_inv_err + 1
+                            inv_items = list_append(inv_items, if as_json { "{\"line\":" + int_to_string(wln) + ",\"message\":" + pol_report_json_str(ic_fr.err) + "}" } else { "  [QI4803 RANGE] line " + int_to_string(wln) + ": " + ic_fr.err + "\n" })
+                        }
+                    }
                     p = ee
                 } else if toks[p].k == 1 && toks[p].s == "default" {
                     let dln = toks[p].ln
@@ -1278,6 +1463,15 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
                         if !icd.ok {
                             total_inv_err = total_inv_err + 1
                             inv_items = list_append(inv_items, if as_json { "{\"line\":" + int_to_string(dln) + ",\"message\":" + pol_report_json_str(icd.err) + "}" } else { "  [QI4803 INV] line " + int_to_string(dln) + ": " + icd.err + "\n" })
+                        }
+                    }
+                    if list_length(frs) > 0 {
+                        let icd_fr = pol_check_field_ranges_expr(toks, p, body_end, dln, frs, List<PolBound>(), 0)
+                        inv_checked = inv_checked + icd_fr.checked
+                        inv_dyn = inv_dyn + icd_fr.dynamic_skipped
+                        if !icd_fr.ok {
+                            total_inv_err = total_inv_err + 1
+                            inv_items = list_append(inv_items, if as_json { "{\"line\":" + int_to_string(dln) + ",\"message\":" + pol_report_json_str(icd_fr.err) + "}" } else { "  [QI4803 RANGE] line " + int_to_string(dln) + ": " + icd_fr.err + "\n" })
                         }
                     }
                     p = body_end
@@ -1349,6 +1543,11 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
 fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
     let n = list_length(toks)
     let out = List<Tok>()
+    let fr_scan = pol_collect_field_ranges(toks)
+    if !fr_scan.ok {
+        return LexOut(ok: false, err: fr_scan.err, toks: out)
+    }
+    let frs = fr_scan.items
     let pending_inv = pol_empty_inv()
     let i = 0
     while i < n {
@@ -1473,6 +1672,12 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
                             return LexOut(ok: false, err: ic.err, toks: out)
                         }
                     }
+                    if list_length(frs) > 0 {
+                        let ic_fr = pol_check_field_ranges_expr(toks, es, ee, wln, frs, bres.bounds, 0)
+                        if !ic_fr.ok {
+                            return LexOut(ok: false, err: ic_fr.err, toks: out)
+                        }
+                    }
                     out = list_append(out, mk_tok(22, "{", 0, wln))
                     out = list_append(out, mk_tok(10, "return", 0, wln))
                     let ek = es
@@ -1497,6 +1702,12 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
                         let icd = pol_check_arm_invariants(toks, p, body_end, dln, cur_inv, List<PolBound>())
                         if !icd.ok {
                             return LexOut(ok: false, err: icd.err, toks: out)
+                        }
+                    }
+                    if list_length(frs) > 0 {
+                        let icd_fr = pol_check_field_ranges_expr(toks, p, body_end, dln, frs, List<PolBound>(), 0)
+                        if !icd_fr.ok {
+                            return LexOut(ok: false, err: icd_fr.err, toks: out)
                         }
                     }
                     out = list_append(out, mk_tok(10, "return", 0, dln))

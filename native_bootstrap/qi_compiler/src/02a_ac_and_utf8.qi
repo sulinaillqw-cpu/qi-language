@@ -261,9 +261,20 @@ struct AcRow {
     cols: List<Int>
 }
 
+fun ac_fold_ascii_ci(b: Int) -> Int {
+    if b >= 65 && b <= 90 { return b + 32 }
+    if b >= 9 && b <= 13 { return 32 }
+    return b
+}
+
 fun build_ac_dfa_v1(patterns: List<String>) -> AcBuildOut {
+    return build_ac_dfa_v1_flags(patterns, 0)
+}
+
+fun build_ac_dfa_v1_flags(patterns: List<String>, extra_flags: Int) -> AcBuildOut {
     let pcnt = list_length(patterns)
     let has_empty = 0
+    let is_ci = (extra_flags & 2) != 0
     // 1. Collect UTF-8 bytes of all patterns & compute active byte equivalence classes
     let byte_used = make_zero_int_list(256)
     let all_pbytes = List<Int>()
@@ -280,7 +291,7 @@ fun build_ac_dfa_v1(patterns: List<String>) -> AcBuildOut {
         p_lens = list_append(p_lens, plen)
         let bi = 0
         while bi < plen {
-            let bv = pb[bi]
+            let bv = if is_ci { ac_fold_ascii_ci(pb[bi]) } else { pb[bi] }
             all_pbytes = list_append(all_pbytes, bv)
             byte_used = list_set(byte_used, bv, 1)
             bi = bi + 1
@@ -393,19 +404,22 @@ fun build_ac_dfa_v1(patterns: List<String>) -> AcBuildOut {
     }
 
     // 4. Encode `AcDfaV1` header + byte_class[256] + root_next[256] + trans[num_states << stride_shift]
+    let hdr_flags = has_empty | (extra_flags & 2)
     let hdr = put_u32(List<Int>(), num_states)
     hdr = put_u32(hdr, stride_shift)
-    hdr = put_u32(hdr, has_empty)
+    hdr = put_u32(hdr, hdr_flags)
     hdr = put_u32(hdr, 0)
     let bc_i = 0
     while bc_i < 256 {
-        hdr = put_u8(hdr, byte_class[bc_i])
+        let eff_b = if is_ci { ac_fold_ascii_ci(bc_i) } else { bc_i }
+        hdr = put_u8(hdr, byte_class[eff_b])
         bc_i = bc_i + 1
     }
     let root_row = rows[0].cols
     let rn_i = 0
     while rn_i < 256 {
-        let rcls = byte_class[rn_i]
+        let eff_r = if is_ci { ac_fold_ascii_ci(rn_i) } else { rn_i }
+        let rcls = byte_class[eff_r]
         let r_nxt = root_row[rcls]
         let r_enc = r_nxt
         if accept[r_nxt] != 0 {

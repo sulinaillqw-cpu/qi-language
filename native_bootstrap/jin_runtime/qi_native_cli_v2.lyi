@@ -35,6 +35,8 @@ import qh5 from "./qi_cli_hanzi5.lyi"
 import qhz from "./qi_cli_hzdoc.lyi"
 import qcart from "./qi_cli_cartridge.lyi"
 import qmed from "./qi_cli_media.lyi"
+import qfix from "./qi_cli_fix.lyi"
+import qmcp from "./qi_cli_mcp.lyi"
 
 extern "C.borrow" func w32_create_thread(lib: Int, sa: CPtr, stack_sz: CInt64, start_fn: CPtr, param: CPtr, flags: CUInt32, tid_out: CMutPtr) -> CInt64 "CreateThread"
 extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
@@ -3998,100 +4000,229 @@ func replace_ident_safe(src: Bytes, old_id: Bytes, new_id: Bytes, out_count_box:
     return qdiag.replace_ident_safe(src, old_id, new_id, out_count_box)
 end
 
-func cmd_fix(fpath: Bytes, dry_run: Bool, lang_zh: Bool) -> Int
-    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
-    if not rt.hz5_ok(hz_buf) then
-        err_ln("ERR: hanzi5_full.hz5 not found")
-        return 2
+func check_src_bytes_json(src: Bytes) -> Bytes
+    var slen: Int = byte_count(src)
+    var sbuf: Buffer = buffer_new(slen + 16)
+    var _sc: Int = hz5_buf_set_str(sbuf, 0, src)
+    var rlb: Buffer = buffer_new(8)
+    var rbuf: Buffer = check_buf_json_cached(sbuf, slen, true, rlb)
+    var rlen: Int = load_int(rlb, 0)
+    if rlen <= 0 then
+        return "{\"ok\":false,\"error\":\"check failed\"}"
     end
-    var cur_src: Bytes = read_file_bytes(fpath)
-    if byte_count(cur_src) <= 0 then
-        err_ln("ERR: cannot read source file")
-        return 2
+    return buffer_bytes(rbuf, 0, rlen)
+end
+
+func push_fix_entry_json(fb: Buffer, fix_idx: Int, rule: Bytes, cnt: Int, extra_from: Bytes, extra_to: Bytes) -> Unit
+    if fix_idx > 0 then
+        var _c: Int = bb.push_byte(fb, 44)
     end
+    var _a: Int = bb.push_bytes(fb, "{\"rule\":")
+    var _r: Int = bb.push_json_escaped(fb, rule)
+    var _b: Int = bb.push_bytes(fb, ",\"count\":")
+    var _n: Int = bb.push_bytes(fb, int_bytes(cnt))
+    if byte_count(extra_from) > 0 then
+        var _f1: Int = bb.push_bytes(fb, ",\"from\":")
+        var _f2: Int = bb.push_json_escaped(fb, extra_from)
+        var _t1: Int = bb.push_bytes(fb, ",\"to\":")
+        var _t2: Int = bb.push_json_escaped(fb, extra_to)
+    end
+    var _z: Int = bb.push_byte(fb, 125)
+end
+
+func fix_source_in_memory(src_in: Bytes, out_meta32: Buffer, out_fixes_buf: Buffer, out_err_buf: Buffer) -> Bytes
+    var cur_src: Bytes = src_in
     var total_fixes: Int = 0
+    var struct_mask: Int = 0
     var pass: Int = 0
     var m24: Buffer = buffer_new(24)
-    var rcnt_box: Buffer = buffer_new(8)
+    var cnt_box: Buffer = buffer_new(8)
+    var fb: Buffer = buffer_new(16384)
+    var _fbi: Int = bb.init(fb)
+    var _fb0: Int = bb.push_byte(fb, 91)
+    var final_ok: Int = 0
+    var last_err: Bytes = ""
+    var hz_loaded: Bool = false
+    var hz_buf: Buffer = buffer_new(8)
     while pass < 16 do
-        var slen: Int = byte_count(cur_src)
-        var sbuf: Buffer = buffer_new(slen + 16)
-        var _sc: Int = hz5_buf_set_str(sbuf, 0, cur_src)
-        var rlb: Buffer = buffer_new(8)
-        var rbuf: Buffer = check_buf_json_cached(sbuf, slen, true, rlb)
-        var rlen: Int = load_int(rlb, 0)
-        if rlen <= 0 then
-            err_ln("ERR: check failed during fix")
-            return 3
-        end
-        var res_s: Bytes = buffer_bytes(rbuf, 0, rlen)
+        var res_s: Bytes = check_src_bytes_json(cur_src)
         if starts_with(res_s, "{\"ok\":true") then
+            final_ok = 1
+            last_err = ""
             break
         end
+        last_err = augment_diag_structured_json(res_s)
+        var progressed: Bool = false
+        var try_idx: Int = 0
+        while try_idx < 5 do
+            var bit_t: Int = bit_shl(1, try_idx)
+            if bit_and(struct_mask, bit_t) == 0 then
+                store_int(cnt_box, 0, 0)
+                var cand_s: Bytes = cur_src
+                var rname: Bytes = ""
+                if try_idx == 0 then
+                    cand_s = qfix.fix_strip_semicolons(cur_src, cnt_box)
+                    rname = "strip_semicolons"
+                end
+                if try_idx == 1 then
+                    cand_s = qfix.fix_fullwidth_punct_en(cur_src, cnt_box)
+                    rname = "fullwidth_punct"
+                end
+                if try_idx == 2 then
+                    cand_s = qfix.fix_ai_keywords(cur_src, cnt_box)
+                    rname = "ai_keywords"
+                end
+                if try_idx == 3 then
+                    cand_s = qfix.fix_positional_structs(cur_src, cnt_box)
+                    rname = "positional_struct_fields"
+                end
+                if try_idx == 4 then
+                    cand_s = qfix.fix_missing_zh_end(cur_src, res_s, cnt_box)
+                    rname = "missing_zh_end"
+                end
+                var rc_cnt: Int = load_int(cnt_box, 0)
+                if rc_cnt > 0 and not str_eq(cand_s, cur_src) then
+                    push_fix_entry_json(fb, total_fixes, rname, rc_cnt, "", "")
+                    cur_src = cand_s
+                    total_fixes = total_fixes + 1
+                    struct_mask = bit_or(struct_mask, bit_t)
+                    progressed = true
+                end
+            end
+            try_idx = try_idx + 1
+        end
+        if progressed then
+            pass = pass + 1
+            continue
+        end
+        # Fallback: Hanzi5 deterministic Chinese typo repair (strict margin gate)
         var typo: Bytes = hz5_extract_unknown_ident(res_s)
         if byte_count(typo) == 0 or not hz5_has_non_ascii(typo) then
-            if lang_zh then
-                err_ln(concat2("[无法自动修复] 非中文五态拼写错误：", res_s))
-            else
-                err_ln(concat2("FIX_STOP non-hanzi5 error: ", res_s))
-            end
-            return 1
-        end
-        var cand: Bytes = hz5_find_best_ident_cand(hz_buf, sbuf, slen, typo, m24)
-        var best_d: Int = load_int(m24, 0)
-        var second_d: Int = load_int(m24, 8)
-        var best_r: Int = load_int(m24, 16)
-        # Strict deterministic margin gate: NEVER blindly replace on low confidence or tied candidates!
-        if byte_count(cand) == 0 or best_d > 55 or (second_d < 900 and second_d - best_d < 15) then
-            if lang_zh then
-                err_ln(concat3("[诚实拒猜] 「", typo, "」存在歧义或无高置信候选，拒绝自动替换"))
-            else
-                err_ln(concat3("FIX_AMBIGUOUS refused auto-replace for: ", typo, ""))
-            end
-            return 1
-        end
-        var next_src: Bytes = replace_ident_safe(cur_src, typo, cand, rcnt_box)
-        var nreps: Int = load_int(rcnt_box, 0)
-        if nreps <= 0 then
             break
         end
-        if lang_zh then
-            out_s("  [五态修复] 「")
-            out_s(typo)
-            out_s("」 -> 「")
-            out_s(cand)
-            out_s("」（原因：")
-            out_s(hz5_reason_zh(best_r))
-            out_kv("，距离=", best_d)
-            out_kv("，替换 ", nreps)
-            out_ln(" 处）")
-        else
-            out_s("  FIX ")
-            out_s(typo)
-            out_s(" -> ")
-            out_s(cand)
-            out_s(" reason=")
-            out_s(hz5_reason_en(best_r))
-            out_kv(" dist=", best_d)
-            out_kvl(" count=", nreps)
+        if not hz_loaded then
+            hz_buf = rt.hz5_load_file(find_hanzi5_hz5_path())
+            hz_loaded = true
         end
+        if not rt.hz5_ok(hz_buf) then
+            break
+        end
+        var slen_h: Int = byte_count(cur_src)
+        var sbuf_h: Buffer = buffer_new(slen_h + 16)
+        var _sch: Int = hz5_buf_set_str(sbuf_h, 0, cur_src)
+        var cand_id: Bytes = hz5_find_best_ident_cand(hz_buf, sbuf_h, slen_h, typo, m24)
+        var best_d: Int = load_int(m24, 0)
+        var second_d: Int = load_int(m24, 8)
+        if byte_count(cand_id) == 0 or best_d > 55 or (second_d < 900 and second_d - best_d < 15) then
+            break
+        end
+        var next_src: Bytes = replace_ident_safe(cur_src, typo, cand_id, cnt_box)
+        var nreps: Int = load_int(cnt_box, 0)
+        if nreps <= 0 or str_eq(next_src, cur_src) then
+            break
+        end
+        push_fix_entry_json(fb, total_fixes, "hanzi5_typo", nreps, typo, cand_id)
         cur_src = next_src
         total_fixes = total_fixes + 1
         pass = pass + 1
     end
-    if not dry_run and total_fixes > 0 then
-        var wrc: Int = fm.write_file_overwrite(fpath, cur_src)
+    var _fb1: Int = bb.push_byte(fb, 93)
+    var fjson: Bytes = bb.to_bytes(fb)
+    var fj_len: Int = byte_count(fjson)
+    if fj_len > buffer_len(out_fixes_buf) then fj_len = buffer_len(out_fixes_buf) end
+    var _cf: Int = buf_append_bytes(out_fixes_buf, 0, slice_bytes(fjson, 0, fj_len))
+    var elen: Int = byte_count(last_err)
+    if elen > buffer_len(out_err_buf) then elen = buffer_len(out_err_buf) end
+    var _ce: Int = buf_append_bytes(out_err_buf, 0, slice_bytes(last_err, 0, elen))
+    store_int(out_meta32, 0, final_ok)
+    store_int(out_meta32, 8, total_fixes)
+    store_int(out_meta32, 16, fj_len)
+    store_int(out_meta32, 24, elen)
+    return cur_src
+end
+
+func cmd_fix(fpath: Bytes, dry_run: Bool, lang_zh: Bool, json_out: Bool, to_stdout: Bool) -> Int
+    var cur_src: Bytes = read_file_bytes(fpath)
+    if byte_count(cur_src) <= 0 then
+        if json_out then
+            out_ln("{\"ok\":false,\"error\":\"cannot read source file\"}")
+        else
+            err_ln("ERR: cannot read source file")
+        end
+        return 2
+    end
+    var meta32: Buffer = buffer_new(32)
+    var fixes_b: Buffer = buffer_new(16384)
+    var err_b: Buffer = buffer_new(16384)
+    var fixed_src: Bytes = fix_source_in_memory(cur_src, meta32, fixes_b, err_b)
+    var ok_i: Int = load_int(meta32, 0)
+    var nfixes: Int = load_int(meta32, 8)
+    var fj_len: Int = load_int(meta32, 16)
+    var err_len: Int = load_int(meta32, 24)
+    var fixes_js: Bytes = buffer_bytes(fixes_b, 0, fj_len)
+    var rem_err: Bytes = buffer_bytes(err_b, 0, err_len)
+    var applied: Bool = false
+    if (not dry_run) and (not to_stdout) and nfixes > 0 and ok_i == 1 then
+        var wrc: Int = fm.write_file_overwrite(fpath, fixed_src)
         if wrc != 0 then
-            err_ln("ERR: failed to write fixed file")
+            if json_out then
+                out_ln("{\"ok\":false,\"error\":\"failed to write fixed file\"}")
+            else
+                err_ln("ERR: failed to write fixed file")
+            end
             return 4
         end
+        applied = true
+    end
+    if to_stdout then
+        out_s(fixed_src)
+        if ok_i == 1 then return 0 end
+        return 1
+    end
+    if json_out then
+        var jb: Buffer = buffer_new(fj_len + err_len + 512)
+        var _ji: Int = bb.init(jb)
+        var _j0: Int = bb.push_bytes(jb, "{\"ok\":")
+        if ok_i == 1 then
+            var _jt: Int = bb.push_bytes(jb, "true")
+        else
+            var _jf: Int = bb.push_bytes(jb, "false")
+        end
+        var _j1: Int = bb.push_bytes(jb, ",\"applied\":")
+        if applied then
+            var _ja: Int = bb.push_bytes(jb, "true")
+        else
+            var _jn: Int = bb.push_bytes(jb, "false")
+        end
+        var _j2: Int = bb.push_bytes(jb, ",\"fixes_count\":")
+        var _j3: Int = bb.push_bytes(jb, int_bytes(nfixes))
+        var _j4: Int = bb.push_bytes(jb, ",\"fixes\":")
+        var _j5: Int = bb.push_bytes(jb, fixes_js)
+        var _j6: Int = bb.push_bytes(jb, ",\"file\":")
+        var _j7: Int = bb.push_json_escaped(jb, fpath)
+        if err_len > 0 then
+            var _j8: Int = bb.push_bytes(jb, ",\"remaining_error\":")
+            var _j9: Int = bb.push_bytes(jb, rem_err)
+        end
+        var _jz: Int = bb.push_byte(jb, 125)
+        out_ln(bb.to_bytes(jb))
+        if ok_i == 1 then return 0 end
+        return 1
+    end
+    if ok_i == 0 then
+        if lang_zh then
+            err_ln(concat2("[无法自动修复] ", rem_err))
+        else
+            err_ln(concat2("FIX_STOP ", rem_err))
+        end
+        return 1
     end
     if dry_run then
         out_s("FIX_DRY_RUN fixes=")
     else
         out_s("FIX_OK fixes=")
     end
-    out_i(total_fixes)
+    out_i(nfixes)
     out_s(" file=")
     out_ln(fpath)
     return 0
@@ -5109,7 +5240,7 @@ func print_help() -> Unit
     out_ln("  qi-native help | --help | -h")
     out_ln("  qi-native eval <expr_or_code>")
     out_ln("  qi-native check [--json] [--diag=zh] [--no-cache] <file.qi>")
-    out_ln("  qi-native fix <file.qi>")
+    out_ln("  qi-native fix <file.qi> [--apply|--dry-run|--stdout] [--json] [--lang zh|en]")
     out_ln("  qi-native new <dir> | explain <code> | spec | repl | mcp | lsp | fuzz <file.qi>")
     out_ln("  qi-native build <file.qi> [-o out] [--target lybc|baremetal-x64|baremetal-arm64] [--entry name] [--artifact-version 16|17] [--no-dce] [--no-cache] [--no-qlib] [--vm-compiler]")
     out_ln("  qi-native build-qlib [-o out.qlib]")
@@ -5815,20 +5946,123 @@ func cmd_repl() -> Int
 end
 
 func mcp_reply_text(id_raw: Bytes, txt: Bytes, is_err: Bool) -> Unit
-    var b: Buffer = buffer_new(byte_count(txt) * 2 + 512)
-    var _i: Int = bb.init(b)
-    var _p0: Int = bb.push_bytes(b, "{\"jsonrpc\":\"2.0\",\"id\":")
-    var _p1: Int = bb.push_bytes(b, id_raw)
-    var _p2: Int = bb.push_bytes(b, ",\"result\":{\"isError\":")
-    if is_err then
-        var _pe: Int = bb.push_bytes(b, "true")
-    else
-        var _po: Int = bb.push_bytes(b, "false")
+    out_ln(qmcp.reply_text_json(id_raw, txt, is_err))
+end
+
+func mcp_run_bounded_code(code_m: Bytes, fn_m: Bytes, max_ins_m: Int, timeout_ms_m: Int, out_err_box: Buffer) -> Bytes
+    store_int(out_err_box, 0, 1)
+    var eff_fn: Bytes = fn_m
+    if byte_count(eff_fn) == 0 then eff_fn = "main" end
+    var eff_ins: Int = max_ins_m
+    if eff_ins <= 0 then eff_ins = 5000000 end
+    var eff_tms: Int = timeout_ms_m
+    if eff_tms < 0 then eff_tms = 1000 end
+    var pref_m: Bytes = default_opt_prefix()
+    var full_m: Bytes = concat2(pref_m, code_m)
+    var flen_m: Int = byte_count(full_m)
+    var sbuf_m: Buffer = buffer_new(flen_m + 16)
+    var _wm: Int = buf_append_bytes(sbuf_m, 0, full_m)
+    var blb_m: Buffer = buffer_new(8)
+    var bin_m: Buffer = compile_buf_to_lybc_cached(sbuf_m, flen_m, true, blb_m)
+    var blen_m: Int = load_int(blb_m, 0)
+    if blen_m <= 0 then
+        var chk_e: Bytes = augment_diag_structured_json(check_src_bytes_json(code_m))
+        return concat3("{\"ok\":false,\"stage\":\"compile\",\"diagnostic\":", chk_e, "}")
     end
-    var _p3: Int = bb.push_bytes(b, ",\"content\":[{\"type\":\"text\",\"text\":")
-    var _p4: Int = bb.push_json_escaped(b, txt)
-    var _p5: Int = bb.push_bytes(b, "}]}}")
-    out_ln(bb.to_bytes(b))
+    var prog_m: Buffer = rt.lybc_load_bytes(bin_m, blen_m)
+    if not rt.lybc_ok(prog_m) then
+        return "{\"ok\":false,\"stage\":\"load\",\"error\":\"invalid .lybc bytecode\"}"
+    end
+    var fid_m: Int = rt.lybc_find_function(prog_m, eff_fn)
+    if fid_m < 0 then
+        rt.buf_free(prog_m)
+        return concat3("{\"ok\":false,\"stage\":\"bind\",\"error\":\"function not found\",\"fn\":", concat3("\"", json_esc_str(eff_fn), "\"}"), "")
+    end
+    var dl_m: Int = 0
+    if eff_tms > 0 then
+        dl_m = (wall_clock_ns() / 1000000) + eff_tms
+    end
+    var cbox_m: Buffer = buffer_new(8)
+    buffer_set(cbox_m, 0, to_byte(0))
+    var ws_m: Buffer = rt.vm_full_new_scaled(4194304, 4)
+    var rc_m: Int = rt.lybc_exec_noarg_full(prog_m, ws_m, fid_m, eff_ins, dl_m, cbox_m)
+    var slen_m: Int = rt.vm_full_stdout_len(ws_m)
+    var stdout_m: Bytes = ""
+    if rc_m == 0 and slen_m > 0 then
+        var ob_m: Buffer = buffer_new(slen_m + 16)
+        var _cp_m: Int = rt.vm_full_stdout_copy(ws_m, ob_m, 0)
+        stdout_m = buffer_bytes(ob_m, 0, slen_m)
+    end
+    var rtag_m: Int = 0
+    var rval_m: Int = 0
+    if rc_m == 0 then
+        rtag_m = rt.vm_full_ret_tag(ws_m)
+        rval_m = rt.vm_full_ret_val(ws_m)
+    end
+    var insts_m: Int = rt.vm_full_last_insts(ws_m)
+    rt.buf_free(ws_m)
+    rt.buf_free(prog_m)
+    if rc_m != 0 then
+        return concat3("{\"ok\":false,\"stage\":\"exec\",\"vm_rc\":", int_bytes(rc_m), concat3(",\"insts\":", int_bytes(insts_m), "}"))
+    end
+    store_int(out_err_box, 0, 0)
+    var jb_m: Buffer = buffer_new(slen_m * 2 + 256)
+    var _ji_m: Int = bb.init(jb_m)
+    var _p0: Int = bb.push_bytes(jb_m, "{\"ok\":true,\"fn\":")
+    var _p1: Int = bb.push_json_escaped(jb_m, eff_fn)
+    var _p2: Int = bb.push_bytes(jb_m, ",\"stdout\":")
+    var _p3: Int = bb.push_json_escaped(jb_m, stdout_m)
+    var _p4: Int = bb.push_bytes(jb_m, ",\"ret_tag\":")
+    var _p5: Int = bb.push_bytes(jb_m, int_bytes(rtag_m))
+    var _p6: Int = bb.push_bytes(jb_m, ",\"ret_val\":")
+    var _p7: Int = bb.push_bytes(jb_m, int_bytes(rval_m))
+    var _p8: Int = bb.push_bytes(jb_m, ",\"insts\":")
+    var _p9: Int = bb.push_bytes(jb_m, int_bytes(insts_m))
+    var _pz: Int = bb.push_byte(jb_m, 125)
+    return bb.to_bytes(jb_m)
+end
+
+func mcp_replay_file_json(src_path: Bytes, dataset_path: Bytes, fn_opt: Bytes, out_err_box: Buffer) -> Bytes
+    store_int(out_err_box, 0, 1)
+    if byte_count(src_path) == 0 or not fs.fs_exists(src_path) then
+        return "{\"ok\":false,\"error\":\"source_path not found\"}"
+    end
+    if byte_count(dataset_path) == 0 or not fs.fs_exists(dataset_path) then
+        return "{\"ok\":false,\"error\":\"dataset_path not found\"}"
+    end
+    var def_fn: Bytes = fn_opt
+    if byte_count(def_fn) == 0 then def_fn = "check_tool_call" end
+    var blb_r: Buffer = buffer_new(8)
+    var bin_r: Buffer = compile_entry_to_lybc_smart(src_path, default_opt_prefix(), false, false, blb_r)
+    var blen_r: Int = load_int(blb_r, 0)
+    if blen_r <= 0 then
+        return "{\"ok\":false,\"error\":\"failed to compile source_path\"}"
+    end
+    var prog_r: Buffer = rt.lybc_load_bytes(bin_r, blen_r)
+    if not rt.lybc_ok(prog_r) then
+        return "{\"ok\":false,\"error\":\"invalid compiled .lybc\"}"
+    end
+    var dlb_r: Buffer = buffer_new(16)
+    store_int(dlb_r, 8, 0)
+    var dbuf_r: Buffer = read_file_mode(dataset_path, dlb_r, false)
+    var dlen_r: Int = load_int(dlb_r, 0)
+    if dlen_r <= 0 then
+        rt.buf_free(prog_r)
+        return "{\"ok\":false,\"rows\":0,\"passed\":0,\"failed\":1,\"error\":\"empty dataset\"}"
+    end
+    var stats_r: Buffer = buffer_new(32)
+    var _rr: Int = rt.replay_run_rows(prog_r, dbuf_r, 0, dlen_r, rt.lybc_find_function(prog_r, def_fn), 5000000, true, stats_r)
+    rt.buf_free(prog_r)
+    var rows_r: Int = load_int(stats_r, 0)
+    var pass_r: Int = load_int(stats_r, 16)
+    var fail_r: Int = load_int(stats_r, 24)
+    if rows_r == 0 then fail_r = 1 end
+    var ok_s: Bytes = "false"
+    if fail_r == 0 then
+        ok_s = "true"
+        store_int(out_err_box, 0, 0)
+    end
+    return concat3("{\"ok\":", ok_s, concat3(",\"rows\":", int_bytes(rows_r), concat3(",\"passed\":", int_bytes(pass_r), concat3(",\"failed\":", int_bytes(fail_r), "}"))))
 end
 
 func cmd_mcp() -> Int
@@ -5851,28 +6085,87 @@ func cmd_mcp() -> Int
             continue
         end
         if str_eq(method, "initialize") then
-            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, concat3(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"qi-native-mcp\",\"version\":\"", qmeta.version(), "\"}}}")))
+            out_ln(qmcp.init_reply_json(id_raw))
             continue
         end
         if str_eq(method, "tools/list") then
-            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, concat3(",\"result\":{\"tools\":[{\"name\":\"qi_spec\",\"description\":\"Return Qi v", qmeta.version(), " zero-Rust language spec card\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"qi_check\",\"description\":\"Type-check Qi source code with qic_v2 zero-Rust compiler\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},{\"name\":\"qi_eval\",\"description\":\"Evaluate a Qi expression inside bounded zero-unsafe VM\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"qi_cartridge_inspect\",\"description\":\"Inspect and verify an Ed25519 .qicart v2/v3/v4 file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}}")))
+            out_ln(qmcp.tools_list_json(id_raw))
             continue
         end
         if str_eq(method, "tools/call") then
             var tname: Bytes = ext.json_extract_str(line, "name")
             if str_eq(tname, "qi_spec") then
-                mcp_reply_text(id_raw, qmeta.spec_summary(), false)
+                mcp_reply_text(id_raw, qmeta.spec_card_json(), false)
                 continue
             end
             if str_eq(tname, "qi_check") then
                 var code_m: Bytes = ext.json_extract_str(line, "code")
-                var clen_m: Int = byte_count(code_m)
-                var sb_m: Buffer = buffer_new(clen_m + 16)
-                var _wm: Int = buf_append_bytes(sb_m, 0, code_m)
-                var rlb_m: Buffer = buffer_new(8)
-                var rb_m: Buffer = check_buf_json_cached(sb_m, clen_m, true, rlb_m)
-                var rs_m: Bytes = buffer_bytes(rb_m, 0, load_int(rlb_m, 0))
+                var rs_m: Bytes = augment_diag_structured_json(check_src_bytes_json(code_m))
                 mcp_reply_text(id_raw, rs_m, not starts_with(rs_m, "{\"ok\":true"))
+                continue
+            end
+            if str_eq(tname, "qi_fix") then
+                var code_fx: Bytes = ext.json_extract_str(line, "code")
+                var m32_fx: Buffer = buffer_new(32)
+                var fxb: Buffer = buffer_new(16384)
+                var exb: Buffer = buffer_new(16384)
+                var fixed_fx: Bytes = fix_source_in_memory(code_fx, m32_fx, fxb, exb)
+                var ok_fx: Int = load_int(m32_fx, 0)
+                var n_fx: Int = load_int(m32_fx, 8)
+                var fjl_fx: Int = load_int(m32_fx, 16)
+                var erl_fx: Int = load_int(m32_fx, 24)
+                var rjb: Buffer = buffer_new(byte_count(fixed_fx) * 2 + fjl_fx + erl_fx + 512)
+                var _rji: Int = bb.init(rjb)
+                var _rj0: Int = bb.push_bytes(rjb, "{\"ok\":")
+                if ok_fx == 1 then
+                    var _rjt: Int = bb.push_bytes(rjb, "true")
+                else
+                    var _rjf: Int = bb.push_bytes(rjb, "false")
+                end
+                var _rj1: Int = bb.push_bytes(rjb, ",\"fixes_count\":")
+                var _rj2: Int = bb.push_bytes(rjb, int_bytes(n_fx))
+                var _rj3: Int = bb.push_bytes(rjb, ",\"fixes\":")
+                var _rj4: Int = bb.push_bytes(rjb, buffer_bytes(fxb, 0, fjl_fx))
+                var _rj5: Int = bb.push_bytes(rjb, ",\"fixed_code\":")
+                var _rj6: Int = bb.push_json_escaped(rjb, fixed_fx)
+                if erl_fx > 0 then
+                    var _rj7: Int = bb.push_bytes(rjb, ",\"remaining_error\":")
+                    var _rj8: Int = bb.push_bytes(rjb, buffer_bytes(exb, 0, erl_fx))
+                end
+                var _rjz: Int = bb.push_byte(rjb, 125)
+                mcp_reply_text(id_raw, bb.to_bytes(rjb), ok_fx != 1)
+                continue
+            end
+            if str_eq(tname, "qi_policy_report") then
+                var code_pr: Bytes = ext.json_extract_str(line, "code")
+                var full_pr: Bytes = concat2("//@@BINDGEN:report-json\n", code_pr)
+                var fl_pr: Int = byte_count(full_pr)
+                var sb_pr: Buffer = buffer_new(fl_pr + 16)
+                var _wp_pr: Int = buf_append_bytes(sb_pr, 0, full_pr)
+                var rl_pr: Buffer = buffer_new(8)
+                var rb_pr: Buffer = invoke_qic_str_fn(load_qic_v2_prog(), "bindgen_jin_entry", sb_pr, fl_pr, rl_pr)
+                var rn_pr: Int = load_int(rl_pr, 0)
+                if rn_pr >= 3 and to_int(buffer_get(rb_pr, 0)) == 79 then
+                    mcp_reply_text(id_raw, buffer_bytes(rb_pr, 3, rn_pr - 3), false)
+                else
+                    mcp_reply_text(id_raw, buffer_bytes(rb_pr, 0, rn_pr), true)
+                end
+                continue
+            end
+            if str_eq(tname, "qi_fmt_to_qi") then
+                var code_fm: Bytes = ext.json_extract_str(line, "code")
+                var full_fm: Bytes = concat2("//@@FMT:qi\n", code_fm)
+                var fl_fm: Int = byte_count(full_fm)
+                var sb_fm: Buffer = buffer_new(fl_fm + 16)
+                var _wp_fm: Int = buf_append_bytes(sb_fm, 0, full_fm)
+                var rl_fm: Buffer = buffer_new(8)
+                var rb_fm: Buffer = invoke_qic_str_fn(load_qic_v2_prog(), "format_qi_entry", sb_fm, fl_fm, rl_fm)
+                var rn_fm: Int = load_int(rl_fm, 0)
+                if rn_fm >= 3 and to_int(buffer_get(rb_fm, 0)) == 79 then
+                    mcp_reply_text(id_raw, buffer_bytes(rb_fm, 3, rn_fm - 3), false)
+                else
+                    mcp_reply_text(id_raw, buffer_bytes(rb_fm, 0, rn_fm), true)
+                end
                 continue
             end
             if str_eq(tname, "qi_eval") then
@@ -5882,36 +6175,52 @@ func cmd_mcp() -> Int
                 mcp_reply_text(id_raw, out_m, load_int(rcb_m, 0) != 0)
                 continue
             end
+            if str_eq(tname, "qi_run_bounded") then
+                var code_rb: Bytes = ext.json_extract_str(line, "code")
+                var fn_rb: Bytes = ext.json_extract_str(line, "fn")
+                var mi_rb: Int = qmcp.json_extract_int_or(line, "max_instructions", 5000000)
+                var tm_rb: Int = qmcp.json_extract_int_or(line, "timeout_ms", 1000)
+                var eb_rb: Buffer = buffer_new(8)
+                var out_rb: Bytes = mcp_run_bounded_code(code_rb, fn_rb, mi_rb, tm_rb, eb_rb)
+                mcp_reply_text(id_raw, out_rb, load_int(eb_rb, 0) != 0)
+                continue
+            end
+            if str_eq(tname, "qi_replay") then
+                var sp_rp: Bytes = ext.json_extract_str(line, "source_path")
+                var dp_rp: Bytes = ext.json_extract_str(line, "dataset_path")
+                var fn_rp: Bytes = ext.json_extract_str(line, "fn")
+                var eb_rp: Buffer = buffer_new(8)
+                var out_rp: Bytes = mcp_replay_file_json(sp_rp, dp_rp, fn_rp, eb_rp)
+                mcp_reply_text(id_raw, out_rp, load_int(eb_rp, 0) != 0)
+                continue
+            end
+            if str_eq(tname, "qi_bindgen_manifest") then
+                var code_bm: Bytes = ext.json_extract_str(line, "code")
+                var pver_bm: Bytes = ext.json_extract_str(line, "policy_version")
+                var caps_bm: Bytes = ext.json_extract_str(line, "caps")
+                var hdr_bm: Bytes = build_manifest_hdr("", pver_bm, caps_bm, 0, "unchecked", "")
+                var full_bm: Bytes = concat2(hdr_bm, code_bm)
+                var fl_bm: Int = byte_count(full_bm)
+                var sb_bm: Buffer = buffer_new(fl_bm + 16)
+                var _wp_bm: Int = buf_append_bytes(sb_bm, 0, full_bm)
+                var rl_bm: Buffer = buffer_new(8)
+                var rb_bm: Buffer = invoke_qic_str_fn(load_qic_v2_prog(), "bindgen_jin_entry", sb_bm, fl_bm, rl_bm)
+                var rn_bm: Int = load_int(rl_bm, 0)
+                if rn_bm >= 3 and to_int(buffer_get(rb_bm, 0)) == 79 then
+                    mcp_reply_text(id_raw, buffer_bytes(rb_bm, 3, rn_bm - 3), false)
+                else
+                    mcp_reply_text(id_raw, buffer_bytes(rb_bm, 0, rn_bm), true)
+                end
+                continue
+            end
             if str_eq(tname, "qi_cartridge_inspect") then
                 var cp_m: Bytes = ext.json_extract_str(line, "path")
-                var cb_raw_m: Bytes = read_file_bytes(cp_m)
-                var clen_m2: Int = byte_count(cb_raw_m)
-                var ij_m: Bytes = ""
-                if clen_m2 >= 384 then
-                    var cbuf_m: Buffer = buffer_new(clen_m2 + 16)
-                    var _cm: Int = buf_append_bytes(cbuf_m, 0, cb_raw_m)
-                    if rt.qicart_is_v4_buf(cbuf_m, clen_m2) then
-                        ij_m = rt.qicart_v4_inspect_json_policy(cbuf_m, clen_m2, "", "", 1, 0, 0, false, true)
-                    else
-                        if rt.qicart_is_v3_buf(cbuf_m, clen_m2) then
-                            ij_m = rt.qicart_v3_inspect_json_policy(cbuf_m, clen_m2, "", "", 1, false, "", true)
-                        else
-                            ij_m = rt.inspect_qicart_v2_json(cb_raw_m)
-                        end
-                    end
-                else
-                    if clen_m2 >= 320 then
-                        var cbuf_m3: Buffer = buffer_new(clen_m2 + 16)
-                        var _cm3: Int = buf_append_bytes(cbuf_m3, 0, cb_raw_m)
-                        if rt.qicart_is_v3_buf(cbuf_m3, clen_m2) then
-                            ij_m = rt.qicart_v3_inspect_json_policy(cbuf_m3, clen_m2, "", "", 1, false, "", true)
-                        else
-                            ij_m = rt.inspect_qicart_v2_json(cb_raw_m)
-                        end
-                    else
-                        ij_m = rt.inspect_qicart_v2_json(cb_raw_m)
-                    end
-                end
+                var pk_m: Bytes = ext.json_extract_str(line, "public_key")
+                var rk_m: Bytes = ext.json_extract_str(line, "revoked_key_ids")
+                var ac_m: Bytes = ext.json_extract_str(line, "allow_cap_mask")
+                var ms_m: Int = qmcp.json_extract_int_or(line, "min_version_seq", 1)
+                var me_m: Int = qmcp.json_extract_int_or(line, "min_revocation_epoch", 0)
+                var ij_m: Bytes = qmcp.cartridge_inspect_json(cp_m, pk_m, rk_m, ac_m, ms_m, me_m)
                 mcp_reply_text(id_raw, ij_m, not starts_with(ij_m, "{\"ok\":true"))
                 continue
             end
@@ -7174,6 +7483,8 @@ func main() -> Int
         var fpath_fx: Bytes = ""
         var dry_fx: Bool = false
         var lang_zh_fx: Bool = true
+        var json_fx: Bool = false
+        var stdout_fx: Bool = false
         var fxi: Int = 1
         while fxi < ac do
             var a: Bytes = get_arg(fxi)
@@ -7181,16 +7492,36 @@ func main() -> Int
                 dry_fx = true
                 fxi = fxi + 1
             else
-                if str_eq(a, "--lang") and fxi + 1 < ac then
-                    lang_zh_fx = not str_eq(get_arg(fxi + 1), "en")
-                    fxi = fxi + 2
-                else
-                    fpath_fx = a
+                if str_eq(a, "--apply") then
+                    dry_fx = false
                     fxi = fxi + 1
+                else
+                    if str_eq(a, "--json") then
+                        json_fx = true
+                        fxi = fxi + 1
+                    else
+                        if str_eq(a, "--stdout") then
+                            stdout_fx = true
+                            fxi = fxi + 1
+                        else
+                            if str_eq(a, "--diag=zh") then
+                                lang_zh_fx = true
+                                fxi = fxi + 1
+                            else
+                                if str_eq(a, "--lang") and fxi + 1 < ac then
+                                    lang_zh_fx = not str_eq(get_arg(fxi + 1), "en")
+                                    fxi = fxi + 2
+                                else
+                                    fpath_fx = a
+                                    fxi = fxi + 1
+                                end
+                            end
+                        end
+                    end
                 end
             end
         end
-        return cmd_fix(fpath_fx, dry_fx, lang_zh_fx)
+        return cmd_fix(fpath_fx, dry_fx, lang_zh_fx, json_fx, stdout_fx)
     end
     if str_eq(cmd, "new") and ac >= 2 then
         var proj_n: Bytes = ""

@@ -1,0 +1,731 @@
+module qi_cli_fix version 1
+
+# =============================================================================
+# qi_cli_fix.lyi — Deterministic, Zero-Guessing Structural Auto-Fixer for Qi
+# Strictly skips string literals & line comments; never invents business logic
+# (e.g., never synthesizes arbitrary policy-table `default =>` return values).
+# Every pass is verified by `qic_v2` `check --json` in the caller with automatic
+# fail-closed rollback on non-improvement.
+# =============================================================================
+
+import bu from "./qi_bytes_util.lyi"
+import bb from "std/bytes_builder.lyi"
+
+func is_ident_byte(c: Int) -> Bool
+    if c >= 48 and c <= 57 then return true end
+    if c >= 65 and c <= 90 then return true end
+    if c >= 97 and c <= 122 then return true end
+    if c == 95 or c >= 128 then return true end
+    return false
+end
+
+func is_ws_byte(c: Int) -> Bool
+    return c == 32 or c == 9 or c == 13 or c == 10
+end
+
+func is_hspace_byte(c: Int) -> Bool
+    return c == 32 or c == 9
+end
+
+func match_at(s: Bytes, pos: Int, pat: Bytes) -> Bool
+    var n: Int = byte_count(s)
+    var m: Int = byte_count(pat)
+    if pos < 0 or pos + m > n then return false end
+    var i: Int = 0
+    while i < m do
+        if to_int(byte_at(s, pos + i)) != to_int(byte_at(pat, i)) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func slice_b(s: Bytes, lo: Int, hi: Int) -> Bytes
+    if hi <= lo then return "" end
+    var b: Buffer = buffer_new(hi - lo + 1)
+    var i: Int = 0
+    while i < hi - lo do
+        buffer_set(b, i, byte_at(s, lo + i))
+        i = i + 1
+    end
+    return buffer_bytes(b, 0, hi - lo)
+end
+
+func trim_b(s: Bytes) -> Bytes
+    var n: Int = byte_count(s)
+    var a: Int = 0
+    while a < n and is_ws_byte(to_int(byte_at(s, a))) do
+        a = a + 1
+    end
+    var e: Int = n
+    while e > a and is_ws_byte(to_int(byte_at(s, e - 1))) do
+        e = e - 1
+    end
+    return slice_b(s, a, e)
+end
+
+func has_braced_structure(src: Bytes) -> Bool
+    var n: Int = byte_count(src)
+    var has_l: Bool = false
+    var has_r: Bool = false
+    var i: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(src, i))
+        if c == 34 then
+            i = i + 1
+            while i < n do
+                var sc: Int = to_int(byte_at(src, i))
+                if sc == 92 and i + 1 < n then
+                    i = i + 2
+                else
+                    i = i + 1
+                    if sc == 34 then break end
+                end
+            end
+            continue
+        end
+        if c == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
+            i = i + 2
+            while i < n and to_int(byte_at(src, i)) != 10 do
+                i = i + 1
+            end
+            continue
+        end
+        if c == 123 then has_l = true end
+        if c == 125 then has_r = true end
+        i = i + 1
+    end
+    return has_l and has_r
+end
+
+# Pass 1: Strip stray `;` outside string literals and comments (or turn inline `;` into `\n`)
+export func fix_strip_semicolons(src: Bytes, out_cnt: Buffer) -> Bytes
+    var n: Int = byte_count(src)
+    store_int(out_cnt, 0, 0)
+    var out: Buffer = buffer_new(n + 64)
+    var _bi: Int = bb.init(out)
+    var cnt: Int = 0
+    var i: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(src, i))
+        if c == 34 then
+            var _q0: Int = bb.push_byte(out, c)
+            i = i + 1
+            while i < n do
+                var sc: Int = to_int(byte_at(src, i))
+                var _qs: Int = bb.push_byte(out, sc)
+                if sc == 92 and i + 1 < n then
+                    var _q2: Int = bb.push_byte(out, to_int(byte_at(src, i + 1)))
+                    i = i + 2
+                else
+                    i = i + 1
+                    if sc == 34 then break end
+                end
+            end
+            continue
+        end
+        if c == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
+            while i < n and to_int(byte_at(src, i)) != 10 do
+                var _cm: Int = bb.push_byte(out, to_int(byte_at(src, i)))
+                i = i + 1
+            end
+            continue
+        end
+        if c == 59 then
+            cnt = cnt + 1
+            i = i + 1
+            var j: Int = i
+            while j < n and is_hspace_byte(to_int(byte_at(src, j))) do
+                j = j + 1
+            end
+            if j < n then
+                var nc: Int = to_int(byte_at(src, j))
+                if nc != 10 and nc != 13 and nc != 125 and not (nc == 47 and j + 1 < n and to_int(byte_at(src, j + 1)) == 47) then
+                    var _nl: Int = bb.push_byte(out, 10)
+                    i = j
+                end
+            end
+            continue
+        end
+        var _p: Int = bb.push_byte(out, c)
+        i = i + 1
+    end
+    store_int(out_cnt, 0, cnt)
+    if cnt == 0 then return src end
+    return bb.to_bytes(out)
+end
+
+# Pass 2: Normalize Chinese fullwidth punctuation in braced structured Qi outside strings/comments
+export func fix_fullwidth_punct_en(src: Bytes, out_cnt: Buffer) -> Bytes
+    store_int(out_cnt, 0, 0)
+    if not has_braced_structure(src) then
+        return src
+    end
+    var n: Int = byte_count(src)
+    var out: Buffer = buffer_new(n + 64)
+    var _bi: Int = bb.init(out)
+    var cnt: Int = 0
+    var i: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(src, i))
+        if c == 34 then
+            var _q0: Int = bb.push_byte(out, c)
+            i = i + 1
+            while i < n do
+                var sc: Int = to_int(byte_at(src, i))
+                var _qs: Int = bb.push_byte(out, sc)
+                if sc == 92 and i + 1 < n then
+                    var _q2: Int = bb.push_byte(out, to_int(byte_at(src, i + 1)))
+                    i = i + 2
+                else
+                    i = i + 1
+                    if sc == 34 then break end
+                end
+            end
+            continue
+        end
+        if c == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
+            while i < n and to_int(byte_at(src, i)) != 10 do
+                var _cm: Int = bb.push_byte(out, to_int(byte_at(src, i)))
+                i = i + 1
+            end
+            continue
+        end
+        if c == 239 and i + 2 < n and to_int(byte_at(src, i + 1)) == 188 then
+            var b2: Int = to_int(byte_at(src, i + 2))
+            if b2 == 136 then
+                var _f1: Int = bb.push_byte(out, 40)
+                cnt = cnt + 1
+                i = i + 3
+                continue
+            end
+            if b2 == 137 then
+                var _f2: Int = bb.push_byte(out, 41)
+                cnt = cnt + 1
+                i = i + 3
+                continue
+            end
+            if b2 == 140 then
+                var _f3: Int = bb.push_byte(out, 44)
+                cnt = cnt + 1
+                i = i + 3
+                continue
+            end
+            if b2 == 154 then
+                var _f4: Int = bb.push_byte(out, 58)
+                cnt = cnt + 1
+                i = i + 3
+                continue
+            end
+            if b2 == 155 then
+                cnt = cnt + 1
+                i = i + 3
+                continue
+            end
+        end
+        var _p: Int = bb.push_byte(out, c)
+        i = i + 1
+    end
+    store_int(out_cnt, 0, cnt)
+    if cnt == 0 then return src end
+    return bb.to_bytes(out)
+end
+
+# Pass 3: Rewrite AI-hallucinated keywords (`fn ` -> `fun `, `elif ` -> `else if `, `def ` -> `fun `)
+export func fix_ai_keywords(src: Bytes, out_cnt: Buffer) -> Bytes
+    store_int(out_cnt, 0, 0)
+    if not has_braced_structure(src) then
+        return src
+    end
+    var n: Int = byte_count(src)
+    var out: Buffer = buffer_new(n + 128)
+    var _bi: Int = bb.init(out)
+    var cnt: Int = 0
+    var i: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(src, i))
+        if c == 34 then
+            var _q0: Int = bb.push_byte(out, c)
+            i = i + 1
+            while i < n do
+                var sc: Int = to_int(byte_at(src, i))
+                var _qs: Int = bb.push_byte(out, sc)
+                if sc == 92 and i + 1 < n then
+                    var _q2: Int = bb.push_byte(out, to_int(byte_at(src, i + 1)))
+                    i = i + 2
+                else
+                    i = i + 1
+                    if sc == 34 then break end
+                end
+            end
+            continue
+        end
+        if c == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
+            while i < n and to_int(byte_at(src, i)) != 10 do
+                var _cm: Int = bb.push_byte(out, to_int(byte_at(src, i)))
+                i = i + 1
+            end
+            continue
+        end
+        var prev_ok: Bool = (i == 0)
+        if not prev_ok then
+            var pc: Int = to_int(byte_at(src, i - 1))
+            if is_ws_byte(pc) or pc == 123 or pc == 125 then
+                prev_ok = true
+            end
+        end
+        if prev_ok and match_at(src, i, "fn") and i + 2 < n and is_hspace_byte(to_int(byte_at(src, i + 2))) then
+            var _k1: Int = bb.push_bytes(out, "fun")
+            cnt = cnt + 1
+            i = i + 2
+            continue
+        end
+        if prev_ok and match_at(src, i, "def") and i + 3 < n and is_hspace_byte(to_int(byte_at(src, i + 3))) then
+            var _k2: Int = bb.push_bytes(out, "fun")
+            cnt = cnt + 1
+            i = i + 3
+            continue
+        end
+        if prev_ok and match_at(src, i, "elif") and i + 4 < n and (is_hspace_byte(to_int(byte_at(src, i + 4))) or to_int(byte_at(src, i + 4)) == 40) then
+            var _k3: Int = bb.push_bytes(out, "else if")
+            cnt = cnt + 1
+            i = i + 4
+            continue
+        end
+        var _p: Int = bb.push_byte(out, c)
+        i = i + 1
+    end
+    store_int(out_cnt, 0, cnt)
+    if cnt == 0 then return src end
+    return bb.to_bytes(out)
+end
+
+func skip_ws_and_comments(src: Bytes, pos_in: Int) -> Int
+    var n: Int = byte_count(src)
+    var p: Int = pos_in
+    while p < n do
+        var c: Int = to_int(byte_at(src, p))
+        if is_ws_byte(c) then
+            p = p + 1
+        else
+            if c == 47 and p + 1 < n and to_int(byte_at(src, p + 1)) == 47 then
+                p = p + 2
+                while p < n and to_int(byte_at(src, p)) != 10 do
+                    p = p + 1
+                end
+            else
+                break
+            end
+        end
+    end
+    return p
+end
+
+func find_matching_delim(src: Bytes, open_pos: Int, open_c: Int, close_c: Int) -> Int
+    var n: Int = byte_count(src)
+    var d: Int = 0
+    var i: Int = open_pos
+    while i < n do
+        var c: Int = to_int(byte_at(src, i))
+        if c == 34 then
+            i = i + 1
+            while i < n do
+                var sc: Int = to_int(byte_at(src, i))
+                if sc == 92 and i + 1 < n then
+                    i = i + 2
+                else
+                    i = i + 1
+                    if sc == 34 then break end
+                end
+            end
+            continue
+        end
+        if c == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
+            i = i + 2
+            while i < n and to_int(byte_at(src, i)) != 10 do
+                i = i + 1
+            end
+            continue
+        end
+        if c == open_c then
+            d = d + 1
+        else
+            if c == close_c then
+                d = d - 1
+                if d == 0 then return i end
+            end
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+func has_colon_depth0(src: Bytes, lo: Int, hi: Int) -> Bool
+    var d: Int = 0
+    var i: Int = lo
+    while i < hi do
+        var c: Int = to_int(byte_at(src, i))
+        if c == 34 then
+            i = i + 1
+            while i < hi do
+                var sc: Int = to_int(byte_at(src, i))
+                if sc == 92 and i + 1 < hi then
+                    i = i + 2
+                else
+                    i = i + 1
+                    if sc == 34 then break end
+                end
+            end
+            continue
+        end
+        if c == 40 or c == 91 or c == 123 then d = d + 1 end
+        if c == 41 or c == 93 or c == 125 then d = d - 1 end
+        if d == 0 and c == 58 then
+            if i + 1 < hi and to_int(byte_at(src, i + 1)) == 58 then
+                i = i + 2
+                continue
+            end
+            return true
+        end
+        i = i + 1
+    end
+    return false
+end
+
+# Pass 4: Rewrite positional struct literals `Point(1, 2)` -> `Point(x: 1, y: 2)`
+# Only fires when `struct Point { ... }` (or `结构体 Point { ... }`) is defined in the
+# same source with exact matching field count and zero already-named/spread args.
+export func fix_positional_structs(src: Bytes, out_cnt: Buffer) -> Bytes
+    store_int(out_cnt, 0, 0)
+    if not has_braced_structure(src) then
+        return src
+    end
+    var n: Int = byte_count(src)
+    # Up to 32 structs: s_meta[s*32 + 0]=name_off, +8=name_len, +16=fstart, +24=fcnt
+    # Up to 256 fields: f_meta[f*16 + 0]=off, +8=len
+    var s_meta: Buffer = buffer_new(32 * 32)
+    var f_meta: Buffer = buffer_new(256 * 16)
+    var s_cnt: Int = 0
+    var f_cnt: Int = 0
+    var i: Int = 0
+    while i < n and s_cnt < 32 do
+        var c: Int = to_int(byte_at(src, i))
+        if c == 34 then
+            i = i + 1
+            while i < n do
+                var sc: Int = to_int(byte_at(src, i))
+                if sc == 92 and i + 1 < n then
+                    i = i + 2
+                else
+                    i = i + 1
+                    if sc == 34 then break end
+                end
+            end
+            continue
+        end
+        if c == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
+            i = i + 2
+            while i < n and to_int(byte_at(src, i)) != 10 do
+                i = i + 1
+            end
+            continue
+        end
+        var prev_ok: Bool = (i == 0)
+        if not prev_ok then
+            var pc: Int = to_int(byte_at(src, i - 1))
+            if not is_ident_byte(pc) then prev_ok = true end
+        end
+        var kw_len: Int = 0
+        if prev_ok and match_at(src, i, "struct") and i + 6 < n and is_ws_byte(to_int(byte_at(src, i + 6))) then
+            kw_len = 6
+        end
+        if kw_len == 0 and prev_ok and match_at(src, i, "结构体") and i + 9 < n and is_ws_byte(to_int(byte_at(src, i + 9))) then
+            kw_len = 9
+        end
+        if kw_len > 0 then
+            var np: Int = skip_ws_and_comments(src, i + kw_len)
+            var ne: Int = np
+            while ne < n and is_ident_byte(to_int(byte_at(src, ne))) do
+                ne = ne + 1
+            end
+            var bp: Int = skip_ws_and_comments(src, ne)
+            if ne > np and bp < n and to_int(byte_at(src, bp)) == 123 then
+                var be: Int = find_matching_delim(src, bp, 123, 125)
+                if be > bp then
+                    var fs0: Int = f_cnt
+                    var fp: Int = bp + 1
+                    var valid_st: Bool = true
+                    while fp < be do
+                        fp = skip_ws_and_comments(src, fp)
+                        if fp >= be then break end
+                        # Skip optional field annotation `@range(...)` / `@范围(...)`
+                        if to_int(byte_at(src, fp)) == 64 then
+                            fp = fp + 1
+                            while fp < be and is_ident_byte(to_int(byte_at(src, fp))) do
+                                fp = fp + 1
+                            end
+                            fp = skip_ws_and_comments(src, fp)
+                            if fp < be and to_int(byte_at(src, fp)) == 40 then
+                                var pe_a: Int = find_matching_delim(src, fp, 40, 41)
+                                if pe_a < 0 or pe_a >= be then
+                                    valid_st = false
+                                    break
+                                end
+                                fp = pe_a + 1
+                                continue
+                            end
+                        end
+                        var fn_s: Int = fp
+                        while fp < be and is_ident_byte(to_int(byte_at(src, fp))) do
+                            fp = fp + 1
+                        end
+                        var fn_e: Int = fp
+                        fp = skip_ws_and_comments(src, fp)
+                        if fn_e <= fn_s or fp >= be or to_int(byte_at(src, fp)) != 58 then
+                            valid_st = false
+                            break
+                        end
+                        if f_cnt >= 256 then
+                            valid_st = false
+                            break
+                        end
+                        store_int(f_meta, f_cnt * 16 + 0, fn_s)
+                        store_int(f_meta, f_cnt * 16 + 8, fn_e - fn_s)
+                        f_cnt = f_cnt + 1
+                        fp = fp + 1
+                        # Advance to end of field type (`,` or newline at depth 0)
+                        var td: Int = 0
+                        while fp < be do
+                            var fc: Int = to_int(byte_at(src, fp))
+                            if fc == 47 and fp + 1 < be and to_int(byte_at(src, fp + 1)) == 47 then
+                                while fp < be and to_int(byte_at(src, fp)) != 10 do
+                                    fp = fp + 1
+                                end
+                                break
+                            end
+                            if fc == 60 or fc == 91 or fc == 40 then td = td + 1 end
+                            if fc == 62 or fc == 93 or fc == 41 then td = td - 1 end
+                            if td == 0 and (fc == 44 or fc == 10) then
+                                fp = fp + 1
+                                break
+                            end
+                            fp = fp + 1
+                        end
+                    end
+                    if valid_st and f_cnt > fs0 then
+                        store_int(s_meta, s_cnt * 32 + 0, np)
+                        store_int(s_meta, s_cnt * 32 + 8, ne - np)
+                        store_int(s_meta, s_cnt * 32 + 16, fs0)
+                        store_int(s_meta, s_cnt * 32 + 24, f_cnt - fs0)
+                        s_cnt = s_cnt + 1
+                    end
+                    i = be + 1
+                    continue
+                end
+            end
+        end
+        i = i + 1
+    end
+    if s_cnt == 0 then
+        return src
+    end
+
+    # Rewrite positional struct calls `Name(a, b)` -> `Name(f0: a, f1: b)`
+    var out: Buffer = buffer_new(n * 2 + 256)
+    var _bi: Int = bb.init(out)
+    var cnt: Int = 0
+    var arg_s: Buffer = buffer_new(32 * 8)
+    var arg_e: Buffer = buffer_new(32 * 8)
+    i = 0
+    while i < n do
+        var c: Int = to_int(byte_at(src, i))
+        if c == 34 then
+            var _q0: Int = bb.push_byte(out, c)
+            i = i + 1
+            while i < n do
+                var sc: Int = to_int(byte_at(src, i))
+                var _qs: Int = bb.push_byte(out, sc)
+                if sc == 92 and i + 1 < n then
+                    var _q2: Int = bb.push_byte(out, to_int(byte_at(src, i + 1)))
+                    i = i + 2
+                else
+                    i = i + 1
+                    if sc == 34 then break end
+                end
+            end
+            continue
+        end
+        if c == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
+            while i < n and to_int(byte_at(src, i)) != 10 do
+                var _cm: Int = bb.push_byte(out, to_int(byte_at(src, i)))
+                i = i + 1
+            end
+            continue
+        end
+        if is_ident_byte(c) and not (c >= 48 and c <= 57) then
+            var id_s: Int = i
+            var id_e: Int = i
+            while id_e < n and is_ident_byte(to_int(byte_at(src, id_e))) do
+                id_e = id_e + 1
+            end
+            var prev_bad: Bool = false
+            if id_s > 0 then
+                var pc2: Int = to_int(byte_at(src, id_s - 1))
+                if pc2 == 46 or pc2 == 58 then prev_bad = true end
+            end
+            if not prev_bad and id_e < n and to_int(byte_at(src, id_e)) == 40 then
+                var nm_b: Bytes = slice_b(src, id_s, id_e)
+                var match_si: Int = -1
+                var si: Int = 0
+                while si < s_cnt do
+                    var so: Int = load_int(s_meta, si * 32 + 0)
+                    var sl: Int = load_int(s_meta, si * 32 + 8)
+                    if sl == id_e - id_s and bu.str_eq(nm_b, slice_b(src, so, so + sl)) then
+                        match_si = si
+                        break
+                    end
+                    si = si + 1
+                end
+                if match_si >= 0 then
+                    var p_end: Int = find_matching_delim(src, id_e, 40, 41)
+                    if p_end > id_e + 1 then
+                        var exp_fc: Int = load_int(s_meta, match_si * 32 + 24)
+                        var exp_fs: Int = load_int(s_meta, match_si * 32 + 16)
+                        var ac: Int = 0
+                        var ap: Int = id_e + 1
+                        var cur_s: Int = ap
+                        var ad: Int = 0
+                        var can_rw: Bool = true
+                        while ap <= p_end do
+                            var is_sep: Bool = (ap == p_end)
+                            if ap < p_end then
+                                var ac_b: Int = to_int(byte_at(src, ap))
+                                if ac_b == 34 then
+                                    ap = ap + 1
+                                    while ap < p_end do
+                                        var sc2: Int = to_int(byte_at(src, ap))
+                                        if sc2 == 92 and ap + 1 < p_end then
+                                            ap = ap + 2
+                                        else
+                                            ap = ap + 1
+                                            if sc2 == 34 then break end
+                                        end
+                                    end
+                                    continue
+                                end
+                                if ac_b == 40 or ac_b == 91 or ac_b == 123 then ad = ad + 1 end
+                                if ac_b == 41 or ac_b == 93 or ac_b == 125 then ad = ad - 1 end
+                                if ad == 0 and ac_b == 44 then is_sep = true end
+                            end
+                            if is_sep then
+                                var ta: Int = cur_s
+                                while ta < ap and is_ws_byte(to_int(byte_at(src, ta))) do
+                                    ta = ta + 1
+                                end
+                                var te: Int = ap
+                                while te > ta and is_ws_byte(to_int(byte_at(src, te - 1))) do
+                                    te = te - 1
+                                end
+                                if te <= ta then
+                                    can_rw = false
+                                    break
+                                end
+                                if has_colon_depth0(src, ta, te) or (te - ta >= 2 and to_int(byte_at(src, ta)) == 46 and to_int(byte_at(src, ta + 1)) == 46) then
+                                    can_rw = false
+                                    break
+                                end
+                                if ac >= 32 then
+                                    can_rw = false
+                                    break
+                                end
+                                store_int(arg_s, ac * 8, ta)
+                                store_int(arg_e, ac * 8, te)
+                                ac = ac + 1
+                                cur_s = ap + 1
+                            end
+                            ap = ap + 1
+                        end
+                        if can_rw and ac == exp_fc then
+                            var _w0: Int = bb.push_bytes(out, nm_b)
+                            var _w1: Int = bb.push_byte(out, 40)
+                            var k: Int = 0
+                            while k < ac do
+                                if k > 0 then
+                                    var _wc: Int = bb.push_bytes(out, ", ")
+                                end
+                                var fo: Int = load_int(f_meta, (exp_fs + k) * 16 + 0)
+                                var fl: Int = load_int(f_meta, (exp_fs + k) * 16 + 8)
+                                var _wf: Int = bb.push_bytes(out, slice_b(src, fo, fo + fl))
+                                var _wcl: Int = bb.push_bytes(out, ": ")
+                                var _wa: Int = bb.push_bytes(out, slice_b(src, load_int(arg_s, k * 8), load_int(arg_e, k * 8)))
+                                k = k + 1
+                            end
+                            var _w2: Int = bb.push_byte(out, 41)
+                            cnt = cnt + 1
+                            i = p_end + 1
+                            continue
+                        end
+                    end
+                end
+            end
+            var _wi: Int = bb.push_bytes(out, slice_b(src, id_s, id_e))
+            i = id_e
+            continue
+        end
+        var _p: Int = bb.push_byte(out, c)
+        i = i + 1
+    end
+    store_int(out_cnt, 0, cnt)
+    if cnt == 0 then return src end
+    return bb.to_bytes(out)
+end
+
+func line_ends_with_colon(line: Bytes) -> Bool
+    var n: Int = byte_count(line)
+    if n >= 1 and to_int(byte_at(line, n - 1)) == 58 then return true end
+    if n >= 3 and to_int(byte_at(line, n - 3)) == 239 and to_int(byte_at(line, n - 2)) == 188 and to_int(byte_at(line, n - 1)) == 154 then return true end
+    return false
+end
+
+# Pass 5: Append a single missing `结束` at EOF in natural Chinese mode when open - close == 1
+export func fix_missing_zh_end(src: Bytes, err_msg: Bytes, out_cnt: Buffer) -> Bytes
+    store_int(out_cnt, 0, 0)
+    if has_braced_structure(src) then
+        return src
+    end
+    if bu.find_sub(err_msg, "结束") < 0 and bu.find_sub(err_msg, "QI4802") < 0 and bu.find_sub(err_msg, "unterminated") < 0 then
+        return src
+    end
+    var n: Int = byte_count(src)
+    var opens: Int = 0
+    var closes: Int = 0
+    var pos: Int = 0
+    while pos < n do
+        var nl: Int = pos
+        while nl < n and to_int(byte_at(src, nl)) != 10 do
+            nl = nl + 1
+        end
+        var ln: Bytes = trim_b(slice_b(src, pos, nl))
+        if byte_count(ln) > 0 then
+            if bu.str_eq(ln, "结束") or bu.str_eq(ln, "结束。") then
+                closes = closes + 1
+            else
+                if line_ends_with_colon(ln) then
+                    if bu.starts_with(ln, "如果") or bu.starts_with(ln, "重复") or bu.starts_with(ln, "当") or bu.starts_with(ln, "逐项遍历") or bu.starts_with(ln, "定义") or bu.starts_with(ln, "规则") or bu.starts_with(ln, "记录") or bu.starts_with(ln, "枚举") or bu.starts_with(ln, "匹配") then
+                        opens = opens + 1
+                    end
+                end
+            end
+        end
+        pos = nl + 1
+    end
+    if opens - closes == 1 then
+        store_int(out_cnt, 0, 1)
+        if n > 0 and to_int(byte_at(src, n - 1)) == 10 then
+            return bu.concat2(src, "结束\n")
+        end
+        return bu.concat2(src, "\n结束\n")
+    end
+    return src
+end

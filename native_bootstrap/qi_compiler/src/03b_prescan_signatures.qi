@@ -122,8 +122,50 @@ fun prescan_decls(st_in: Comp) -> Comp {
             let tf_types = List<Int>()
             let tf_widths = List<Int>()
             let tf_signed = List<Int>()
+            let tf_has_rng = List<Int>()
+            let tf_rmin = List<Int>()
+            let tf_rmax = List<Int>()
             let has_sub8 = false
+            let has_any_rng = false
             while st.ok && peek_k(st) != 23 && peek_k(st) != 99 {
+                let has_r = 0
+                let r_lo = 0
+                let r_hi = 0
+                if peek_k(st) == 50 {
+                    st = set_pos(st, st.pos + 1)
+                    if peek_k(st) != 1 || (st.toks[st.pos].s != "range" && st.toks[st.pos].s != pol_zh_range()) {
+                        return fail_comp(st, "QI4803: unknown field attribute '@" + (if peek_k(st) == 1 { st.toks[st.pos].s } else { "" }) + "' (expected @range / @范围)")
+                    }
+                    st = set_pos(st, st.pos + 1)
+                    st = expect_k(st, 20, "(")
+                    let neg_lo = false
+                    if peek_k(st) == 38 { neg_lo = true st = set_pos(st, st.pos + 1) }
+                    if peek_k(st) != 2 { return fail_comp(st, "QI4803: @range/@范围 lower bound must be an integer literal") }
+                    r_lo = if neg_lo { 0 - st.toks[st.pos].v } else { st.toks[st.pos].v }
+                    st = set_pos(st, st.pos + 1)
+                    let is_inc_r = true
+                    if peek_k(st) == 56 {
+                        is_inc_r = true
+                        st = set_pos(st, st.pos + 1)
+                    } else if peek_k(st) == 55 {
+                        is_inc_r = false
+                        st = set_pos(st, st.pos + 1)
+                    } else {
+                        return fail_comp(st, "QI4803: expected '..=' or '..' in @range/@范围")
+                    }
+                    let neg_hi = false
+                    if peek_k(st) == 38 { neg_hi = true st = set_pos(st, st.pos + 1) }
+                    if peek_k(st) != 2 { return fail_comp(st, "QI4803: @range/@范围 upper bound must be an integer literal") }
+                    r_hi = if neg_hi { 0 - st.toks[st.pos].v } else { st.toks[st.pos].v }
+                    if !is_inc_r { r_hi = r_hi - 1 }
+                    st = set_pos(st, st.pos + 1)
+                    st = expect_k(st, 21, ")")
+                    if r_lo > r_hi {
+                        return fail_comp(st, "QI4803: @range/@范围 lower bound (" + int_to_string(r_lo) + ") exceeds upper bound (" + int_to_string(r_hi) + ")")
+                    }
+                    has_r = 1
+                    has_any_rng = true
+                }
                 if peek_k(st) != 1 { return fail_comp(st, "expected field name") }
                 let fname = st.toks[st.pos].s
                 st = set_pos(st, st.pos + 1)
@@ -136,10 +178,31 @@ fun prescan_decls(st_in: Comp) -> Comp {
                 if !st.ok { return st }
                 let fty = st.last_ty
                 if fty == 10 { return fail_comp(st, "QI4603: BytesView cannot escape into struct field " + fname) }
+                if has_r == 1 {
+                    if fty != 3 {
+                        return fail_comp(st, "QI4803: @range/@范围 is only valid on integer fields (" + fname + ")")
+                    }
+                    if fw == 1 {
+                        let tlo1 = if fsig == 1 { -128 } else { 0 }
+                        let thi1 = if fsig == 1 { 127 } else { 255 }
+                        if r_lo < tlo1 || r_hi > thi1 { return fail_comp(st, "QI4803: @range on " + fname + " exceeds " + ftn + " bounds") }
+                    } else if fw == 2 {
+                        let tlo2 = if fsig == 1 { -32768 } else { 0 }
+                        let thi2 = if fsig == 1 { 32767 } else { 65535 }
+                        if r_lo < tlo2 || r_hi > thi2 { return fail_comp(st, "QI4803: @range on " + fname + " exceeds " + ftn + " bounds") }
+                    } else if fw == 4 {
+                        let tlo4 = if fsig == 1 { -2147483648 } else { 0 }
+                        let thi4 = if fsig == 1 { 2147483647 } else { 4294967295 }
+                        if r_lo < tlo4 || r_hi > thi4 { return fail_comp(st, "QI4803: @range on " + fname + " exceeds " + ftn + " bounds") }
+                    }
+                }
                 tf_names = list_append(tf_names, fname)
                 tf_types = list_append(tf_types, fty)
                 tf_widths = list_append(tf_widths, fw)
                 tf_signed = list_append(tf_signed, fsig)
+                tf_has_rng = list_append(tf_has_rng, has_r)
+                tf_rmin = list_append(tf_rmin, r_lo)
+                tf_rmax = list_append(tf_rmax, r_hi)
                 if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
             }
             st = expect_k(st, 23, "}")
@@ -147,6 +210,23 @@ fun prescan_decls(st_in: Comp) -> Comp {
             let fcnt = list_length(tf_names)
             let fn_all = st.fld_names
             let ft_all = st.fld_types
+            let pk0_r = st.ext.pk
+            let fr_s_new = pk0_r.fr_sids
+            let fr_n_new = pk0_r.fr_fnames
+            let fr_lo_new = pk0_r.fr_min
+            let fr_hi_new = pk0_r.fr_max
+            if has_any_rng {
+                let fri_p = 0
+                while fri_p < fcnt {
+                    if tf_has_rng[fri_p] == 1 {
+                        fr_s_new = list_append(fr_s_new, cur_sid)
+                        fr_n_new = list_append(fr_n_new, tf_names[fri_p])
+                        fr_lo_new = list_append(fr_lo_new, tf_rmin[fri_p])
+                        fr_hi_new = list_append(fr_hi_new, tf_rmax[fri_p])
+                    }
+                    fri_p = fri_p + 1
+                }
+            }
             if has_sub8 {
                 let p_offs = List<Int>()
                 let cur_off = 0
@@ -201,7 +281,8 @@ fun prescan_decls(st_in: Comp) -> Comp {
                     pk_fstart: list_append(pk0.pk_fstart, pk_fs0),
                     pk_fcnt: list_append(pk0.pk_fcnt, fcnt),
                     pk_fnames: pk_fn, pk_fbyte_off: pk_bo, pk_fwidth: pk_fw,
-                    pk_fsigned: pk_sg, pk_fty: pk_ft
+                    pk_fsigned: pk_sg, pk_fty: pk_ft,
+                    fr_sids: fr_s_new, fr_fnames: fr_n_new, fr_min: fr_lo_new, fr_max: fr_hi_new
                 )
                 st = set_ext(st, ExtTables(
                     st_kind: epk.st_kind, st_req_size: epk.st_req_size,
@@ -218,6 +299,24 @@ fun prescan_decls(st_in: Comp) -> Comp {
                     fn_all = list_append(fn_all, tf_names[fi_a])
                     ft_all = list_append(ft_all, tf_types[fi_a])
                     fi_a = fi_a + 1
+                }
+                if has_any_rng {
+                    let epk_r = st.ext
+                    let new_pk_r = PackedPodTables(
+                        pk_sids: pk0_r.pk_sids, pk_orig_bytes: pk0_r.pk_orig_bytes, pk_n_words: pk0_r.pk_n_words,
+                        pk_fstart: pk0_r.pk_fstart, pk_fcnt: pk0_r.pk_fcnt,
+                        pk_fnames: pk0_r.pk_fnames, pk_fbyte_off: pk0_r.pk_fbyte_off, pk_fwidth: pk0_r.pk_fwidth,
+                        pk_fsigned: pk0_r.pk_fsigned, pk_fty: pk0_r.pk_fty,
+                        fr_sids: fr_s_new, fr_fnames: fr_n_new, fr_min: fr_lo_new, fr_max: fr_hi_new
+                    )
+                    st = set_ext(st, ExtTables(
+                        st_kind: epk_r.st_kind, st_req_size: epk_r.st_req_size,
+                        var_names: epk_r.var_names, var_pstart: epk_r.var_pstart, var_pcnt: epk_r.var_pcnt, vpay_types: epk_r.vpay_types,
+                        const_names: epk_r.const_names, const_types: epk_r.const_types, const_ints: epk_r.const_ints, const_strs: epk_r.const_strs,
+                        pending_req_size: epk_r.pending_req_size,
+                        fn_h_head: epk_r.fn_h_head, fn_h_next: epk_r.fn_h_next, st_h_head: epk_r.st_h_head, st_h_next: epk_r.st_h_next,
+                        pk: new_pk_r
+                    ))
                 }
             }
             st = Comp(

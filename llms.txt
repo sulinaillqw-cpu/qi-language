@@ -1,4 +1,4 @@
-# Qi（奇语言）v3.3 (`3.3.0-native`) — Human + AI Agent Reference Card (`llms.txt`)
+# Qi（奇语言）v3.4 (`3.4.0-native`) — Human + AI Agent Reference Card (`llms.txt`)
 
 > **0% Rust · 0% Python · 0% CRT** — Pure-Qi self-hosted bilingual compiler (`qic_v2.lybc`) + Pure-Jin single-core native runtime (`qi-native` + `qi_runtime_jin.dll/.so` + `qic_v2_aot.dll/.so` + `qi_std.qlib`).
 > Repo: https://github.com/sulinaillqw-cpu/qi-language
@@ -17,8 +17,10 @@ pwsh -NoProfile -File native_bootstrap/verify_linux_wsl.ps1
 ## 2. AI Self-Repair & Verification Loop (Recommended!)
 ```powershell
 qi-native check --json app.qi                         # structured code/line/column/fix_hint/auto_fixable
+qi-native fix --apply --json app.qi                   # zero-guessing auto-fixer (semicolons, fullwidth, fn/elif, positional structs, missing 结束, Hanzi5 typos)
 qi-native explain QI4803                              # bilingual diagnostic explanation (QI4801/4802/4803)
-qi-native policy-report app.qi --json --strict        # dead arms, overlaps (same_var/bitmask/modulo), invariants
+qi-native policy-report app.qi --json --strict        # dead arms, overlaps (same_var/bitmask/modulo), @invariant & @range/@范围 proofs
+qi-native mcp                                         # 10-tool JSON-RPC 2.0 AI sandbox (qi_spec/check/fix/policy_report/fmt_to_qi/eval/run_bounded/replay/bindgen_manifest/cartridge_inspect)
 qi-native fmt --to-qi app_zh.qi -o app_std.qi         # convert natural Chinese -> canonical Qi
 qi-native build app.qi -o app.lybc                    # compile to checked .lybc v17
 qi-native run --bounded --print-ret --exit-code app.qi # execute with println + print/propagate Int/Bool return
@@ -44,9 +46,9 @@ qi-native replay --source p.qi --dataset d.jsonl --jobs auto --json   # strict f
 - **No semicolons `;`**: statements are newline-separated.
 - **Types**: `Int`/`整数`, `Float`/`浮点`, `Bool`/`布尔`, `String`/`文本`, `BytesView`/`字节视图` (non-escaping v17 read-only slice; `QI4603`), `Unit`/`空`, `List<T>`, `Map<K, V>`, `Option<T>`, `Result<T, E>`, `OptionInt`/`可选整数`, `ResultInt`/`整数结果`, `[T; N]` fixed arrays.
 - **Named struct fields required**: `Point(x: 1, y: 2)` (NOT `Point(1, 2)`). Enum variants use `::` in EN mode (`Status::Ok(42)`).
-- **Fixed C-ABI Frames**: `@layout(c, size = N)` / `@布局(c, 大小 = N)` for zero-JSON Qi↔Jin interop (`qi-native bindgen --lang jin-bridge app.qi -o bridge.lyi`, uses `"QBP1"` frame magic and `--strict-unsafe`-clean `unsafe do` blocks).
-- **Policy Tables & Static Proofs**: `when cond => expr`, `default => expr`, `@invariant(output_range = 0..=10)` / `@不变量(前四项和 = 100)` (`QI4801` contradiction, `QI4802` dead/shadowed arm, `QI4803` invariant violation).
-- **Auto-AC Fusion**: `||` chains of 2+ `.contains("lit")` on `BytesView` fuse into compile-time `.rodata_tbl` `AcDfaV1` (`ScanRodataAc`).
+- **Fixed C-ABI Frames & Field Ranges**: `@layout(c, size = N)` / `@布局(c, 大小 = N)` with optional `@range(lo..=hi)` / `@范围(lo..=hi)` on integer fields (keeps 8B alignment, exports `min`/`max` to `qi.manifest/1`, and proves policy table outputs via `QI4803`); `qi-native bindgen --lang jin-bridge app.qi -o bridge.lyi` uses `"QBP1"` frame magic and `--strict-unsafe`-clean `unsafe do` blocks.
+- **Policy Tables & Static Proofs**: `when cond => expr`, `default => expr`, `@invariant(output_range = 0..=10)` / `@不变量(前四项和 = 100)` / `@range(lo..=hi)` (`QI4801` contradiction, `QI4802` dead/shadowed arm, `QI4803` invariant/range violation).
+- **Auto-AC Fusion & ASCII-CI**: `||` chains of 2+ `.contains("lit")` fuse into `.rodata_tbl` `AcDfaV1` (`ScanRodataAc`); `.contains_ascii_ci("lit")` / `.忽略大小写包含("lit")` / `string_contains_ascii_ci` (1+ literals) fuse directly with `AC_FLAG_ASCII_CI=2` (case-folding `A..Z` & whitespace `\t\n\v\f\r -> ' '`, bit-exact across VM/JIT/Teddy).
 - **Postfix `?`**: unwraps `Result`/`Option`/`ResultInt`/`OptionInt`.
 
 ## 4. Standard & Official External Libraries

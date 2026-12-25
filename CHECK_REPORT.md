@@ -1,6 +1,6 @@
-# 奇语言 Qi v3.3 现役实测与验收报告
+# 奇语言 Qi v3.4 现役实测与验收报告
 
-> 更新日期：2026-12-25 · 引擎版本：`3.3.0-native` · 平台：Windows x64 + WSL2 Ubuntu 6.6 x86_64 · 工具链：Jin `0.59.0-self-dev / v55.11`（`548baaf`，含 `035ab40` 严格 RFC 3629 `hz5_security_normalize`、`eee9e00` Linux x64 SysV AVX-512F `DLUT1`、`9744f76` `ac_simd` 便携回退/`AC_FLAG_ASCII_CI`、`baremetal-arm64` EL1、`181eb37` `.hz5p v1`、`efb61e5` `HZ5P2`/对齐 `VGF64`/`HSV48`、`5a7a1cf`/`57b9d5f` 8 槽 530k 挂载、`e717e7f` `vgf1_to_qi_policy_frame64`、`745bf5c` 冻结 `PERCEPT_*`/`AFF_*`、`5393278` 只读 `hz5_lookup_word_idx`/`hz5_id_from_char_cp`、`fc06a23` `ac_simd_free` 便携句柄保护、`2d2b8cd` 流式 SHA-NI/`hz53_l1_pack_off`、`db3eae6` `QICART4` 384B + 64-bit `cap_mask`、`e553db0` `jin_native_media.lyi`、`98428e0` `hz53_open_mmap` `db[80..312]` 修复/`dwDSLoc` 契约与 `548baaf` `l1_simhash64` 64 位混合，`38` 个锁定 `stdlib/*.lyi` 模块，4 GiB 编译器 Arena + `region`/token 复用，100% `--strict-unsafe`，零 `--allow-legacy-unsafe`）
+> 更新日期：2026-12-25 · 引擎版本：`3.4.0-native` · 平台：Windows x64 + WSL2 Ubuntu 6.6 x86_64 · 工具链：Jin `0.59.0-self-dev / v55.11`（`8827b45`，`38` 个锁定 `stdlib/*.lyi` 模块，4 GiB 编译器 Arena + `region`/token 复用，100% `--strict-unsafe`，零 `--allow-legacy-unsafe`）
 >
 > 历史 `3.2.1-native`（2026-12-17）逐轮计时与原始证据保留于 [verification/releases/qi_v321_native/](verification/releases/qi_v321_native/) 与 Git 历史（`git show 022019d:CHECK_REPORT.md`）。
 
@@ -8,16 +8,16 @@
 
 | 项目 | 实测值 |
 |---|---|
-| 自举编译器 `qic_v2.lybc` | `1,412,781 B`（`278` 函数 / `76,971` 指令，`C2=1,107 ms`、`C3=1,147 ms`，`C2 == C3` SHA-256 `1E1736C5A8933BF2954F416C474690D032C5AC45261A193FAF58A2285235A5FA`） |
-| 原生 AOT 编译器库 `qic_v2_aot.dll/.so` | Win `3,207,168 B` / Linux `3,211,976 B`（`AOT_GEN_OK elapsed_ms=218`） |
-| 预编译标准库 `qi_std.qlib` | `954,465 B`（`14` 个具体 EN 模块，绑定 `qic_v2.lybc` SHA-256 `1e1736c5...` + 双重 CRC-32C，失配 Fail-Closed 回退源码；`-CompilerOnly` 现自动重编/清理过期 `.qlib`） |
-| 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.59.0-self-dev`、`548baaf`、`38` 个锁定 `stdlib/*.lyi` 含 `jin_native_media.lyi` 与 `hz5_human_world.lyi`，`lyi.exe` SHA-256 `EB282C30...`、`stdlib.jlib` `AFF90580...`） |
-| 单核 CLI & 运行时体积（`0` 条 `std/qi_*` 静态依赖） | `qi-native.exe` `4,794,368 B` / `qi-native-linux` `4,596,424 B`；`qi_runtime_jin.dll` `2,322,944 B` / `libqi_runtime_jin.so` `2,302,664 B`（`127` 导出 = `72` 旧导出零改动 + `55` `qi_runtime_rt_*`，`qi_runtime_jin.h` 由 `lyi.exe header` 自动生成并校验 `127` 声明）；`qi_lybc_aot_to_jin.exe` `859,136 B`；`qi_build_hz5p.exe` `294,400 B` |
+| 自举编译器 `qic_v2.lybc` | `1,455,345 B`（`288` 函数 / `79,302` 指令，`C2=1,563 ms`、`C3=1,454 ms`，`C2 == C3` SHA-256 `21D229B5D9C4A448DE2B5AF5DDFBB5D5A832C0FB71D995AA5B31D97E3FC76C3D`） |
+| 原生 AOT 编译器库 `qic_v2_aot.dll/.so` | Win `3,301,376 B` / Linux `3,306,184 B`（`AOT_GEN_OK elapsed_ms=80`） |
+| 预编译标准库 `qi_std.qlib` | `954,465 B`（`14` 个具体 EN 模块，绑定 `qic_v2.lybc` SHA-256 `21d229b5...` + 双重 CRC-32C，失配 Fail-Closed 回退源码；`-CompilerOnly` 现自动重编/清理过期 `.qlib`） |
+| 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.59.0-self-dev`、`8827b45`、`38` 个锁定 `stdlib/*.lyi` 含 `jin_native_media.lyi` 与 `hz5_human_world.lyi`，`lyi.exe` SHA-256 `9ACBD918...`、`stdlib.jlib` `AFF90580...`） |
+| 单核 CLI & 运行时体积（`0` 条 `std/qi_*` 静态依赖） | `qi-native.exe` `5,048,320 B` / `qi-native-linux` `4,838,088 B`；`qi_runtime_jin.dll` `2,323,456 B` / `libqi_runtime_jin.so` `2,302,664 B`（`127` 导出 = `72` 旧导出零改动 + `55` `qi_runtime_rt_*`，`qi_runtime_jin.h` 由 `lyi.exe header` 自动生成并校验 `127` 声明）；`qi_lybc_aot_to_jin.exe` `859,136 B`；`qi_build_hz5p.exe` `294,400 B` |
 | 编译峰值 WS（`--opt=2`，Slice 4 收口时历史基线） | `qi-native` Win `351.6 MiB`（较 `484.9 MiB` **-133.3 MiB**）/ Linux `345.1 MiB`（较 `482.1 MiB` **-137.0 MiB**）；`qi_runtime_jin` Win `338.6 MiB` / Linux `333.6 MiB` |
 | Windows 原生二进制纯净度 | `9/9` PE IAT 严格为 `["kernel32.dll", "shell32.dll"]`（含 `qi_build_hz5p.exe`），0% Rust / 0% Python / 0% CRT |
-| WSL2 Linux x64 实测 | `Linux 6.6.87.2-microsoft-standard-WSL2`：`libqi_runtime_jin.so` **`EXPORTS=127`（`72` 旧导出零改动 + `55` 个 `qi_runtime_rt_*`）**，`ldd` 仅 `libc.so.6`，`live0=0 live1=0`；跨 OS `.qicart v3` & `.qicart v4`（bit-63 `cap_mask` 放行、`rc=11` 越权拒收、`rc=12` 纪元拒收）、`media inspect|verify`、`ZH_BUILD_SHA` & `ZH3G_BUILD_SHA` 比特一致 + Phase 3g、多参 `run-artifact`、`check --json`/`policy-report`/`replay 30/30`/`qi_std 32/32`/`code_lint 2/2`/`jqc1`/`hanzi5`/`pcc-bench` AVX-512F `607M_RPS` 全绿 |
-| 官方库测试 | `libraries/qi_std/`：`32/32`（`31 ms`）；`libraries/qi_ext/`：`18/18` 包（含 `phys_guard`、`prosody_intent`、`rel_query_guard`、`code_lint/gen_stop_guard` 等） |
-| 端到端门禁与正确性 | `verify_zero_rust_v20.ps1`：`ALL 30/30 PASS`（含 Gate 30：`QICART4` 64 位能力掩码 + `media` + `println`/`--print-ret`/`--exit-code`）；`verify_correctness.ps1`：`QI_CORRECTNESS_OK checks=177`；`sdk/python/test_native.py`：`NATIVE_PYTHON_OK ABI=1 live_handles=0`；最小联调模板 [examples/qi_jin_minimal_starter/](examples/qi_jin_minimal_starter/)：`STARTER_E2E_OK`（`4/4`, `qbp1`, `.qicart v3`, `2450M_RPS` / `408 ps/op`）；`package-native.ps1`：`qi-enterprise-3.3.0-native-windows-x64.zip` 解压自检全绿 |
+| WSL2 Linux x64 实测 | `Linux 6.6.87.2-microsoft-standard-WSL2`：`libqi_runtime_jin.so` **`EXPORTS=127`（`72` 旧导出零改动 + `55` 个 `qi_runtime_rt_*`）**，`ldd` 仅 `libc.so.6`，`live0=0 live1=0`；跨 OS `.qicart v3` & `.qicart v4`（bit-63 `cap_mask` 放行、`rc=11` 越权拒收、`rc=12` 纪元拒收）、`media inspect|verify`、v3.4 `fix`/`mcp`/`@range`/`contains_ascii_ci`、`ZH_BUILD_SHA` & `ZH3G_BUILD_SHA` 比特一致 + Phase 3g、多参 `run-artifact`、`check --json`/`policy-report`/`replay 30/30`/`qi_std 32/32`/`code_lint 2/2`/`jqc1`/`hanzi5`/`pcc-bench` AVX-512F `546M_RPS` 全绿 |
+| 官方库测试 | `libraries/qi_std/`：`32/32`（`35 ms`）；`libraries/qi_ext/`：`18/18` 包（含 `prosody_intent` `@范围` 216 项编译期值域证明等） |
+| 端到端门禁与正确性 | `verify_zero_rust_v20.ps1`：`ALL 31/31 PASS`（含 Gate 30 `QICART4`/`media`/`--print-ret` 与 Gate 31 v3.4 主线 A：`@范围`/`@range`→manifest+`QI4803`、`AC_FLAG_ASCII_CI=2`、`fix --apply --json`、10 工具 `mcp` 11/11 RPC）；`verify_correctness.ps1`：`QI_CORRECTNESS_OK checks=177`；`sdk/python/test_native.py`：`NATIVE_PYTHON_OK ABI=1 live_handles=0`；最小联调模板 [examples/qi_jin_minimal_starter/](examples/qi_jin_minimal_starter/)：`STARTER_E2E_OK`（`4/4`, `qbp1`, `.qicart v3`, `2325M_RPS` / `430 ps/op`）；`package-native.ps1`：`qi-enterprise-3.4.0-native-windows-x64.zip` 解压自检全绿 |
 
 ## 实测热路径对比（单核收敛前后，诚实记录）
 

@@ -36,6 +36,10 @@ struct PackedPodTables {
     pk_fwidth: List<Int>
     pk_fsigned: List<Int>
     pk_fty: List<Int>
+    fr_sids: List<Int>
+    fr_fnames: List<String>
+    fr_min: List<Int>
+    fr_max: List<Int>
 }
 
 struct ExtTables {

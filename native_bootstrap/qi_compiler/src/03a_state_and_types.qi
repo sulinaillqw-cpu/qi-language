@@ -643,7 +643,8 @@ fun pk_empty() -> PackedPodTables {
         pk_sids: List<Int>(), pk_orig_bytes: List<Int>(), pk_n_words: List<Int>(),
         pk_fstart: List<Int>(), pk_fcnt: List<Int>(),
         pk_fnames: List<String>(), pk_fbyte_off: List<Int>(), pk_fwidth: List<Int>(),
-        pk_fsigned: List<Int>(), pk_fty: List<Int>()
+        pk_fsigned: List<Int>(), pk_fty: List<Int>(),
+        fr_sids: List<Int>(), fr_fnames: List<String>(), fr_min: List<Int>(), fr_max: List<Int>()
     )
 }
 
@@ -700,6 +701,16 @@ fun find_packed_field(st: Comp, pki: Int, fname: String) -> Int {
     let i = 0
     while i < fc {
         if st.ext.pk.pk_fnames[fs + i] == fname { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fun find_field_range(st: Comp, sid: Int, fname: String) -> Int {
+    let i = 0
+    let n = list_length(st.ext.pk.fr_sids)
+    while i < n {
+        if st.ext.pk.fr_sids[i] == sid && st.ext.pk.fr_fnames[i] == fname { return i }
         i = i + 1
     }
     return -1

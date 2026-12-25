@@ -129,6 +129,27 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = emit(st, 19, 0, 0, "")
         return set_last_ty(st, 2)
     }
+    if name == "string_contains_ascii_ci" {
+        st = compile_expr(st)
+        st = expect_k(st, 26, ",")
+        if st.v2.target_ver >= 17 && auto_ac_is_needle(st, st.pos) && peek_k_at(st, 1) == 21 {
+            let pat_ci = auto_ac_needle_str(st, st.pos)
+            st = set_pos(st, st.pos + 2)
+            let pats_ci = List<String>()
+            pats_ci = list_append(pats_ci, pat_ci)
+            let ac_ci = build_ac_dfa_v1_flags(pats_ci, 2)
+            if !ac_ci.ok { return fail_comp(st, "AC DFA ASCII-CI build failed") }
+            st = add_rodata_entry(st, 2, ac_ci.hex, ac_ci.byte_len)
+            let tid_ci = st.last_ty
+            return emit_ty(st, 105, tid_ci, 0, "", 2)
+        }
+        st = emit(st, 96, 0, 0, "")
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 96, 0, 0, "")
+        st = emit(st, 19, 0, 0, "")
+        return set_last_ty(st, 2)
+    }
     if name == "string_slice_chars" {
         st = compile_expr(st)
         st = expect_k(st, 26, ",")
@@ -1203,7 +1224,7 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
 
 fun is_builtin_name(name: String) -> Bool {
     return name == "string_length" || name == "string_is_empty" || name == "string_from_char" ||
-        name == "int_to_string" || name == "string_char_at" || name == "string_contains" ||
+        name == "int_to_string" || name == "string_char_at" || name == "string_contains" || name == "string_contains_ascii_ci" ||
         name == "string_slice_chars" || name == "string_index_of" || name == "list_length" ||
         name == "list_append" || name == "list_set" || name == "list_get" || name == "list_remove" ||
         name == "find_key" || name == "crypto_sha256" ||
@@ -2567,22 +2588,25 @@ fun compile_postfix(st_in: Comp) -> Comp {
                         st = compile_expr(st)
                         st = expect_k(st, 21, ")")
                         st = emit_ty(st, 102, 0, 0, "", 3)
-                    } else if mname == "contains" && peek_k(st) == 3 && peek_k_at(st, 1) == 21 {
-                        // Single-pattern `v.contains("lit")` -> compile-time `AcDfaV1` + `ScanRodataAc`!
-                        let pat_s = st.toks[st.pos].s
+                    } else if (mname == "contains" || ac_is_ci_method(mname)) && auto_ac_is_needle(st, st.pos) && peek_k_at(st, 1) == 21 {
+                        // Single-pattern `v.contains("lit")` / `v.contains_ascii_ci("lit")` -> compile-time `AcDfaV1` + `ScanRodataAc`!
+                        let pat_s = auto_ac_needle_str(st, st.pos)
+                        let ci_fl = if ac_is_ci_method(mname) { 2 } else { 0 }
                         st = set_pos(st, st.pos + 2)
-                        if string_length(pat_s) == 0 {
+                        if string_length(pat_s) == 0 && ci_fl == 0 {
                             st = emit(st, 6, 0, 0, "")
                             st = emit_ty(st, 2, 1, 0, "", 2)
                         } else {
                             let pats = List<String>()
                             pats = list_append(pats, pat_s)
-                            let ac_res = build_ac_dfa_v1(pats)
+                            let ac_res = build_ac_dfa_v1_flags(pats, ci_fl)
                             if !ac_res.ok { return fail_comp(st, "AC DFA build failed") }
                             st = add_rodata_entry(st, 2, ac_res.hex, ac_res.byte_len)
                             let tid = st.last_ty
                             st = emit_ty(st, 105, tid, 0, "", 2)
                         }
+                    } else if ac_is_ci_method(mname) {
+                        return fail_comp(st, "QI4603: BytesView.contains_ascii_ci requires a string literal or const")
                     } else {
                         return fail_comp(st, "unknown BytesView method " + mname)
                     }
@@ -2598,6 +2622,24 @@ fun compile_postfix(st_in: Comp) -> Comp {
                         st = compile_expr(st)
                         st = expect_k(st, 21, ")")
                         st = emit_ty(st, 19, 0, 0, "", 2)
+                    } else if ac_is_ci_method(mname) {
+                        if st.v2.target_ver >= 17 && auto_ac_is_needle(st, st.pos) && peek_k_at(st, 1) == 21 {
+                            let pat_s1 = auto_ac_needle_str(st, st.pos)
+                            st = set_pos(st, st.pos + 2)
+                            let pats1 = List<String>()
+                            pats1 = list_append(pats1, pat_s1)
+                            let ac_r1 = build_ac_dfa_v1_flags(pats1, 2)
+                            if !ac_r1.ok { return fail_comp(st, "AC DFA ASCII-CI build failed") }
+                            st = add_rodata_entry(st, 2, ac_r1.hex, ac_r1.byte_len)
+                            let tid1 = st.last_ty
+                            st = emit_ty(st, 105, tid1, 0, "", 2)
+                        } else {
+                            st = emit(st, 96, 0, 0, "")
+                            st = compile_expr(st)
+                            st = expect_k(st, 21, ")")
+                            st = emit(st, 96, 0, 0, "")
+                            st = emit_ty(st, 19, 0, 0, "", 2)
+                        }
                     } else if mname == "equals" {
                         st = compile_expr(st)
                         st = expect_k(st, 21, ")")

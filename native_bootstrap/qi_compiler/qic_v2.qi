@@ -36,6 +36,10 @@ struct PackedPodTables {
     pk_fwidth: List<Int>
     pk_fsigned: List<Int>
     pk_fty: List<Int>
+    fr_sids: List<Int>
+    fr_fnames: List<String>
+    fr_min: List<Int>
+    fr_max: List<Int>
 }
 
 struct ExtTables {
@@ -1196,9 +1200,20 @@ struct AcRow {
     cols: List<Int>
 }
 
+fun ac_fold_ascii_ci(b: Int) -> Int {
+    if b >= 65 && b <= 90 { return b + 32 }
+    if b >= 9 && b <= 13 { return 32 }
+    return b
+}
+
 fun build_ac_dfa_v1(patterns: List<String>) -> AcBuildOut {
+    return build_ac_dfa_v1_flags(patterns, 0)
+}
+
+fun build_ac_dfa_v1_flags(patterns: List<String>, extra_flags: Int) -> AcBuildOut {
     let pcnt = list_length(patterns)
     let has_empty = 0
+    let is_ci = (extra_flags & 2) != 0
     // 1. Collect UTF-8 bytes of all patterns & compute active byte equivalence classes
     let byte_used = make_zero_int_list(256)
     let all_pbytes = List<Int>()
@@ -1215,7 +1230,7 @@ fun build_ac_dfa_v1(patterns: List<String>) -> AcBuildOut {
         p_lens = list_append(p_lens, plen)
         let bi = 0
         while bi < plen {
-            let bv = pb[bi]
+            let bv = if is_ci { ac_fold_ascii_ci(pb[bi]) } else { pb[bi] }
             all_pbytes = list_append(all_pbytes, bv)
             byte_used = list_set(byte_used, bv, 1)
             bi = bi + 1
@@ -1328,19 +1343,22 @@ fun build_ac_dfa_v1(patterns: List<String>) -> AcBuildOut {
     }
 
     // 4. Encode `AcDfaV1` header + byte_class[256] + root_next[256] + trans[num_states << stride_shift]
+    let hdr_flags = has_empty | (extra_flags & 2)
     let hdr = put_u32(List<Int>(), num_states)
     hdr = put_u32(hdr, stride_shift)
-    hdr = put_u32(hdr, has_empty)
+    hdr = put_u32(hdr, hdr_flags)
     hdr = put_u32(hdr, 0)
     let bc_i = 0
     while bc_i < 256 {
-        hdr = put_u8(hdr, byte_class[bc_i])
+        let eff_b = if is_ci { ac_fold_ascii_ci(bc_i) } else { bc_i }
+        hdr = put_u8(hdr, byte_class[eff_b])
         bc_i = bc_i + 1
     }
     let root_row = rows[0].cols
     let rn_i = 0
     while rn_i < 256 {
-        let rcls = byte_class[rn_i]
+        let eff_r = if is_ci { ac_fold_ascii_ci(rn_i) } else { rn_i }
+        let rcls = byte_class[eff_r]
         let r_nxt = root_row[rcls]
         let r_enc = r_nxt
         if accept[r_nxt] != 0 {
@@ -1931,6 +1949,10 @@ fun pol_zh_invariant() -> String {
 
 fun pol_zh_out_range() -> String {
     return string_from_char(36755) + string_from_char(20986) + string_from_char(33539) + string_from_char(22260)
+}
+
+fun pol_zh_range() -> String {
+    return string_from_char(33539) + string_from_char(22260)
 }
 
 fun pol_zh_weight_sum() -> String {
@@ -2535,6 +2557,168 @@ fun pol_report_json_str(s: String) -> String {
     return out + "\""
 }
 
+struct PolFieldRange {
+    sname: String
+    fname: String
+    lo: Int
+    hi: Int
+}
+
+struct PolFieldRangeScan {
+    ok: Bool
+    err: String
+    items: List<PolFieldRange>
+}
+
+fun pol_collect_field_ranges(toks: List<Tok>) -> PolFieldRangeScan {
+    let n = list_length(toks)
+    let items = List<PolFieldRange>()
+    let i = 0
+    while i < n {
+        if toks[i].k == 5 && i + 2 < n && toks[i + 1].k == 1 && toks[i + 2].k == 22 {
+            let sname = toks[i + 1].s
+            let bend = find_matching_tok(toks, i + 2, 22, 23)
+            if bend > i + 2 {
+                let p = i + 3
+                while p < bend {
+                    if toks[p].k == 50 && p + 2 < bend && toks[p + 1].k == 1 && (toks[p + 1].s == "range" || toks[p + 1].s == pol_zh_range()) {
+                        if toks[p + 2].k != 20 {
+                            return PolFieldRangeScan(ok: false, err: "QI4803: expected '(' after @range/@范围 at line " + int_to_string(toks[p].ln), items: items)
+                        }
+                        let pend = find_matching_tok(toks, p + 2, 20, 21)
+                        if pend < 0 || pend >= bend {
+                            return PolFieldRangeScan(ok: false, err: "QI4803: unterminated @range/@范围 at line " + int_to_string(toks[p].ln), items: items)
+                        }
+                        let rpos = -1
+                        let is_inc = true
+                        let ri = p + 3
+                        while ri < pend && rpos < 0 {
+                            if toks[ri].k == 55 || toks[ri].k == 56 {
+                                rpos = ri
+                                is_inc = toks[ri].k == 56
+                            }
+                            ri = ri + 1
+                        }
+                        if rpos <= p + 3 || rpos + 1 >= pend {
+                            return PolFieldRangeScan(ok: false, err: "QI4803: invalid @range/@范围 syntax at line " + int_to_string(toks[p].ln) + " (应写作 @范围(lo..=hi))", items: items)
+                        }
+                        let lo_v = pol_parse_int_lit(toks, p + 3, rpos)
+                        let hi_v = pol_parse_int_lit(toks, rpos + 1, pend)
+                        if !lo_v.ok || !hi_v.ok {
+                            return PolFieldRangeScan(ok: false, err: "QI4803: @range/@范围 bounds must be integer literals at line " + int_to_string(toks[p].ln), items: items)
+                        }
+                        let eff_hi = if is_inc { hi_v.v } else { hi_v.v - 1 }
+                        if lo_v.v > eff_hi {
+                            return PolFieldRangeScan(ok: false, err: "QI4803: @range/@范围 lower bound exceeds upper bound at line " + int_to_string(toks[p].ln), items: items)
+                        }
+                        if pend + 1 < bend && toks[pend + 1].k == 1 {
+                            items = list_append(items, PolFieldRange(sname: sname, fname: toks[pend + 1].s, lo: lo_v.v, hi: eff_hi))
+                        }
+                        p = pend + 1
+                    } else {
+                        p = p + 1
+                    }
+                }
+                i = bend + 1
+                continue
+            }
+        }
+        i = i + 1
+    }
+    return PolFieldRangeScan(ok: true, err: "", items: items)
+}
+
+fun pol_find_field_range(frs: List<PolFieldRange>, sname: String, fname: String) -> Int {
+    let i = 0
+    let n = list_length(frs)
+    while i < n {
+        if frs[i].sname == sname && frs[i].fname == fname { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fun pol_struct_has_ranges(frs: List<PolFieldRange>, sname: String) -> Bool {
+    let i = 0
+    let n = list_length(frs)
+    while i < n {
+        if frs[i].sname == sname { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fun pol_check_field_ranges_expr(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int, frs: List<PolFieldRange>, bounds: List<PolBound>, depth: Int) -> PolInvCheck {
+    if list_length(frs) == 0 || depth > 8 { return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0) }
+    let es = es_in
+    let ee = ee_in
+    while ee > es && toks[ee - 1].k == 26 { ee = ee - 1 }
+    if es >= ee { return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0) }
+    if toks[es].k == 7 {
+        let b1 = es + 1
+        while b1 < ee && toks[b1].k != 22 { b1 = b1 + 1 }
+        let e1 = if b1 < ee { find_matching_tok(toks, b1, 22, 23) } else { -1 }
+        if e1 > b1 && e1 + 2 < ee && toks[e1 + 1].k == 8 {
+            let ca = pol_check_field_ranges_expr(toks, b1 + 1, e1, ln, frs, bounds, depth + 1)
+            if !ca.ok { return ca }
+            let cb = PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0)
+            if toks[e1 + 2].k == 22 {
+                let e2 = find_matching_tok(toks, e1 + 2, 22, 23)
+                if e2 > e1 + 2 && e2 + 1 == ee {
+                    cb = pol_check_field_ranges_expr(toks, e1 + 3, e2, ln, frs, bounds, depth + 1)
+                }
+            } else if toks[e1 + 2].k == 7 {
+                cb = pol_check_field_ranges_expr(toks, e1 + 2, ee, ln, frs, bounds, depth + 1)
+            }
+            if !cb.ok { return cb }
+            return PolInvCheck(ok: true, err: "", checked: ca.checked + cb.checked, dynamic_skipped: ca.dynamic_skipped + cb.dynamic_skipped)
+        }
+        return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0)
+    }
+    if ee - es >= 4 && toks[es].k == 1 && toks[es + 1].k == 20 && toks[ee - 1].k == 21 {
+        let sname = toks[es].s
+        if !pol_struct_has_ranges(frs, sname) {
+            return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0)
+        }
+        let checked = 0
+        let skipped = 0
+        let ap = es + 2
+        let aps = ap
+        let ad = 0
+        while ap <= ee - 1 {
+            let is_sep = (ap == ee - 1) || (ad == 0 && toks[ap].k == 26)
+            if ap < ee - 1 {
+                let ak = toks[ap].k
+                if ak == 20 || ak == 24 || ak == 22 { ad = ad + 1 }
+                else if ak == 21 || ak == 25 || ak == 23 { ad = ad - 1 }
+            }
+            if is_sep && ap > aps {
+                if ap - aps >= 3 && toks[aps].k == 1 && toks[aps + 1].k == 27 {
+                    let fname = toks[aps].s
+                    let fri = pol_find_field_range(frs, sname, fname)
+                    if fri >= 0 {
+                        let fr = frs[fri]
+                        let rng = pol_eval_range_expr(toks, aps + 2, ap, bounds, 0)
+                        if rng.ok {
+                            if rng.lo < fr.lo || rng.hi > fr.hi {
+                                let v_s = if rng.lo == rng.hi { int_to_string(rng.lo) } else { int_to_string(rng.lo) + "..=" + int_to_string(rng.hi) }
+                                return PolInvCheck(ok: false, err: "QI4803: policy table field '" + sname + "." + fname + "' output " + v_s + " at line " + int_to_string(ln) + " violates @range/@范围(" + int_to_string(fr.lo) + "..=" + int_to_string(fr.hi) + ") (策略表字段输出越出注解值域)", checked: checked + 1, dynamic_skipped: skipped)
+                            }
+                            checked = checked + 1
+                        } else {
+                            skipped = skipped + 1
+                        }
+                    }
+                }
+            }
+            if is_sep { aps = ap + 1 }
+            ap = ap + 1
+        }
+        return PolInvCheck(ok: true, err: "", checked: checked, dynamic_skipped: skipped)
+    }
+    return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0)
+}
+
 fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
     let n = list_length(toks)
     let tbl_chunks = List<String>()
@@ -2543,6 +2727,16 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
     let total_overlap = 0
     let total_empty = 0
     let total_inv_err = 0
+    let fr_scan = pol_collect_field_ranges(toks)
+    let frs = fr_scan.items
+    if !fr_scan.ok {
+        total_inv_err = total_inv_err + 1
+        if as_json {
+            tbl_chunks = list_append(tbl_chunks, "{\"name\":\"<@range>\",\"error\":" + pol_report_json_str(fr_scan.err) + "}")
+        } else {
+            tbl_chunks = list_append(tbl_chunks, "INV_ERR: " + fr_scan.err + "\n")
+        }
+    }
     let pending_inv = pol_empty_inv()
     let i = 0
     while i < n {
@@ -2651,6 +2845,15 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
                             inv_items = list_append(inv_items, if as_json { "{\"line\":" + int_to_string(wln) + ",\"message\":" + pol_report_json_str(ic.err) + "}" } else { "  [QI4803 INV] line " + int_to_string(wln) + ": " + ic.err + "\n" })
                         }
                     }
+                    if list_length(frs) > 0 {
+                        let ic_fr = pol_check_field_ranges_expr(toks, es, ee, wln, frs, bres.bounds, 0)
+                        inv_checked = inv_checked + ic_fr.checked
+                        inv_dyn = inv_dyn + ic_fr.dynamic_skipped
+                        if !ic_fr.ok {
+                            total_inv_err = total_inv_err + 1
+                            inv_items = list_append(inv_items, if as_json { "{\"line\":" + int_to_string(wln) + ",\"message\":" + pol_report_json_str(ic_fr.err) + "}" } else { "  [QI4803 RANGE] line " + int_to_string(wln) + ": " + ic_fr.err + "\n" })
+                        }
+                    }
                     p = ee
                 } else if toks[p].k == 1 && toks[p].s == "default" {
                     let dln = toks[p].ln
@@ -2664,6 +2867,15 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
                         if !icd.ok {
                             total_inv_err = total_inv_err + 1
                             inv_items = list_append(inv_items, if as_json { "{\"line\":" + int_to_string(dln) + ",\"message\":" + pol_report_json_str(icd.err) + "}" } else { "  [QI4803 INV] line " + int_to_string(dln) + ": " + icd.err + "\n" })
+                        }
+                    }
+                    if list_length(frs) > 0 {
+                        let icd_fr = pol_check_field_ranges_expr(toks, p, body_end, dln, frs, List<PolBound>(), 0)
+                        inv_checked = inv_checked + icd_fr.checked
+                        inv_dyn = inv_dyn + icd_fr.dynamic_skipped
+                        if !icd_fr.ok {
+                            total_inv_err = total_inv_err + 1
+                            inv_items = list_append(inv_items, if as_json { "{\"line\":" + int_to_string(dln) + ",\"message\":" + pol_report_json_str(icd_fr.err) + "}" } else { "  [QI4803 RANGE] line " + int_to_string(dln) + ": " + icd_fr.err + "\n" })
                         }
                     }
                     p = body_end
@@ -2735,6 +2947,11 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
 fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
     let n = list_length(toks)
     let out = List<Tok>()
+    let fr_scan = pol_collect_field_ranges(toks)
+    if !fr_scan.ok {
+        return LexOut(ok: false, err: fr_scan.err, toks: out)
+    }
+    let frs = fr_scan.items
     let pending_inv = pol_empty_inv()
     let i = 0
     while i < n {
@@ -2859,6 +3076,12 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
                             return LexOut(ok: false, err: ic.err, toks: out)
                         }
                     }
+                    if list_length(frs) > 0 {
+                        let ic_fr = pol_check_field_ranges_expr(toks, es, ee, wln, frs, bres.bounds, 0)
+                        if !ic_fr.ok {
+                            return LexOut(ok: false, err: ic_fr.err, toks: out)
+                        }
+                    }
                     out = list_append(out, mk_tok(22, "{", 0, wln))
                     out = list_append(out, mk_tok(10, "return", 0, wln))
                     let ek = es
@@ -2883,6 +3106,12 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
                         let icd = pol_check_arm_invariants(toks, p, body_end, dln, cur_inv, List<PolBound>())
                         if !icd.ok {
                             return LexOut(ok: false, err: icd.err, toks: out)
+                        }
+                    }
+                    if list_length(frs) > 0 {
+                        let icd_fr = pol_check_field_ranges_expr(toks, p, body_end, dln, frs, List<PolBound>(), 0)
+                        if !icd_fr.ok {
+                            return LexOut(ok: false, err: icd_fr.err, toks: out)
                         }
                     }
                     out = list_append(out, mk_tok(10, "return", 0, dln))
@@ -7217,7 +7446,8 @@ fun pk_empty() -> PackedPodTables {
         pk_sids: List<Int>(), pk_orig_bytes: List<Int>(), pk_n_words: List<Int>(),
         pk_fstart: List<Int>(), pk_fcnt: List<Int>(),
         pk_fnames: List<String>(), pk_fbyte_off: List<Int>(), pk_fwidth: List<Int>(),
-        pk_fsigned: List<Int>(), pk_fty: List<Int>()
+        pk_fsigned: List<Int>(), pk_fty: List<Int>(),
+        fr_sids: List<Int>(), fr_fnames: List<String>(), fr_min: List<Int>(), fr_max: List<Int>()
     )
 }
 
@@ -7274,6 +7504,16 @@ fun find_packed_field(st: Comp, pki: Int, fname: String) -> Int {
     let i = 0
     while i < fc {
         if st.ext.pk.pk_fnames[fs + i] == fname { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fun find_field_range(st: Comp, sid: Int, fname: String) -> Int {
+    let i = 0
+    let n = list_length(st.ext.pk.fr_sids)
+    while i < n {
+        if st.ext.pk.fr_sids[i] == sid && st.ext.pk.fr_fnames[i] == fname { return i }
         i = i + 1
     }
     return -1
@@ -7857,8 +8097,50 @@ fun prescan_decls(st_in: Comp) -> Comp {
             let tf_types = List<Int>()
             let tf_widths = List<Int>()
             let tf_signed = List<Int>()
+            let tf_has_rng = List<Int>()
+            let tf_rmin = List<Int>()
+            let tf_rmax = List<Int>()
             let has_sub8 = false
+            let has_any_rng = false
             while st.ok && peek_k(st) != 23 && peek_k(st) != 99 {
+                let has_r = 0
+                let r_lo = 0
+                let r_hi = 0
+                if peek_k(st) == 50 {
+                    st = set_pos(st, st.pos + 1)
+                    if peek_k(st) != 1 || (st.toks[st.pos].s != "range" && st.toks[st.pos].s != pol_zh_range()) {
+                        return fail_comp(st, "QI4803: unknown field attribute '@" + (if peek_k(st) == 1 { st.toks[st.pos].s } else { "" }) + "' (expected @range / @范围)")
+                    }
+                    st = set_pos(st, st.pos + 1)
+                    st = expect_k(st, 20, "(")
+                    let neg_lo = false
+                    if peek_k(st) == 38 { neg_lo = true st = set_pos(st, st.pos + 1) }
+                    if peek_k(st) != 2 { return fail_comp(st, "QI4803: @range/@范围 lower bound must be an integer literal") }
+                    r_lo = if neg_lo { 0 - st.toks[st.pos].v } else { st.toks[st.pos].v }
+                    st = set_pos(st, st.pos + 1)
+                    let is_inc_r = true
+                    if peek_k(st) == 56 {
+                        is_inc_r = true
+                        st = set_pos(st, st.pos + 1)
+                    } else if peek_k(st) == 55 {
+                        is_inc_r = false
+                        st = set_pos(st, st.pos + 1)
+                    } else {
+                        return fail_comp(st, "QI4803: expected '..=' or '..' in @range/@范围")
+                    }
+                    let neg_hi = false
+                    if peek_k(st) == 38 { neg_hi = true st = set_pos(st, st.pos + 1) }
+                    if peek_k(st) != 2 { return fail_comp(st, "QI4803: @range/@范围 upper bound must be an integer literal") }
+                    r_hi = if neg_hi { 0 - st.toks[st.pos].v } else { st.toks[st.pos].v }
+                    if !is_inc_r { r_hi = r_hi - 1 }
+                    st = set_pos(st, st.pos + 1)
+                    st = expect_k(st, 21, ")")
+                    if r_lo > r_hi {
+                        return fail_comp(st, "QI4803: @range/@范围 lower bound (" + int_to_string(r_lo) + ") exceeds upper bound (" + int_to_string(r_hi) + ")")
+                    }
+                    has_r = 1
+                    has_any_rng = true
+                }
                 if peek_k(st) != 1 { return fail_comp(st, "expected field name") }
                 let fname = st.toks[st.pos].s
                 st = set_pos(st, st.pos + 1)
@@ -7871,10 +8153,31 @@ fun prescan_decls(st_in: Comp) -> Comp {
                 if !st.ok { return st }
                 let fty = st.last_ty
                 if fty == 10 { return fail_comp(st, "QI4603: BytesView cannot escape into struct field " + fname) }
+                if has_r == 1 {
+                    if fty != 3 {
+                        return fail_comp(st, "QI4803: @range/@范围 is only valid on integer fields (" + fname + ")")
+                    }
+                    if fw == 1 {
+                        let tlo1 = if fsig == 1 { -128 } else { 0 }
+                        let thi1 = if fsig == 1 { 127 } else { 255 }
+                        if r_lo < tlo1 || r_hi > thi1 { return fail_comp(st, "QI4803: @range on " + fname + " exceeds " + ftn + " bounds") }
+                    } else if fw == 2 {
+                        let tlo2 = if fsig == 1 { -32768 } else { 0 }
+                        let thi2 = if fsig == 1 { 32767 } else { 65535 }
+                        if r_lo < tlo2 || r_hi > thi2 { return fail_comp(st, "QI4803: @range on " + fname + " exceeds " + ftn + " bounds") }
+                    } else if fw == 4 {
+                        let tlo4 = if fsig == 1 { -2147483648 } else { 0 }
+                        let thi4 = if fsig == 1 { 2147483647 } else { 4294967295 }
+                        if r_lo < tlo4 || r_hi > thi4 { return fail_comp(st, "QI4803: @range on " + fname + " exceeds " + ftn + " bounds") }
+                    }
+                }
                 tf_names = list_append(tf_names, fname)
                 tf_types = list_append(tf_types, fty)
                 tf_widths = list_append(tf_widths, fw)
                 tf_signed = list_append(tf_signed, fsig)
+                tf_has_rng = list_append(tf_has_rng, has_r)
+                tf_rmin = list_append(tf_rmin, r_lo)
+                tf_rmax = list_append(tf_rmax, r_hi)
                 if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
             }
             st = expect_k(st, 23, "}")
@@ -7882,6 +8185,23 @@ fun prescan_decls(st_in: Comp) -> Comp {
             let fcnt = list_length(tf_names)
             let fn_all = st.fld_names
             let ft_all = st.fld_types
+            let pk0_r = st.ext.pk
+            let fr_s_new = pk0_r.fr_sids
+            let fr_n_new = pk0_r.fr_fnames
+            let fr_lo_new = pk0_r.fr_min
+            let fr_hi_new = pk0_r.fr_max
+            if has_any_rng {
+                let fri_p = 0
+                while fri_p < fcnt {
+                    if tf_has_rng[fri_p] == 1 {
+                        fr_s_new = list_append(fr_s_new, cur_sid)
+                        fr_n_new = list_append(fr_n_new, tf_names[fri_p])
+                        fr_lo_new = list_append(fr_lo_new, tf_rmin[fri_p])
+                        fr_hi_new = list_append(fr_hi_new, tf_rmax[fri_p])
+                    }
+                    fri_p = fri_p + 1
+                }
+            }
             if has_sub8 {
                 let p_offs = List<Int>()
                 let cur_off = 0
@@ -7936,7 +8256,8 @@ fun prescan_decls(st_in: Comp) -> Comp {
                     pk_fstart: list_append(pk0.pk_fstart, pk_fs0),
                     pk_fcnt: list_append(pk0.pk_fcnt, fcnt),
                     pk_fnames: pk_fn, pk_fbyte_off: pk_bo, pk_fwidth: pk_fw,
-                    pk_fsigned: pk_sg, pk_fty: pk_ft
+                    pk_fsigned: pk_sg, pk_fty: pk_ft,
+                    fr_sids: fr_s_new, fr_fnames: fr_n_new, fr_min: fr_lo_new, fr_max: fr_hi_new
                 )
                 st = set_ext(st, ExtTables(
                     st_kind: epk.st_kind, st_req_size: epk.st_req_size,
@@ -7953,6 +8274,24 @@ fun prescan_decls(st_in: Comp) -> Comp {
                     fn_all = list_append(fn_all, tf_names[fi_a])
                     ft_all = list_append(ft_all, tf_types[fi_a])
                     fi_a = fi_a + 1
+                }
+                if has_any_rng {
+                    let epk_r = st.ext
+                    let new_pk_r = PackedPodTables(
+                        pk_sids: pk0_r.pk_sids, pk_orig_bytes: pk0_r.pk_orig_bytes, pk_n_words: pk0_r.pk_n_words,
+                        pk_fstart: pk0_r.pk_fstart, pk_fcnt: pk0_r.pk_fcnt,
+                        pk_fnames: pk0_r.pk_fnames, pk_fbyte_off: pk0_r.pk_fbyte_off, pk_fwidth: pk0_r.pk_fwidth,
+                        pk_fsigned: pk0_r.pk_fsigned, pk_fty: pk0_r.pk_fty,
+                        fr_sids: fr_s_new, fr_fnames: fr_n_new, fr_min: fr_lo_new, fr_max: fr_hi_new
+                    )
+                    st = set_ext(st, ExtTables(
+                        st_kind: epk_r.st_kind, st_req_size: epk_r.st_req_size,
+                        var_names: epk_r.var_names, var_pstart: epk_r.var_pstart, var_pcnt: epk_r.var_pcnt, vpay_types: epk_r.vpay_types,
+                        const_names: epk_r.const_names, const_types: epk_r.const_types, const_ints: epk_r.const_ints, const_strs: epk_r.const_strs,
+                        pending_req_size: epk_r.pending_req_size,
+                        fn_h_head: epk_r.fn_h_head, fn_h_next: epk_r.fn_h_next, st_h_head: epk_r.st_h_head, st_h_next: epk_r.st_h_next,
+                        pk: new_pk_r
+                    ))
                 }
             }
             st = Comp(
@@ -8371,6 +8710,27 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = expect_k(st, 26, ",")
         st = compile_expr(st)
         st = expect_k(st, 21, ")")
+        st = emit(st, 19, 0, 0, "")
+        return set_last_ty(st, 2)
+    }
+    if name == "string_contains_ascii_ci" {
+        st = compile_expr(st)
+        st = expect_k(st, 26, ",")
+        if st.v2.target_ver >= 17 && auto_ac_is_needle(st, st.pos) && peek_k_at(st, 1) == 21 {
+            let pat_ci = auto_ac_needle_str(st, st.pos)
+            st = set_pos(st, st.pos + 2)
+            let pats_ci = List<String>()
+            pats_ci = list_append(pats_ci, pat_ci)
+            let ac_ci = build_ac_dfa_v1_flags(pats_ci, 2)
+            if !ac_ci.ok { return fail_comp(st, "AC DFA ASCII-CI build failed") }
+            st = add_rodata_entry(st, 2, ac_ci.hex, ac_ci.byte_len)
+            let tid_ci = st.last_ty
+            return emit_ty(st, 105, tid_ci, 0, "", 2)
+        }
+        st = emit(st, 96, 0, 0, "")
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 96, 0, 0, "")
         st = emit(st, 19, 0, 0, "")
         return set_last_ty(st, 2)
     }
@@ -9448,7 +9808,7 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
 
 fun is_builtin_name(name: String) -> Bool {
     return name == "string_length" || name == "string_is_empty" || name == "string_from_char" ||
-        name == "int_to_string" || name == "string_char_at" || name == "string_contains" ||
+        name == "int_to_string" || name == "string_char_at" || name == "string_contains" || name == "string_contains_ascii_ci" ||
         name == "string_slice_chars" || name == "string_index_of" || name == "list_length" ||
         name == "list_append" || name == "list_set" || name == "list_get" || name == "list_remove" ||
         name == "find_key" || name == "crypto_sha256" ||
@@ -10812,22 +11172,25 @@ fun compile_postfix(st_in: Comp) -> Comp {
                         st = compile_expr(st)
                         st = expect_k(st, 21, ")")
                         st = emit_ty(st, 102, 0, 0, "", 3)
-                    } else if mname == "contains" && peek_k(st) == 3 && peek_k_at(st, 1) == 21 {
-                        // Single-pattern `v.contains("lit")` -> compile-time `AcDfaV1` + `ScanRodataAc`!
-                        let pat_s = st.toks[st.pos].s
+                    } else if (mname == "contains" || ac_is_ci_method(mname)) && auto_ac_is_needle(st, st.pos) && peek_k_at(st, 1) == 21 {
+                        // Single-pattern `v.contains("lit")` / `v.contains_ascii_ci("lit")` -> compile-time `AcDfaV1` + `ScanRodataAc`!
+                        let pat_s = auto_ac_needle_str(st, st.pos)
+                        let ci_fl = if ac_is_ci_method(mname) { 2 } else { 0 }
                         st = set_pos(st, st.pos + 2)
-                        if string_length(pat_s) == 0 {
+                        if string_length(pat_s) == 0 && ci_fl == 0 {
                             st = emit(st, 6, 0, 0, "")
                             st = emit_ty(st, 2, 1, 0, "", 2)
                         } else {
                             let pats = List<String>()
                             pats = list_append(pats, pat_s)
-                            let ac_res = build_ac_dfa_v1(pats)
+                            let ac_res = build_ac_dfa_v1_flags(pats, ci_fl)
                             if !ac_res.ok { return fail_comp(st, "AC DFA build failed") }
                             st = add_rodata_entry(st, 2, ac_res.hex, ac_res.byte_len)
                             let tid = st.last_ty
                             st = emit_ty(st, 105, tid, 0, "", 2)
                         }
+                    } else if ac_is_ci_method(mname) {
+                        return fail_comp(st, "QI4603: BytesView.contains_ascii_ci requires a string literal or const")
                     } else {
                         return fail_comp(st, "unknown BytesView method " + mname)
                     }
@@ -10843,6 +11206,24 @@ fun compile_postfix(st_in: Comp) -> Comp {
                         st = compile_expr(st)
                         st = expect_k(st, 21, ")")
                         st = emit_ty(st, 19, 0, 0, "", 2)
+                    } else if ac_is_ci_method(mname) {
+                        if st.v2.target_ver >= 17 && auto_ac_is_needle(st, st.pos) && peek_k_at(st, 1) == 21 {
+                            let pat_s1 = auto_ac_needle_str(st, st.pos)
+                            st = set_pos(st, st.pos + 2)
+                            let pats1 = List<String>()
+                            pats1 = list_append(pats1, pat_s1)
+                            let ac_r1 = build_ac_dfa_v1_flags(pats1, 2)
+                            if !ac_r1.ok { return fail_comp(st, "AC DFA ASCII-CI build failed") }
+                            st = add_rodata_entry(st, 2, ac_r1.hex, ac_r1.byte_len)
+                            let tid1 = st.last_ty
+                            st = emit_ty(st, 105, tid1, 0, "", 2)
+                        } else {
+                            st = emit(st, 96, 0, 0, "")
+                            st = compile_expr(st)
+                            st = expect_k(st, 21, ")")
+                            st = emit(st, 96, 0, 0, "")
+                            st = emit_ty(st, 19, 0, 0, "", 2)
+                        }
                     } else if mname == "equals" {
                         st = compile_expr(st)
                         st = expect_k(st, 21, ")")
@@ -11861,12 +12242,21 @@ fun auto_ac_is_higher_prec_after(k: Int) -> Bool {
         k == 42 || k == 43 || k == 44 || k == 45 || k == 46
 }
 
+fun ac_zh_contains_ci() -> String {
+    return string_from_char(24573) + string_from_char(30053) + string_from_char(22823) + string_from_char(23567) + string_from_char(20889) + string_from_char(21253) + string_from_char(21547)
+}
+
+fun ac_is_ci_method(s: String) -> Bool {
+    return s == "contains_ascii_ci" || s == ac_zh_contains_ci()
+}
+
 fun try_compile_auto_ac(st_in: Comp) -> Comp {
     if st_in.v2.target_ver < 17 {
         return set_last_ty(st_in, -1)
     }
     let p = st_in.pos
     let target_var = ""
+    let chain_mode = -1
     let needles = List<String>()
     let end_pos = p
     let scanning = true
@@ -11874,21 +12264,24 @@ fun try_compile_auto_ac(st_in: Comp) -> Comp {
         let matched = false
         let vn = ""
         let ns = ""
+        let item_mode = 0
         let nxt_p = p
         if st_in.toks[p].k == 1 && st_in.toks[p + 1].k == 28 &&
-            st_in.toks[p + 2].k == 1 && st_in.toks[p + 2].s == "contains" &&
+            st_in.toks[p + 2].k == 1 && (st_in.toks[p + 2].s == "contains" || ac_is_ci_method(st_in.toks[p + 2].s)) &&
             st_in.toks[p + 3].k == 20 && auto_ac_is_needle(st_in, p + 4) &&
             st_in.toks[p + 5].k == 21 {
             vn = st_in.toks[p].s
             ns = auto_ac_needle_str(st_in, p + 4)
+            item_mode = if ac_is_ci_method(st_in.toks[p + 2].s) { 2 } else { 0 }
             nxt_p = p + 6
             matched = true
-        } else if st_in.toks[p].k == 1 && st_in.toks[p].s == "string_contains" &&
+        } else if st_in.toks[p].k == 1 && (st_in.toks[p].s == "string_contains" || st_in.toks[p].s == "string_contains_ascii_ci") &&
             st_in.toks[p + 1].k == 20 && st_in.toks[p + 2].k == 1 &&
             st_in.toks[p + 3].k == 26 && auto_ac_is_needle(st_in, p + 4) &&
             st_in.toks[p + 5].k == 21 {
             vn = st_in.toks[p + 2].s
             ns = auto_ac_needle_str(st_in, p + 4)
+            item_mode = if st_in.toks[p].s == "string_contains_ascii_ci" { 2 } else { 0 }
             nxt_p = p + 6
             matched = true
         }
@@ -11898,8 +12291,9 @@ fun try_compile_auto_ac(st_in: Comp) -> Comp {
             let after_k = if nxt_p < st_in.tok_cnt { st_in.toks[nxt_p].k } else { 99 }
             if auto_ac_is_higher_prec_after(after_k) {
                 scanning = false
-            } else if string_length(target_var) == 0 || target_var == vn {
+            } else if (string_length(target_var) == 0 || target_var == vn) && (chain_mode < 0 || chain_mode == item_mode) {
                 target_var = vn
+                chain_mode = item_mode
                 needles = list_append(needles, ns)
                 end_pos = nxt_p
                 if after_k == 48 {
@@ -11912,7 +12306,8 @@ fun try_compile_auto_ac(st_in: Comp) -> Comp {
             }
         }
     }
-    if list_length(needles) < 2 {
+    let min_needles = if chain_mode == 2 { 1 } else { 2 }
+    if chain_mode < 0 || list_length(needles) < min_needles {
         return set_last_ty(st_in, -1)
     }
     // Check that `target_var` is a local or param of type `BytesView` (10) OR `String` (1) (both valid for ScanRodataAc!)
@@ -11931,7 +12326,7 @@ fun try_compile_auto_ac(st_in: Comp) -> Comp {
     if vty != 10 && vty != 1 {
         return set_last_ty(st_in, -1)
     }
-    let ac = build_ac_dfa_v1(needles)
+    let ac = build_ac_dfa_v1_flags(needles, chain_mode)
     if !ac.ok {
         return set_last_ty(st_in, -1)
     }
@@ -13982,7 +14377,7 @@ fun bindgen_type_name(st: Comp, ty: Int) -> String {
 
 fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, caps_csv: String, caps_mask: Int, sig_status: String, key_id: String) -> String {
     let out = List<String>()
-    out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.3.0-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
+    out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.4.0-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
     out = list_append(out, escape_qi_str(art_sha))
     out = list_append(out, ",\"policy_version\":")
     out = list_append(out, if string_length(policy_ver) > 0 { escape_qi_str(policy_ver) } else { "\"\"" })
@@ -14048,7 +14443,12 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
                                 mm_json = if sg_m == 1 { ",\"min\":-2147483648,\"max\":2147483647" } else { ",\"min\":0,\"max\":4294967295" }
                             }
                         }
-                        out = list_append(out, "{\"name\":" + escape_qi_str(st.ext.pk.pk_fnames[pfs_m + km]) + ",\"type\":" + escape_qi_str(pk_type_name(fw_m, sg_m, ft_m)) + ",\"offset\":" + int_to_string(st.ext.pk.pk_fbyte_off[pfs_m + km]) + ",\"bytes\":" + int_to_string(fw_m) + mm_json + "}")
+                        let pk_fnm = st.ext.pk.pk_fnames[pfs_m + km]
+                        let fri_pk = find_field_range(st, si, pk_fnm)
+                        if fri_pk >= 0 {
+                            mm_json = ",\"min\":" + int_to_string(st.ext.pk.fr_min[fri_pk]) + ",\"max\":" + int_to_string(st.ext.pk.fr_max[fri_pk])
+                        }
+                        out = list_append(out, "{\"name\":" + escape_qi_str(pk_fnm) + ",\"type\":" + escape_qi_str(pk_type_name(fw_m, sg_m, ft_m)) + ",\"offset\":" + int_to_string(st.ext.pk.pk_fbyte_off[pfs_m + km]) + ",\"bytes\":" + int_to_string(fw_m) + mm_json + "}")
                         km = km + 1
                     }
                     out = list_append(out, "]}")
@@ -14062,7 +14462,10 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
                         if k > 0 { out = list_append(out, ",") }
                         let fty = st.fld_types[fs + k]
                         let fsz = bindgen_pod_type_bytes(st, fty, 0)
-                        out = list_append(out, "{\"name\":" + escape_qi_str(st.fld_names[fs + k]) + ",\"type\":" + escape_qi_str(bindgen_type_name(st, fty)) + ",\"offset\":" + int_to_string(foff) + ",\"bytes\":" + int_to_string(fsz) + "}")
+                        let fnm_std = st.fld_names[fs + k]
+                        let fri_std = find_field_range(st, si, fnm_std)
+                        let mm_std = if fri_std >= 0 { ",\"min\":" + int_to_string(st.ext.pk.fr_min[fri_std]) + ",\"max\":" + int_to_string(st.ext.pk.fr_max[fri_std]) } else { "" }
+                        out = list_append(out, "{\"name\":" + escape_qi_str(fnm_std) + ",\"type\":" + escape_qi_str(bindgen_type_name(st, fty)) + ",\"offset\":" + int_to_string(foff) + ",\"bytes\":" + int_to_string(fsz) + mm_std + "}")
                         foff = foff + fsz
                         k = k + 1
                     }

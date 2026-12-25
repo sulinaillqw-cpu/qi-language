@@ -902,7 +902,7 @@ fun bindgen_type_name(st: Comp, ty: Int) -> String {
 
 fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, caps_csv: String, caps_mask: Int, sig_status: String, key_id: String) -> String {
     let out = List<String>()
-    out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.3.0-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
+    out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.4.0-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
     out = list_append(out, escape_qi_str(art_sha))
     out = list_append(out, ",\"policy_version\":")
     out = list_append(out, if string_length(policy_ver) > 0 { escape_qi_str(policy_ver) } else { "\"\"" })
@@ -968,7 +968,12 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
                                 mm_json = if sg_m == 1 { ",\"min\":-2147483648,\"max\":2147483647" } else { ",\"min\":0,\"max\":4294967295" }
                             }
                         }
-                        out = list_append(out, "{\"name\":" + escape_qi_str(st.ext.pk.pk_fnames[pfs_m + km]) + ",\"type\":" + escape_qi_str(pk_type_name(fw_m, sg_m, ft_m)) + ",\"offset\":" + int_to_string(st.ext.pk.pk_fbyte_off[pfs_m + km]) + ",\"bytes\":" + int_to_string(fw_m) + mm_json + "}")
+                        let pk_fnm = st.ext.pk.pk_fnames[pfs_m + km]
+                        let fri_pk = find_field_range(st, si, pk_fnm)
+                        if fri_pk >= 0 {
+                            mm_json = ",\"min\":" + int_to_string(st.ext.pk.fr_min[fri_pk]) + ",\"max\":" + int_to_string(st.ext.pk.fr_max[fri_pk])
+                        }
+                        out = list_append(out, "{\"name\":" + escape_qi_str(pk_fnm) + ",\"type\":" + escape_qi_str(pk_type_name(fw_m, sg_m, ft_m)) + ",\"offset\":" + int_to_string(st.ext.pk.pk_fbyte_off[pfs_m + km]) + ",\"bytes\":" + int_to_string(fw_m) + mm_json + "}")
                         km = km + 1
                     }
                     out = list_append(out, "]}")
@@ -982,7 +987,10 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
                         if k > 0 { out = list_append(out, ",") }
                         let fty = st.fld_types[fs + k]
                         let fsz = bindgen_pod_type_bytes(st, fty, 0)
-                        out = list_append(out, "{\"name\":" + escape_qi_str(st.fld_names[fs + k]) + ",\"type\":" + escape_qi_str(bindgen_type_name(st, fty)) + ",\"offset\":" + int_to_string(foff) + ",\"bytes\":" + int_to_string(fsz) + "}")
+                        let fnm_std = st.fld_names[fs + k]
+                        let fri_std = find_field_range(st, si, fnm_std)
+                        let mm_std = if fri_std >= 0 { ",\"min\":" + int_to_string(st.ext.pk.fr_min[fri_std]) + ",\"max\":" + int_to_string(st.ext.pk.fr_max[fri_std]) } else { "" }
+                        out = list_append(out, "{\"name\":" + escape_qi_str(fnm_std) + ",\"type\":" + escape_qi_str(bindgen_type_name(st, fty)) + ",\"offset\":" + int_to_string(foff) + ",\"bytes\":" + int_to_string(fsz) + mm_std + "}")
                         foff = foff + fsz
                         k = k + 1
                     }

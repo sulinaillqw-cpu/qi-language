@@ -40,12 +40,21 @@ fun auto_ac_is_higher_prec_after(k: Int) -> Bool {
         k == 42 || k == 43 || k == 44 || k == 45 || k == 46
 }
 
+fun ac_zh_contains_ci() -> String {
+    return string_from_char(24573) + string_from_char(30053) + string_from_char(22823) + string_from_char(23567) + string_from_char(20889) + string_from_char(21253) + string_from_char(21547)
+}
+
+fun ac_is_ci_method(s: String) -> Bool {
+    return s == "contains_ascii_ci" || s == ac_zh_contains_ci()
+}
+
 fun try_compile_auto_ac(st_in: Comp) -> Comp {
     if st_in.v2.target_ver < 17 {
         return set_last_ty(st_in, -1)
     }
     let p = st_in.pos
     let target_var = ""
+    let chain_mode = -1
     let needles = List<String>()
     let end_pos = p
     let scanning = true
@@ -53,21 +62,24 @@ fun try_compile_auto_ac(st_in: Comp) -> Comp {
         let matched = false
         let vn = ""
         let ns = ""
+        let item_mode = 0
         let nxt_p = p
         if st_in.toks[p].k == 1 && st_in.toks[p + 1].k == 28 &&
-            st_in.toks[p + 2].k == 1 && st_in.toks[p + 2].s == "contains" &&
+            st_in.toks[p + 2].k == 1 && (st_in.toks[p + 2].s == "contains" || ac_is_ci_method(st_in.toks[p + 2].s)) &&
             st_in.toks[p + 3].k == 20 && auto_ac_is_needle(st_in, p + 4) &&
             st_in.toks[p + 5].k == 21 {
             vn = st_in.toks[p].s
             ns = auto_ac_needle_str(st_in, p + 4)
+            item_mode = if ac_is_ci_method(st_in.toks[p + 2].s) { 2 } else { 0 }
             nxt_p = p + 6
             matched = true
-        } else if st_in.toks[p].k == 1 && st_in.toks[p].s == "string_contains" &&
+        } else if st_in.toks[p].k == 1 && (st_in.toks[p].s == "string_contains" || st_in.toks[p].s == "string_contains_ascii_ci") &&
             st_in.toks[p + 1].k == 20 && st_in.toks[p + 2].k == 1 &&
             st_in.toks[p + 3].k == 26 && auto_ac_is_needle(st_in, p + 4) &&
             st_in.toks[p + 5].k == 21 {
             vn = st_in.toks[p + 2].s
             ns = auto_ac_needle_str(st_in, p + 4)
+            item_mode = if st_in.toks[p].s == "string_contains_ascii_ci" { 2 } else { 0 }
             nxt_p = p + 6
             matched = true
         }
@@ -77,8 +89,9 @@ fun try_compile_auto_ac(st_in: Comp) -> Comp {
             let after_k = if nxt_p < st_in.tok_cnt { st_in.toks[nxt_p].k } else { 99 }
             if auto_ac_is_higher_prec_after(after_k) {
                 scanning = false
-            } else if string_length(target_var) == 0 || target_var == vn {
+            } else if (string_length(target_var) == 0 || target_var == vn) && (chain_mode < 0 || chain_mode == item_mode) {
                 target_var = vn
+                chain_mode = item_mode
                 needles = list_append(needles, ns)
                 end_pos = nxt_p
                 if after_k == 48 {
@@ -91,7 +104,8 @@ fun try_compile_auto_ac(st_in: Comp) -> Comp {
             }
         }
     }
-    if list_length(needles) < 2 {
+    let min_needles = if chain_mode == 2 { 1 } else { 2 }
+    if chain_mode < 0 || list_length(needles) < min_needles {
         return set_last_ty(st_in, -1)
     }
     // Check that `target_var` is a local or param of type `BytesView` (10) OR `String` (1) (both valid for ScanRodataAc!)
@@ -110,7 +124,7 @@ fun try_compile_auto_ac(st_in: Comp) -> Comp {
     if vty != 10 && vty != 1 {
         return set_last_ty(st_in, -1)
     }
-    let ac = build_ac_dfa_v1(needles)
+    let ac = build_ac_dfa_v1_flags(needles, chain_mode)
     if !ac.ok {
         return set_last_ty(st_in, -1)
     }

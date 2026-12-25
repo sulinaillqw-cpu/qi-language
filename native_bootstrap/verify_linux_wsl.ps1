@@ -115,7 +115,7 @@ cp '$wLy' /tmp/qi_so_probe.lybc
 cp '$wProbe' /tmp/qi_so_probe
 cp '$wCli' /tmp/qi-native-linux
 chmod +x /tmp/qi_so_probe /tmp/qi-native-linux
-trap 'rm -rf /tmp/qi_wsl_cache /tmp/qi_so_probe_lib.so /tmp/qic_v2_aot.so /tmp/qi_std.qlib /tmp/qi_so_probe.lybc /tmp/qi_so_probe /tmp/qi-native-linux /tmp/qi_zh_lin.lybc /tmp/qi_zh3g_lin.lybc /tmp/qi_bad_lin.qi /tmp/qi_lin.jqcr /tmp/qi_lin_bad.jqcr /tmp/qi_lin.jinpcc' EXIT
+trap 'rm -rf /tmp/qi_wsl_cache /tmp/qi_so_probe_lib.so /tmp/qic_v2_aot.so /tmp/qi_std.qlib /tmp/qi_so_probe.lybc /tmp/qi_so_probe /tmp/qi-native-linux /tmp/qi_zh_lin.lybc /tmp/qi_zh3g_lin.lybc /tmp/qi_bad_lin.qi /tmp/qi_v34_fix_lin.qi /tmp/qi_v34_ci_lin.qi /tmp/qi_lin.jqcr /tmp/qi_lin_bad.jqcr /tmp/qi_lin.jinpcc' EXIT
 export TMPDIR=/tmp/qi_wsl_cache
 mkdir -p "`$TMPDIR"
 /tmp/qi-native-linux --version
@@ -141,6 +141,15 @@ MV_RC=`$?
 set -e
 test "`$MV_RC" -eq 3
 echo "LINUX_MEDIA_CLI=OK"
+printf 'module v34_lin;\nstruct P { a: Int, b: Int }\nfn main() -> Int { let p = P(4, 5); return p.a + p.b; }\n' > /tmp/qi_v34_fix_lin.qi
+/tmp/qi-native-linux fix --apply --json /tmp/qi_v34_fix_lin.qi | grep -q '"ok":true'
+V34_FX_RUN=`$(/tmp/qi-native-linux run --no-cache --bounded --print-ret /tmp/qi_v34_fix_lin.qi)
+test "`$V34_FX_RUN" = "9"
+printf '@layout(c, size = 8)\npub struct R { @range(0..=10) v: Int }\npub fun main() -> Int { let s = "FFMPEG\tRUN"; assert(s.contains_ascii_ci("ffmpeg ")); return 0 }\n' > /tmp/qi_v34_ci_lin.qi
+/tmp/qi-native-linux run --no-cache /tmp/qi_v34_ci_lin.qi
+/tmp/qi-native-linux bindgen /tmp/qi_v34_ci_lin.qi --lang manifest-json | grep -q '"max":10'
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"qi_run_bounded","arguments":{"code":"pub fun main() -> Int {\\n  println(\\"WSL_MCP_OK\\")\\n  return 7\\n}\\n"}}}\n' | /tmp/qi-native-linux mcp | grep -q 'WSL_MCP_OK'
+echo "LINUX_V34_TRACK_A=OK"
 /tmp/qi-native-linux build --no-cache examples/中文清单与步骤.qi -o /tmp/qi_zh_lin.lybc
 ZH_SHA=`$(sha256sum /tmp/qi_zh_lin.lybc | awk '{print `$1}')
 echo "ZH_BUILD_SHA=`$ZH_SHA"
@@ -191,7 +200,7 @@ echo "LINUX_JINPCC_BYTES=`$(wc -c < /tmp/qi_lin.jinpcc)"
     $rc = $LASTEXITCODE
     $out = ($lines | Out-String).Trim()
     Write-Host $out
-    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_QICART_V4=OK' -or $out -notmatch 'LINUX_MEDIA_CLI=OK' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]') {
+    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_QICART_V4=OK' -or $out -notmatch 'LINUX_MEDIA_CLI=OK' -or $out -notmatch 'LINUX_V34_TRACK_A=OK' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]') {
         throw "WSL2 Linux verification failed (rc=$rc)"
     }
     Write-Host "`nWSL2_LINUX_VERIFY_OK (bare-metal non-WSL Linux & ARM64 Linux remain unverified)"
