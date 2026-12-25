@@ -1,0 +1,310 @@
+module qi_r3_workers version 1
+
+# =============================================================================
+# QI V3.4.1 (R3) CROSS-PLATFORM MULTI-THREAD CONCURRENCY WORKERS
+#   - Compiles to BOTH `qi_r3_workers.dll` (Win64) and `libqi_r3_workers.so` (Linux x64)
+#   - 0% Rust, 0% Python, 0% CRT, 100% `--strict-unsafe`
+#   - Worker exports use `qi_runtime_*` prefix (exact LPTHREAD_START_ROUTINE / pthread ABI)
+# =============================================================================
+
+extern "C.borrow" func w_invoke_pod(
+    lib: Int, fh: CInt64,
+    in_p: CInt64, in_l: CInt64,
+    out_p: CInt64, out_c: CInt64, out_w: CInt64,
+    max_i: CInt64, to_ms: CInt64, ch: CInt64
+) -> CInt32 "qi_runtime_invoke_pod"
+
+extern "C.borrow" func w_reg_invoke_pod(
+    lib: Int, reg_h: CInt64,
+    tp: CInt64, tl: CInt64,
+    fp: CInt64, fl: CInt64,
+    in_p: CInt64, in_l: CInt64,
+    out_p: CInt64, out_c: CInt64, out_w: CInt64,
+    max_i: CInt64, to_ms: CInt64, ch: CInt64
+) -> CInt32 "qi_runtime_registry_invoke_pod"
+
+extern "C.borrow" func w_vault_invoke_pod(
+    lib: Int, vault_h: CInt64,
+    np: CInt64, nl: CInt64,
+    in_p: CInt64, in_l: CInt64,
+    out_p: CInt64, out_c: CInt64, out_w: CInt64,
+    max_i: CInt64, to_ms: CInt64, ch: CInt64
+) -> CInt32 "qi_runtime_vault_invoke_pod"
+
+func fill_node_name(buf: Buffer, idx: Int) -> Int
+    buffer_set(buf, 0, to_byte(110))
+    if idx < 10 then
+        buffer_set(buf, 1, to_byte(48 + idx))
+        return 2
+    end
+    buffer_set(buf, 1, to_byte(48 + idx / 10))
+    buffer_set(buf, 2, to_byte(48 + (idx % 10)))
+    return 3
+end
+
+# Worker 1: Registry concurrent reader during 64-deploy + rollback storm
+# ctx_ptr layout (128B raw buffer data):
+#   [0]=lib [8]=reg_h [16]=start_addr [24]=stop_addr [32]=ready_addr
+#   [40]=total_ops [48]=v1_hits [56]=v2_hits [64]=err_cnt [72]=last_rc [80]=last_sum [88]=last_diff
+export unsafe func qi_runtime_r3_reg_reader(ctx_ptr: Int) -> Int
+    if ctx_ptr == 0 then
+        return 1
+    end
+    var lib: Int = atomic_load64(ctx_ptr + 0)
+    var reg_h: Int = atomic_load64(ctx_ptr + 8)
+    var start_a: Int = atomic_load64(ctx_ptr + 16)
+    var stop_a: Int = atomic_load64(ctx_ptr + 24)
+    var ready_a: Int = atomic_load64(ctx_ptr + 32)
+
+    var tbuf: Buffer = buffer_new(8)
+    buffer_set(tbuf, 0, to_byte(116))
+    buffer_set(tbuf, 1, to_byte(48))
+    var fbuf: Buffer = buffer_new(8)
+    buffer_set(fbuf, 0, to_byte(99))
+    buffer_set(fbuf, 1, to_byte(97))
+    buffer_set(fbuf, 2, to_byte(108))
+    buffer_set(fbuf, 3, to_byte(99))
+    var in_b: Buffer = buffer_new(16)
+    var out_b: Buffer = buffer_new(16)
+    var ow_b: Buffer = buffer_new(8)
+    store_int(in_b, 0, 100)
+    store_int(in_b, 8, 30)
+
+    var tp: Int = buffer_addr(tbuf)
+    var fp: Int = buffer_addr(fbuf)
+    var ip: Int = buffer_addr(in_b)
+    var op: Int = buffer_addr(out_b)
+    var owp: Int = buffer_addr(ow_b)
+
+    # Warmup TLS slot before signaling ready
+    var _w0: Int = w_reg_invoke_pod(lib, reg_h, tp, 2, fp, 4, ip, 16, op, 16, owp, 50000000, 0, 0)
+    var _rd: Int = atomic_add64(ready_a, 1)
+    while atomic_load64(start_a) == 0 do
+        cpu_pause()
+    end
+
+    var total: Int = 0
+    var v1h: Int = 0
+    var v2h: Int = 0
+    var errs: Int = 0
+    var lrc: Int = 0
+    var lsum: Int = 0
+    var ldiff: Int = 0
+    while atomic_load64(stop_a) == 0 do
+        store_int(out_b, 0, 0)
+        store_int(out_b, 8, 0)
+        store_int(ow_b, 0, 0)
+        var rc: Int = w_reg_invoke_pod(lib, reg_h, tp, 2, fp, 4, ip, 16, op, 16, owp, 50000000, 0, 0)
+        var s: Int = load_int(out_b, 0)
+        var d: Int = load_int(out_b, 8)
+        var w: Int = load_int(ow_b, 0)
+        total = total + 1
+        if rc == 0 and w == 16 and s == 130 and d == 70 then
+            v1h = v1h + 1
+        else
+            if rc == 0 and w == 16 and s == 230 and d == 170 then
+                v2h = v2h + 1
+            else
+                errs = errs + 1
+                lrc = rc
+                lsum = s
+                ldiff = d
+            end
+        end
+    end
+    atomic_store64(ctx_ptr + 40, total)
+    atomic_store64(ctx_ptr + 48, v1h)
+    atomic_store64(ctx_ptr + 56, v2h)
+    atomic_store64(ctx_ptr + 64, errs)
+    atomic_store64(ctx_ptr + 72, lrc)
+    atomic_store64(ctx_ptr + 80, lsum)
+    atomic_store64(ctx_ptr + 88, ldiff)
+    return 0
+end
+
+# Worker 2: NodeVault hot multi-core throughput scaling worker
+# ctx_ptr layout:
+#   [0]=lib [8]=vault_h [16]=node_idx [24]=iters [32]=start_addr [40]=ready_addr
+#   [48]=ops_done [56]=err_cnt
+export unsafe func qi_runtime_r3_vault_hot(ctx_ptr: Int) -> Int
+    if ctx_ptr == 0 then
+        return 1
+    end
+    var lib: Int = atomic_load64(ctx_ptr + 0)
+    var vh: Int = atomic_load64(ctx_ptr + 8)
+    var nidx: Int = atomic_load64(ctx_ptr + 16)
+    var iters: Int = atomic_load64(ctx_ptr + 24)
+    var start_a: Int = atomic_load64(ctx_ptr + 32)
+    var ready_a: Int = atomic_load64(ctx_ptr + 40)
+
+    var nbuf: Buffer = buffer_new(16)
+    var nlen: Int = fill_node_name(nbuf, nidx)
+    var in_b: Buffer = buffer_new(16)
+    var out_b: Buffer = buffer_new(16)
+    var ow_b: Buffer = buffer_new(8)
+    store_int(in_b, 0, 100)
+    store_int(in_b, 8, 30)
+
+    var np: Int = buffer_addr(nbuf)
+    var ip: Int = buffer_addr(in_b)
+    var op: Int = buffer_addr(out_b)
+    var owp: Int = buffer_addr(ow_b)
+
+    # Warmup TLS slot
+    var rc0: Int = w_vault_invoke_pod(lib, vh, np, nlen, ip, 16, op, 16, owp, 50000000, 0, 0)
+    var errs: Int = 0
+    if rc0 != 0 or load_int(out_b, 0) != 130 or load_int(out_b, 8) != 70 then
+        errs = errs + 1
+    end
+    var _rd: Int = atomic_add64(ready_a, 1)
+    while atomic_load64(start_a) == 0 do
+        cpu_pause()
+    end
+
+    var i: Int = 0
+    while i < iters do
+        var rc: Int = w_vault_invoke_pod(lib, vh, np, nlen, ip, 16, op, 16, owp, 50000000, 0, 0)
+        if rc != 0 or load_int(out_b, 0) != 130 or load_int(out_b, 8) != 70 then
+            errs = errs + 1
+            break
+        end
+        i = i + 1
+    end
+    atomic_store64(ctx_ptr + 48, i)
+    atomic_store64(ctx_ptr + 56, errs)
+    return 0
+end
+
+# Worker 3: NodeVault concurrent eviction + in-place replace + vault_free drain worker
+# ctx_ptr layout:
+#   [0]=lib [8]=vault_h [16]=num_nodes [24]=tid [32]=start_addr [40]=stop_addr
+#   [48]=ready_addr [56]=allow_invalid [64]=ops_done [72]=v1_hits [80]=v2_hits [88]=inv_hits [96]=err_cnt
+export unsafe func qi_runtime_r3_vault_evict(ctx_ptr: Int) -> Int
+    if ctx_ptr == 0 then
+        return 1
+    end
+    var lib: Int = atomic_load64(ctx_ptr + 0)
+    var vh: Int = atomic_load64(ctx_ptr + 8)
+    var num_n: Int = atomic_load64(ctx_ptr + 16)
+    var tid: Int = atomic_load64(ctx_ptr + 24)
+    var start_a: Int = atomic_load64(ctx_ptr + 32)
+    var stop_a: Int = atomic_load64(ctx_ptr + 40)
+    var ready_a: Int = atomic_load64(ctx_ptr + 48)
+    var allow_inv: Int = atomic_load64(ctx_ptr + 56)
+
+    var nbuf: Buffer = buffer_new(16)
+    var in_b: Buffer = buffer_new(16)
+    var out_b: Buffer = buffer_new(16)
+    var ow_b: Buffer = buffer_new(8)
+    store_int(in_b, 0, 100)
+    store_int(in_b, 8, 30)
+
+    var np: Int = buffer_addr(nbuf)
+    var ip: Int = buffer_addr(in_b)
+    var op: Int = buffer_addr(out_b)
+    var owp: Int = buffer_addr(ow_b)
+
+    var nl0: Int = fill_node_name(nbuf, tid % num_n)
+    var _w0: Int = w_vault_invoke_pod(lib, vh, np, nl0, ip, 16, op, 16, owp, 50000000, 0, 0)
+    var _rd: Int = atomic_add64(ready_a, 1)
+    while atomic_load64(start_a) == 0 do
+        cpu_pause()
+    end
+
+    var ops: Int = 0
+    var v1h: Int = 0
+    var v2h: Int = 0
+    var invh: Int = 0
+    var errs: Int = 0
+    var seq: Int = tid * 3
+    while atomic_load64(stop_a) == 0 do
+        var idx: Int = seq % num_n
+        seq = seq + 1
+        var nlen: Int = fill_node_name(nbuf, idx)
+        store_int(out_b, 0, 0)
+        store_int(out_b, 8, 0)
+        store_int(ow_b, 0, 0)
+        var rc: Int = w_vault_invoke_pod(lib, vh, np, nlen, ip, 16, op, 16, owp, 50000000, 0, 0)
+        var s: Int = load_int(out_b, 0)
+        var d: Int = load_int(out_b, 8)
+        var w: Int = load_int(ow_b, 0)
+        ops = ops + 1
+        if rc == 0 and w == 16 and s == 130 and d == 70 then
+            v1h = v1h + 1
+        else
+            if rc == 0 and w == 16 and s == 230 and d == 170 then
+                v2h = v2h + 1
+            else
+                if allow_inv != 0 and rc == 1 then
+                    invh = invh + 1
+                else
+                    errs = errs + 1
+                end
+            end
+        end
+    end
+    atomic_store64(ctx_ptr + 64, ops)
+    atomic_store64(ctx_ptr + 72, v1h)
+    atomic_store64(ctx_ptr + 80, v2h)
+    atomic_store64(ctx_ptr + 88, invh)
+    atomic_store64(ctx_ptr + 96, errs)
+    return 0
+end
+
+# Worker 4: Concurrent invoke_pod vs function_free drain torture
+# ctx_ptr layout:
+#   [0]=lib [8]=fh_atomic_addr [16]=start_addr [24]=stop_addr [32]=ready_addr
+#   [40]=ok_hits [48]=inv_hits [56]=err_cnt
+export unsafe func qi_runtime_r3_fn_race(ctx_ptr: Int) -> Int
+    if ctx_ptr == 0 then
+        return 1
+    end
+    var lib: Int = atomic_load64(ctx_ptr + 0)
+    var fh_addr: Int = atomic_load64(ctx_ptr + 8)
+    var start_a: Int = atomic_load64(ctx_ptr + 16)
+    var stop_a: Int = atomic_load64(ctx_ptr + 24)
+    var ready_a: Int = atomic_load64(ctx_ptr + 32)
+
+    var in_b: Buffer = buffer_new(16)
+    var out_b: Buffer = buffer_new(16)
+    var ow_b: Buffer = buffer_new(8)
+    store_int(in_b, 0, 100)
+    store_int(in_b, 8, 30)
+    var ip: Int = buffer_addr(in_b)
+    var op: Int = buffer_addr(out_b)
+    var owp: Int = buffer_addr(ow_b)
+
+    var fh0: Int = atomic_load64(fh_addr)
+    var _w0: Int = w_invoke_pod(lib, fh0, ip, 16, op, 16, owp, 50000000, 0, 0)
+    var _rd: Int = atomic_add64(ready_a, 1)
+    while atomic_load64(start_a) == 0 do
+        cpu_pause()
+    end
+
+    var okh: Int = 0
+    var invh: Int = 0
+    var errs: Int = 0
+    while atomic_load64(stop_a) == 0 do
+        var fh: Int = atomic_load64(fh_addr)
+        store_int(out_b, 0, 0)
+        store_int(out_b, 8, 0)
+        store_int(ow_b, 0, 0)
+        var rc: Int = w_invoke_pod(lib, fh, ip, 16, op, 16, owp, 50000000, 0, 0)
+        var s: Int = load_int(out_b, 0)
+        var d: Int = load_int(out_b, 8)
+        var w: Int = load_int(ow_b, 0)
+        if rc == 0 and w == 16 and s == 130 and d == 70 then
+            okh = okh + 1
+        else
+            if rc == 1 then
+                invh = invh + 1
+            else
+                errs = errs + 1
+            end
+        end
+    end
+    atomic_store64(ctx_ptr + 40, okh)
+    atomic_store64(ctx_ptr + 48, invh)
+    atomic_store64(ctx_ptr + 56, errs)
+    return 0
+end

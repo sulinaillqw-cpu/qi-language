@@ -1,0 +1,765 @@
+module qi_r3_concurrency_bench version 1
+
+# =============================================================================
+# QI V3.4.1 (R3) CROSS-PLATFORM MULTI-THREAD CONCURRENCY & RX-RECLAMATION GATE
+#   - Compiles to BOTH Windows x64 (`qi_r3_concurrency_bench.exe`) &
+#     Linux x64 (`qi_r3_concurrency_bench_linux`) from ONE Pure-Jin source!
+#   - 0% Rust, 0% Python, 0% CRT, 100% `--strict-unsafe`
+#   - Usage:
+#       qi_r3_concurrency_bench <rt_lib> <workers_lib> <v1_lybc> <v2_lybc>
+#   - Tests:
+#       1. Registry 64-Deploy RX-Leak Fix + 8T Hot-Swap/Rollback Torture
+#       2. NodeVault Multi-Core Lock-Free Scaling (1T vs 4T) + 4-Slot Eviction/Replace + vault_free Drain
+#       3. invoke_pod vs Concurrent function_free 64x Drain Storm
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import bb from "std/bytes_builder.lyi"
+
+extern "C.borrow" func q_live(lib: Int) -> CInt64 "qi_runtime_live_handle_count"
+extern "C.borrow" func q_buf_free(lib: Int, b24: CInt64) -> CVoid "qi_runtime_buffer_free"
+extern "C.borrow" func q_load_art(lib: Int, sret: CInt64, ptr: CInt64, len: CInt64, out_ph: CInt64) -> CInt64 "qi_runtime_load_artifact"
+extern "C.borrow" func q_bind_fn(lib: Int, sret: CInt64, ph: CInt64, np: CInt64, nl: CInt64, sp: CInt64, sl: CInt64, out_fh: CInt64) -> CInt64 "qi_runtime_bind_function"
+extern "C.borrow" func q_fn_free(lib: Int, fh: CInt64) -> CInt32 "qi_runtime_function_free"
+extern "C.borrow" func q_prog_free(lib: Int, ph: CInt64) -> CInt32 "qi_runtime_program_free"
+extern "C.borrow" func q_reg_create(lib: Int) -> CInt64 "qi_runtime_registry_create"
+extern "C.borrow" func q_reg_deploy(lib: Int, sret: CInt64, rh: CInt64, jp: CInt64, jl: CInt64) -> CInt64 "qi_runtime_registry_deploy"
+extern "C.borrow" func q_reg_rollback(lib: Int, sret: CInt64, rh: CInt64, tp: CInt64, tl: CInt64) -> CInt64 "qi_runtime_registry_rollback"
+extern "C.borrow" func q_reg_pod(lib: Int, rh: CInt64, tp: CInt64, tl: CInt64, fp: CInt64, fl: CInt64, ip: CInt64, il: CInt64, op: CInt64, oc: CInt64, ow: CInt64, mi: CInt64, tm: CInt64, ch: CInt64) -> CInt32 "qi_runtime_registry_invoke_pod"
+extern "C.borrow" func q_reg_free(lib: Int, rh: CInt64) -> CInt32 "qi_runtime_registry_free"
+extern "C.borrow" func q_vault_create(lib: Int, max_n: CInt64, max_b: CInt64) -> CInt64 "qi_runtime_vault_create"
+extern "C.borrow" func q_vault_reg(lib: Int, vh: CInt64, np: CInt64, nl: CInt64, fp: CInt64, fl: CInt64, ap: CInt64, al: CInt64) -> CInt32 "qi_runtime_vault_register_artifact"
+extern "C.borrow" func q_vault_pod(lib: Int, vh: CInt64, np: CInt64, nl: CInt64, ip: CInt64, il: CInt64, op: CInt64, oc: CInt64, ow: CInt64, mi: CInt64, tm: CInt64, ch: CInt64) -> CInt32 "qi_runtime_vault_invoke_pod"
+extern "C.borrow" func q_vault_metrics(lib: Int, sret: CInt64, vh: CInt64) -> CInt64 "qi_runtime_vault_metrics"
+extern "C.borrow" func q_vault_free(lib: Int, vh: CInt64) -> CInt32 "qi_runtime_vault_free"
+
+# Cross-platform OS thread context (24B buffer: [0]=os_lib, [8]=fn_spawn, [16]=fn_join, [24]=fn_close)
+unsafe func os_thr_init() -> Buffer
+    var tc: Buffer = buffer_new(32)
+    if host_target() == 1 then
+        var k32: Int = c_open("kernel32.dll")
+        store_int(tc, 0, k32)
+        store_int(tc, 8, c_symbol(k32, "CreateThread"))
+        store_int(tc, 16, c_symbol(k32, "WaitForSingleObject"))
+        store_int(tc, 24, c_symbol(k32, "CloseHandle"))
+    else
+        var libc: Int = c_open("libc.so.6")
+        var f_cr: Int = 0
+        var f_jn: Int = 0
+        if libc != 0 then
+            f_cr = c_symbol(libc, "pthread_create")
+            f_jn = c_symbol(libc, "pthread_join")
+        end
+        if f_cr == 0 then
+            var lp: Int = c_open("libpthread.so.0")
+            if lp != 0 then
+                libc = lp
+                f_cr = c_symbol(lp, "pthread_create")
+                f_jn = c_symbol(lp, "pthread_join")
+            end
+        end
+        store_int(tc, 0, libc)
+        store_int(tc, 8, f_cr)
+        store_int(tc, 16, f_jn)
+        store_int(tc, 24, 0)
+    end
+    return tc
+end
+
+unsafe func os_thr_spawn(tc: Buffer, start_fn: Int, arg_ptr: Int) -> Int
+    if host_target() == 1 then
+        var a: Buffer = buffer_new(48)
+        store_int(a, 0, 0)
+        store_int(a, 8, 0)
+        store_int(a, 16, start_fn)
+        store_int(a, 24, arg_ptr)
+        store_int(a, 32, 0)
+        store_int(a, 40, 0)
+        return c_call(load_int(tc, 8), "qqqqqqq", a)
+    end
+    var tid_box: Buffer = buffer_new(8)
+    store_int(tid_box, 0, 0)
+    var a4: Buffer = buffer_new(32)
+    store_int(a4, 0, buffer_addr(tid_box))
+    store_int(a4, 8, 0)
+    store_int(a4, 16, start_fn)
+    store_int(a4, 24, arg_ptr)
+    var rc: Int = c_call(load_int(tc, 8), "qqqqq", a4)
+    if rc != 0 then
+        return 0
+    end
+    return load_int(tid_box, 0)
+end
+
+unsafe func os_thr_join(tc: Buffer, th: Int) -> Unit
+    if th == 0 then
+        return
+    end
+    if host_target() == 1 then
+        var a2: Buffer = buffer_new(16)
+        store_int(a2, 0, th)
+        store_int(a2, 8, 4294967295)
+        var _w: Int = c_call(load_int(tc, 16), "qqq", a2)
+        var a1: Buffer = buffer_new(8)
+        store_int(a1, 0, th)
+        var _c: Int = c_call(load_int(tc, 24), "qq", a1)
+        return
+    end
+    var aj: Buffer = buffer_new(16)
+    store_int(aj, 0, th)
+    store_int(aj, 8, 0)
+    var _j: Int = c_call(load_int(tc, 16), "qqq", aj)
+end
+
+func hex_nibble(v: Int) -> Byte
+    if v < 10 then
+        return to_byte(48 + v)
+    end
+    return to_byte(97 + v - 10)
+end
+
+func read_file_bytes(path: Bytes, out_len: Buffer) -> Buffer
+    var mh: Buffer = fm.mmap_open_ro(path)
+    var fsz: Int = fm.mmap_size(mh)
+    if fsz <= 0 then
+        var _mc0: Int = fm.mmap_close(mh)
+        store_int(out_len, 0, 0)
+        return buffer_new(8)
+    end
+    var buf: Buffer = buffer_new(fsz + 8)
+    var rrc: Int = fm.mmap_read_into(mh, 0, buf, 0, fsz)
+    var _mc1: Int = fm.mmap_close(mh)
+    if rrc != 0 then
+        store_int(out_len, 0, 0)
+        return buffer_new(8)
+    end
+    store_int(out_len, 0, fsz)
+    return buf
+end
+
+func build_deploy_json(art: Buffer, art_len: Int, out_len: Buffer) -> Buffer
+    var pfx: Bytes = "{\"tenant_id\":\"t0\",\"artifact_hex\":\""
+    var sfx: Bytes = "\"}"
+    var pl: Int = byte_count(pfx)
+    var sl: Int = byte_count(sfx)
+    var total: Int = pl + art_len * 2 + sl
+    var jb: Buffer = buffer_new(total + 8)
+    var i: Int = 0
+    while i < pl do
+        buffer_set(jb, i, byte_at(pfx, i))
+        i = i + 1
+    end
+    var pos: Int = pl
+    i = 0
+    while i < art_len do
+        var b: Int = to_int(buffer_get(art, i))
+        buffer_set(jb, pos, hex_nibble(bit_shr(b, 4)))
+        buffer_set(jb, pos + 1, hex_nibble(bit_and(b, 15)))
+        pos = pos + 2
+        i = i + 1
+    end
+    i = 0
+    while i < sl do
+        buffer_set(jb, pos + i, byte_at(sfx, i))
+        i = i + 1
+    end
+    store_int(out_len, 0, total)
+    return jb
+end
+
+func fill_node_name(buf: Buffer, idx: Int) -> Int
+    buffer_set(buf, 0, to_byte(110))
+    if idx < 10 then
+        buffer_set(buf, 1, to_byte(48 + idx))
+        return 2
+    end
+    buffer_set(buf, 1, to_byte(48 + idx / 10))
+    buffer_set(buf, 2, to_byte(48 + (idx % 10)))
+    return 3
+end
+
+unsafe func parse_json_int_from_raw(ptr: Int, len: Int, key: Bytes) -> Int
+    if ptr == 0 or len <= 0 then
+        return -1
+    end
+    var kl: Int = byte_count(key)
+    var i: Int = 0
+    while i + kl + 3 < len do
+        var ok: Bool = raw_load_u8(ptr + i) == 34 and raw_load_u8(ptr + i + kl + 1) == 34 and raw_load_u8(ptr + i + kl + 2) == 58
+        if ok then
+            var j: Int = 0
+            while j < kl do
+                if raw_load_u8(ptr + i + 1 + j) != to_int(byte_at(key, j)) then
+                    ok = false
+                    break
+                end
+                j = j + 1
+            end
+        end
+        if ok then
+            var p: Int = i + kl + 3
+            var val: Int = 0
+            var any: Bool = false
+            while p < len do
+                var c: Int = raw_load_u8(ptr + p)
+                if c >= 48 and c <= 57 then
+                    val = val * 10 + (c - 48)
+                    any = true
+                    p = p + 1
+                else
+                    break
+                end
+            end
+            if any then
+                return val
+            end
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+func log_int_line(prefix: Bytes, v: Int) -> Unit
+    var b: Buffer = buffer_new(128)
+    var _i: Int = bb.init(b)
+    var _p0: Int = bb.push_bytes(b, prefix)
+    var _p1: Int = bb.push_int(b, v)
+    var _p2: Int = bb.push_bytes(b, "\n")
+    var _w: Int = write_stdout(bb.to_bytes(b))
+end
+
+func get_arg(idx: Int) -> Bytes
+    var buf: Buffer = buffer_new(4096)
+    var n: Int = arg(idx, buf)
+    if n <= 0 then
+        return ""
+    end
+    return buffer_bytes(buf, 0, n)
+end
+
+unsafe func main() -> Int
+    if argc() < 4 then
+        var _u: Int = write_stderr("USAGE: qi_r3_concurrency_bench <rt_lib> <workers_lib> <v1_lybc> <v2_lybc>\n")
+        return 2
+    end
+    var rt_path: Bytes = get_arg(0)
+    var wk_path: Bytes = get_arg(1)
+    var v1_path: Bytes = get_arg(2)
+    var v2_path: Bytes = get_arg(3)
+
+    var rt: Int = c_open(rt_path)
+    var wk: Int = c_open(wk_path)
+    if rt == 0 or wk == 0 then
+        var _e0: Int = write_stderr("FAIL: c_open rt/workers failed\n")
+        return 10
+    end
+    var fn_reg_reader: Int = c_symbol(wk, "qi_runtime_r3_reg_reader")
+    var fn_vault_hot: Int = c_symbol(wk, "qi_runtime_r3_vault_hot")
+    var fn_vault_evict: Int = c_symbol(wk, "qi_runtime_r3_vault_evict")
+    var fn_fn_race: Int = c_symbol(wk, "qi_runtime_r3_fn_race")
+    if fn_reg_reader == 0 or fn_vault_hot == 0 or fn_vault_evict == 0 or fn_fn_race == 0 then
+        var _e1: Int = write_stderr("FAIL: missing worker symbols\n")
+        return 11
+    end
+    var tc: Buffer = os_thr_init()
+    if load_int(tc, 8) == 0 or load_int(tc, 16) == 0 then
+        var _e2: Int = write_stderr("FAIL: OS thread API unavailable\n")
+        return 12
+    end
+
+    var l1b: Buffer = buffer_new(8)
+    var l2b: Buffer = buffer_new(8)
+    var art1: Buffer = read_file_bytes(v1_path, l1b)
+    var art2: Buffer = read_file_bytes(v2_path, l2b)
+    var len1: Int = load_int(l1b, 0)
+    var len2: Int = load_int(l2b, 0)
+    if len1 <= 0 or len2 <= 0 then
+        var _e3: Int = write_stderr("FAIL: read v1/v2 .lybc failed\n")
+        return 13
+    end
+    var jl1b: Buffer = buffer_new(8)
+    var jl2b: Buffer = buffer_new(8)
+    var dep1: Buffer = build_deploy_json(art1, len1, jl1b)
+    var dep2: Buffer = build_deploy_json(art2, len2, jl2b)
+    var dlen1: Int = load_int(jl1b, 0)
+    var dlen2: Int = load_int(jl2b, 0)
+
+    var sret: Buffer = buffer_new(32)
+    var tbuf: Buffer = buffer_new(8)
+    buffer_set(tbuf, 0, to_byte(116))
+    buffer_set(tbuf, 1, to_byte(48))
+    var fbuf: Buffer = buffer_new(8)
+    buffer_set(fbuf, 0, to_byte(99))
+    buffer_set(fbuf, 1, to_byte(97))
+    buffer_set(fbuf, 2, to_byte(108))
+    buffer_set(fbuf, 3, to_byte(99))
+
+    # =========================================================================
+    # TEST 1: Registry 64-Deploy RX-Leak Fix + 8-Thread Hot-Swap & Rollback Torture
+    # =========================================================================
+    var reg_h: Int = q_reg_create(rt)
+    if reg_h <= 0 then
+        var _e4: Int = write_stderr("FAIL: registry_create\n")
+        return 20
+    end
+    var _d0: Int = q_reg_deploy(rt, buffer_addr(sret), reg_h, buffer_addr(dep1), dlen1)
+    q_buf_free(rt, buffer_addr(sret))
+
+    var ctrl1: Buffer = buffer_new(256)
+    var c1_start: Int = buffer_addr(ctrl1) + 0
+    var c1_stop: Int = buffer_addr(ctrl1) + 64
+    var c1_ready: Int = buffer_addr(ctrl1) + 128
+    atomic_store64(c1_start, 0)
+    atomic_store64(c1_stop, 0)
+    atomic_store64(c1_ready, 0)
+
+    var n_reg_t: Int = 8
+    var rctx_buf: Buffer = buffer_new(n_reg_t * 128)
+    var rth: Buffer = buffer_new(n_reg_t * 8)
+    var ti: Int = 0
+    while ti < n_reg_t do
+        var cp: Int = buffer_addr(rctx_buf) + ti * 128
+        atomic_store64(cp + 0, rt)
+        atomic_store64(cp + 8, reg_h)
+        atomic_store64(cp + 16, c1_start)
+        atomic_store64(cp + 24, c1_stop)
+        atomic_store64(cp + 32, c1_ready)
+        var th: Int = os_thr_spawn(tc, fn_reg_reader, cp)
+        if th == 0 then
+            var _e5: Int = write_stderr("FAIL: spawn reg reader\n")
+            return 21
+        end
+        store_int(rth, ti * 8, th)
+        ti = ti + 1
+    end
+    while atomic_load64(c1_ready) < n_reg_t do
+        cpu_pause()
+    end
+    atomic_store64(c1_start, 1)
+
+    # Execute 64 consecutive deploys (2x OFF_REG_JIT[32]!) + 16 rollbacks under live 8T load
+    var dep_i: Int = 0
+    while dep_i < 64 do
+        if (dep_i % 2) == 0 then
+            var _da: Int = q_reg_deploy(rt, buffer_addr(sret), reg_h, buffer_addr(dep2), dlen2)
+            q_buf_free(rt, buffer_addr(sret))
+        else
+            var _db: Int = q_reg_deploy(rt, buffer_addr(sret), reg_h, buffer_addr(dep1), dlen1)
+            q_buf_free(rt, buffer_addr(sret))
+        end
+        if (dep_i % 4) == 3 then
+            var _rb: Int = q_reg_rollback(rt, buffer_addr(sret), reg_h, buffer_addr(tbuf), 2)
+            q_buf_free(rt, buffer_addr(sret))
+        end
+        sleep_ms(1)
+        dep_i = dep_i + 1
+    end
+    atomic_store64(c1_stop, 1)
+    ti = 0
+    while ti < n_reg_t do
+        os_thr_join(tc, load_int(rth, ti * 8))
+        ti = ti + 1
+    end
+
+    var reg_ops: Int = 0
+    var reg_v1: Int = 0
+    var reg_v2: Int = 0
+    var reg_errs: Int = 0
+    ti = 0
+    while ti < n_reg_t do
+        var cp2: Int = buffer_addr(rctx_buf) + ti * 128
+        reg_ops = reg_ops + atomic_load64(cp2 + 40)
+        reg_v1 = reg_v1 + atomic_load64(cp2 + 48)
+        reg_v2 = reg_v2 + atomic_load64(cp2 + 56)
+        reg_errs = reg_errs + atomic_load64(cp2 + 64)
+        ti = ti + 1
+    end
+
+    # Post-64-deploy JIT liveness probe: verify OFF_REG_JIT recycled cleanly (no permanent VM fallback!)
+    var _dfinal: Int = q_reg_deploy(rt, buffer_addr(sret), reg_h, buffer_addr(dep2), dlen2)
+    q_buf_free(rt, buffer_addr(sret))
+    var in_b: Buffer = buffer_new(16)
+    var out_b: Buffer = buffer_new(16)
+    var ow_b: Buffer = buffer_new(8)
+    store_int(in_b, 0, 100)
+    store_int(in_b, 8, 30)
+    var _pw: Int = q_reg_pod(rt, reg_h, buffer_addr(tbuf), 2, buffer_addr(fbuf), 4, buffer_addr(in_b), 16, buffer_addr(out_b), 16, buffer_addr(ow_b), 50000000, 0, 0)
+    var t_p0: Int = monotonic_ns()
+    var pi_k: Int = 0
+    var p_errs: Int = 0
+    while pi_k < 50000 do
+        var rc_p: Int = q_reg_pod(rt, reg_h, buffer_addr(tbuf), 2, buffer_addr(fbuf), 4, buffer_addr(in_b), 16, buffer_addr(out_b), 16, buffer_addr(ow_b), 50000000, 0, 0)
+        if rc_p != 0 or load_int(out_b, 0) != 230 or load_int(out_b, 8) != 170 then
+            p_errs = p_errs + 1
+            break
+        end
+        pi_k = pi_k + 1
+    end
+    var t_p1: Int = monotonic_ns()
+    var post64_ns_op: Int = (t_p1 - t_p0) / 50000
+
+    var _rf: Int = q_reg_free(rt, reg_h)
+    var live_after_t1: Int = q_live(rt)
+    if reg_errs != 0 or p_errs != 0 or reg_v1 == 0 or reg_v2 == 0 or post64_ns_op > 800 or live_after_t1 != 0 then
+        var _et1: Int = write_stderr("FAIL TEST1 Registry 64-deploy/8T hot-swap!\n")
+        log_int_line("  reg_ops=", reg_ops)
+        log_int_line("  reg_v1=", reg_v1)
+        log_int_line("  reg_v2=", reg_v2)
+        log_int_line("  reg_errs=", reg_errs)
+        log_int_line("  p_errs=", p_errs)
+        log_int_line("  post64_ns_op=", post64_ns_op)
+        log_int_line("  live_after_t1=", live_after_t1)
+        return 22
+    end
+
+    # =========================================================================
+    # TEST 2A: NodeVault Multi-Core Lock-Free Hot Scaling (1T vs 4T)
+    # =========================================================================
+    var vh1: Int = q_vault_create(rt, 16, 16777216)
+    if vh1 <= 0 then
+        var _e6: Int = write_stderr("FAIL: vault_create\n")
+        return 30
+    end
+    var nb: Buffer = buffer_new(16)
+    var ni: Int = 0
+    while ni < 4 do
+        var nlen: Int = fill_node_name(nb, ni)
+        var rreg: Int = q_vault_reg(rt, vh1, buffer_addr(nb), nlen, buffer_addr(fbuf), 4, buffer_addr(art1), len1)
+        if rreg != 0 then
+            var _e7: Int = write_stderr("FAIL: vault_reg\n")
+            return 31
+        end
+        # Warmup promote into hot resident slot
+        var _w1: Int = q_vault_pod(rt, vh1, buffer_addr(nb), nlen, buffer_addr(in_b), 16, buffer_addr(out_b), 16, buffer_addr(ow_b), 50000000, 0, 0)
+        var _w2: Int = q_vault_pod(rt, vh1, buffer_addr(nb), nlen, buffer_addr(in_b), 16, buffer_addr(out_b), 16, buffer_addr(ow_b), 50000000, 0, 0)
+        ni = ni + 1
+    end
+
+    var iters_v: Int = 200000
+    var ctrl2: Buffer = buffer_new(192)
+    var c2_start: Int = buffer_addr(ctrl2) + 0
+    var c2_ready: Int = buffer_addr(ctrl2) + 64
+    var vctx: Buffer = buffer_new(4 * 128)
+    var vth: Buffer = buffer_new(4 * 8)
+
+    # 1-Thread baseline
+    atomic_store64(c2_start, 0)
+    atomic_store64(c2_ready, 0)
+    var cp_1t: Int = buffer_addr(vctx)
+    atomic_store64(cp_1t + 0, rt)
+    atomic_store64(cp_1t + 8, vh1)
+    atomic_store64(cp_1t + 16, 0)
+    atomic_store64(cp_1t + 24, iters_v)
+    atomic_store64(cp_1t + 32, c2_start)
+    atomic_store64(cp_1t + 40, c2_ready)
+    var th_1t: Int = os_thr_spawn(tc, fn_vault_hot, cp_1t)
+    while atomic_load64(c2_ready) < 1 do
+        cpu_pause()
+    end
+    var t1_0: Int = monotonic_ns()
+    atomic_store64(c2_start, 1)
+    os_thr_join(tc, th_1t)
+    var t1_1: Int = monotonic_ns()
+    var errs_1t: Int = atomic_load64(cp_1t + 56)
+    var ns_1t: Int = t1_1 - t1_0
+    if ns_1t <= 0 then
+        ns_1t = 1
+    end
+    var rps_1t: Int = (iters_v * 1000000000) / ns_1t
+
+    # 4-Thread concurrent hot scaling (each thread pinned to distinct hot slot n0..n3 -> zero contention!)
+    atomic_store64(c2_start, 0)
+    atomic_store64(c2_ready, 0)
+    ti = 0
+    while ti < 4 do
+        var cp_4: Int = buffer_addr(vctx) + ti * 128
+        atomic_store64(cp_4 + 0, rt)
+        atomic_store64(cp_4 + 8, vh1)
+        atomic_store64(cp_4 + 16, ti)
+        atomic_store64(cp_4 + 24, iters_v)
+        atomic_store64(cp_4 + 32, c2_start)
+        atomic_store64(cp_4 + 40, c2_ready)
+        store_int(vth, ti * 8, os_thr_spawn(tc, fn_vault_hot, cp_4))
+        ti = ti + 1
+    end
+    while atomic_load64(c2_ready) < 4 do
+        cpu_pause()
+    end
+    var t4_0: Int = monotonic_ns()
+    atomic_store64(c2_start, 1)
+    ti = 0
+    while ti < 4 do
+        os_thr_join(tc, load_int(vth, ti * 8))
+        ti = ti + 1
+    end
+    var t4_1: Int = monotonic_ns()
+    var errs_4t: Int = 0
+    ti = 0
+    while ti < 4 do
+        errs_4t = errs_4t + atomic_load64(buffer_addr(vctx) + ti * 128 + 56)
+        ti = ti + 1
+    end
+    var ns_4t: Int = t4_1 - t4_0
+    if ns_4t <= 0 then
+        ns_4t = 1
+    end
+    var rps_4t: Int = (4 * iters_v * 1000000000) / ns_4t
+    var scale_x100: Int = (rps_4t * 100) / rps_1t
+
+    # Verify vault_metrics sums per-slot local_hits accurately!
+    store_int(sret, 0, 0)
+    store_int(sret, 8, 0)
+    store_int(sret, 16, 0)
+    var _vm: Int = q_vault_metrics(rt, buffer_addr(sret), vh1)
+    var m_ptr: Int = load_int(sret, 0)
+    var m_len: Int = load_int(sret, 8)
+    var metrics_hits: Int = parse_json_int_from_raw(m_ptr, m_len, "hits")
+    q_buf_free(rt, buffer_addr(sret))
+    var _vf1: Int = q_vault_free(rt, vh1)
+    var live_after_t2a: Int = q_live(rt)
+
+    # Expected hits: 4 warmup second-calls + 1T (1+200000) + 4T (4+800000) = 1,000,009
+    if errs_1t != 0 or errs_4t != 0 or metrics_hits != 1000009 or scale_x100 < 150 or live_after_t2a != 0 then
+        var _et2a: Int = write_stderr("FAIL TEST2A NodeVault multi-core scaling / metrics!\n")
+        log_int_line("  errs_1t=", errs_1t)
+        log_int_line("  errs_4t=", errs_4t)
+        log_int_line("  rps_1t=", rps_1t)
+        log_int_line("  rps_4t=", rps_4t)
+        log_int_line("  scale_x100=", scale_x100)
+        log_int_line("  metrics_hits=", metrics_hits)
+        log_int_line("  live_after_t2a=", live_after_t2a)
+        return 32
+    end
+
+    # =========================================================================
+    # TEST 2B: NodeVault 4-Slot Eviction + Concurrent Replacement + vault_free Drain
+    # =========================================================================
+    var vh2: Int = q_vault_create(rt, 4, 16777216)
+    ni = 0
+    while ni < 12 do
+        var nlen2: Int = fill_node_name(nb, ni)
+        var _rr2: Int = q_vault_reg(rt, vh2, buffer_addr(nb), nlen2, buffer_addr(fbuf), 4, buffer_addr(art1), len1)
+        ni = ni + 1
+    end
+
+    var ctrl2b: Buffer = buffer_new(256)
+    var c2b_start: Int = buffer_addr(ctrl2b) + 0
+    var c2b_stop: Int = buffer_addr(ctrl2b) + 64
+    var c2b_ready: Int = buffer_addr(ctrl2b) + 128
+    atomic_store64(c2b_start, 0)
+    atomic_store64(c2b_stop, 0)
+    atomic_store64(c2b_ready, 0)
+
+    var ectx: Buffer = buffer_new(4 * 128)
+    var eth: Buffer = buffer_new(4 * 8)
+    ti = 0
+    while ti < 4 do
+        var ep: Int = buffer_addr(ectx) + ti * 128
+        atomic_store64(ep + 0, rt)
+        atomic_store64(ep + 8, vh2)
+        atomic_store64(ep + 16, 12)
+        atomic_store64(ep + 24, ti)
+        atomic_store64(ep + 32, c2b_start)
+        atomic_store64(ep + 40, c2b_stop)
+        atomic_store64(ep + 48, c2b_ready)
+        atomic_store64(ep + 56, 0)
+        store_int(eth, ti * 8, os_thr_spawn(tc, fn_vault_evict, ep))
+        ti = ti + 1
+    end
+    while atomic_load64(c2b_ready) < 4 do
+        cpu_pause()
+    end
+    atomic_store64(c2b_start, 1)
+
+    # Concurrently replace nodes n0..n3 between v1 & v2 while 4 reader threads hammer 12 nodes across 4 hot slots!
+    var rep_i: Int = 0
+    while rep_i < 24 do
+        var target_n: Int = rep_i % 4
+        var nl_r: Int = fill_node_name(nb, target_n)
+        if ((rep_i / 4) % 2) == 0 then
+            var _rx1: Int = q_vault_reg(rt, vh2, buffer_addr(nb), nl_r, buffer_addr(fbuf), 4, buffer_addr(art2), len2)
+        else
+            var _rx2: Int = q_vault_reg(rt, vh2, buffer_addr(nb), nl_r, buffer_addr(fbuf), 4, buffer_addr(art1), len1)
+        end
+        sleep_ms(1)
+        rep_i = rep_i + 1
+    end
+    atomic_store64(c2b_stop, 1)
+    ti = 0
+    while ti < 4 do
+        os_thr_join(tc, load_int(eth, ti * 8))
+        ti = ti + 1
+    end
+
+    var ev_ops: Int = 0
+    var ev_v1: Int = 0
+    var ev_v2: Int = 0
+    var ev_errs: Int = 0
+    ti = 0
+    while ti < 4 do
+        var ep2: Int = buffer_addr(ectx) + ti * 128
+        ev_ops = ev_ops + atomic_load64(ep2 + 64)
+        ev_v1 = ev_v1 + atomic_load64(ep2 + 72)
+        ev_v2 = ev_v2 + atomic_load64(ep2 + 80)
+        ev_errs = ev_errs + atomic_load64(ep2 + 96)
+        ti = ti + 1
+    end
+    var _vf2: Int = q_vault_free(rt, vh2)
+
+    # TEST 2C: Concurrent vault_free drain safety under live readers
+    var vh3: Int = q_vault_create(rt, 4, 16777216)
+    var nl3: Int = fill_node_name(nb, 0)
+    var _rr3: Int = q_vault_reg(rt, vh3, buffer_addr(nb), nl3, buffer_addr(fbuf), 4, buffer_addr(art1), len1)
+    atomic_store64(c2b_start, 0)
+    atomic_store64(c2b_stop, 0)
+    atomic_store64(c2b_ready, 0)
+    ti = 0
+    while ti < 2 do
+        var ep3: Int = buffer_addr(ectx) + ti * 128
+        atomic_store64(ep3 + 0, rt)
+        atomic_store64(ep3 + 8, vh3)
+        atomic_store64(ep3 + 16, 1)
+        atomic_store64(ep3 + 24, ti)
+        atomic_store64(ep3 + 32, c2b_start)
+        atomic_store64(ep3 + 40, c2b_stop)
+        atomic_store64(ep3 + 48, c2b_ready)
+        atomic_store64(ep3 + 56, 1)
+        store_int(eth, ti * 8, os_thr_spawn(tc, fn_vault_evict, ep3))
+        ti = ti + 1
+    end
+    while atomic_load64(c2b_ready) < 2 do
+        cpu_pause()
+    end
+    atomic_store64(c2b_start, 1)
+    sleep_ms(3)
+    var _vf3: Int = q_vault_free(rt, vh3)
+    sleep_ms(3)
+    atomic_store64(c2b_stop, 1)
+    os_thr_join(tc, load_int(eth, 0))
+    os_thr_join(tc, load_int(eth, 8))
+    var vf_errs: Int = atomic_load64(buffer_addr(ectx) + 96) + atomic_load64(buffer_addr(ectx) + 128 + 96)
+    var vf_inv: Int = atomic_load64(buffer_addr(ectx) + 88) + atomic_load64(buffer_addr(ectx) + 128 + 88)
+    var live_after_t2b: Int = q_live(rt)
+    if ev_errs != 0 or ev_v1 == 0 or ev_v2 == 0 or vf_errs != 0 or vf_inv == 0 or live_after_t2b != 0 then
+        var _et2b: Int = write_stderr("FAIL TEST2B/2C NodeVault eviction/replace/vault_free drain!\n")
+        log_int_line("  ev_ops=", ev_ops)
+        log_int_line("  ev_v1=", ev_v1)
+        log_int_line("  ev_v2=", ev_v2)
+        log_int_line("  ev_errs=", ev_errs)
+        log_int_line("  vf_errs=", vf_errs)
+        log_int_line("  vf_inv=", vf_inv)
+        log_int_line("  live_after_t2b=", live_after_t2b)
+        return 33
+    end
+
+    # =========================================================================
+    # TEST 3: Concurrent invoke_pod vs 64x function_free Drain Storm
+    # =========================================================================
+    var out_ph: Buffer = buffer_new(8)
+    var _lp: Int = q_load_art(rt, buffer_addr(sret), buffer_addr(art1), len1, buffer_addr(out_ph))
+    q_buf_free(rt, buffer_addr(sret))
+    var ph: Int = load_int(out_ph, 0)
+    var out_fh: Buffer = buffer_new(8)
+    var _bf0: Int = q_bind_fn(rt, buffer_addr(sret), ph, buffer_addr(fbuf), 4, 0, 0, buffer_addr(out_fh))
+    q_buf_free(rt, buffer_addr(sret))
+    var cur_fh: Int = load_int(out_fh, 0)
+
+    var ctrl3: Buffer = buffer_new(256)
+    var c3_fh: Int = buffer_addr(ctrl3) + 0
+    var c3_start: Int = buffer_addr(ctrl3) + 64
+    var c3_stop: Int = buffer_addr(ctrl3) + 128
+    var c3_ready: Int = buffer_addr(ctrl3) + 192
+    atomic_store64(c3_fh, cur_fh)
+    atomic_store64(c3_start, 0)
+    atomic_store64(c3_stop, 0)
+    atomic_store64(c3_ready, 0)
+
+    var fctx: Buffer = buffer_new(4 * 128)
+    var fth: Buffer = buffer_new(4 * 8)
+    ti = 0
+    while ti < 4 do
+        var fp3: Int = buffer_addr(fctx) + ti * 128
+        atomic_store64(fp3 + 0, rt)
+        atomic_store64(fp3 + 8, c3_fh)
+        atomic_store64(fp3 + 16, c3_start)
+        atomic_store64(fp3 + 24, c3_stop)
+        atomic_store64(fp3 + 32, c3_ready)
+        store_int(fth, ti * 8, os_thr_spawn(tc, fn_fn_race, fp3))
+        ti = ti + 1
+    end
+    while atomic_load64(c3_ready) < 4 do
+        cpu_pause()
+    end
+    atomic_store64(c3_start, 1)
+
+    var fi_r: Int = 0
+    while fi_r < 64 do
+        var _bfn: Int = q_bind_fn(rt, buffer_addr(sret), ph, buffer_addr(fbuf), 4, 0, 0, buffer_addr(out_fh))
+        q_buf_free(rt, buffer_addr(sret))
+        var next_fh: Int = load_int(out_fh, 0)
+        var old_fh: Int = cur_fh
+        cur_fh = next_fh
+        atomic_store64(c3_fh, cur_fh)
+        var _ffo: Int = q_fn_free(rt, old_fh)
+        fi_r = fi_r + 1
+    end
+    atomic_store64(c3_stop, 1)
+    ti = 0
+    while ti < 4 do
+        os_thr_join(tc, load_int(fth, ti * 8))
+        ti = ti + 1
+    end
+    var _ff_last: Int = q_fn_free(rt, cur_fh)
+    var _pf_last: Int = q_prog_free(rt, ph)
+
+    var fn_ok: Int = 0
+    var fn_inv: Int = 0
+    var fn_errs: Int = 0
+    ti = 0
+    while ti < 4 do
+        var fp4: Int = buffer_addr(fctx) + ti * 128
+        fn_ok = fn_ok + atomic_load64(fp4 + 40)
+        fn_inv = fn_inv + atomic_load64(fp4 + 48)
+        fn_errs = fn_errs + atomic_load64(fp4 + 56)
+        ti = ti + 1
+    end
+    var live_final: Int = q_live(rt)
+    if fn_errs != 0 or fn_ok == 0 or live_final != 0 then
+        var _et3: Int = write_stderr("FAIL TEST3 invoke_pod vs function_free drain!\n")
+        log_int_line("  fn_ok=", fn_ok)
+        log_int_line("  fn_inv=", fn_inv)
+        log_int_line("  fn_errs=", fn_errs)
+        log_int_line("  live_final=", live_final)
+        return 40
+    end
+
+    var ob: Buffer = buffer_new(512)
+    var _bi: Int = bb.init(ob)
+    var _s0: Int = bb.push_bytes(ob, "R3_CONCURRENCY_OK reg64_ops=")
+    var _s1: Int = bb.push_int(ob, reg_ops)
+    var _s2: Int = bb.push_bytes(ob, " reg_v1=")
+    var _s3: Int = bb.push_int(ob, reg_v1)
+    var _s4: Int = bb.push_bytes(ob, " reg_v2=")
+    var _s5: Int = bb.push_int(ob, reg_v2)
+    var _s6: Int = bb.push_bytes(ob, " post64_ns=")
+    var _s7: Int = bb.push_int(ob, post64_ns_op)
+    var _s8: Int = bb.push_bytes(ob, " vault_1t_rps=")
+    var _s9: Int = bb.push_int(ob, rps_1t)
+    var _sa: Int = bb.push_bytes(ob, " vault_4t_rps=")
+    var _sb: Int = bb.push_int(ob, rps_4t)
+    var _sc: Int = bb.push_bytes(ob, " vault_scale_x100=")
+    var _sd: Int = bb.push_int(ob, scale_x100)
+    var _se: Int = bb.push_bytes(ob, " vault_hits=")
+    var _sf: Int = bb.push_int(ob, metrics_hits)
+    var _sg: Int = bb.push_bytes(ob, " evict_ops=")
+    var _sh: Int = bb.push_int(ob, ev_ops)
+    var _si: Int = bb.push_bytes(ob, " fn_race_ok=")
+    var _sj: Int = bb.push_int(ob, fn_ok)
+    var _sk: Int = bb.push_bytes(ob, " fn_race_inv=")
+    var _sl: Int = bb.push_int(ob, fn_inv)
+    var _sm: Int = bb.push_bytes(ob, " live_handles=")
+    var _sn: Int = bb.push_int(ob, live_final)
+    var _so: Int = bb.push_bytes(ob, "\n")
+    var _wo: Int = write_stdout(bb.to_bytes(ob))
+    return 0
+end

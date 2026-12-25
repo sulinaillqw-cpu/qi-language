@@ -589,6 +589,13 @@ export func strip_rust_and_python_path() -> Unit
     var _ok: Int = k32_set_env_w(k32, borrow_buffer_ptr(wname), borrow_buffer_ptr(wval))
 end
 
+export func set_env(name: Bytes, val: Bytes) -> Unit
+    var k32: Int = fm.os_lib_handle()
+    var wname: Buffer = fm.os_utf16le(name)
+    var wval: Buffer = fm.os_utf16le(val)
+    var _ok: Int = k32_set_env_w(k32, borrow_buffer_ptr(wname), borrow_buffer_ptr(wval))
+end
+
 # Query current process memory (WorkingSetSize = RSS, PrivateUsage = Private Commit)
 # via kernel32!K32GetProcessMemoryInfo (ZERO psapi.dll dependency!).
 # Stores [0]=rss_bytes, [8]=peak_rss_bytes, [16]=priv_bytes into 24B `out_bytes`.

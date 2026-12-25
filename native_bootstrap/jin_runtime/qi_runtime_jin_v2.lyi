@@ -100,6 +100,18 @@ end
 func OFF_PROG_SLAB() -> Int
     return 200000
 end
+func OFF_PROG_PINS() -> Int
+    return 143360
+end
+func OFF_FN_PINS() -> Int
+    return 147456
+end
+func OFF_VAULT_PINS() -> Int
+    return 163840
+end
+func PIN_CLOSING() -> Int
+    return 4294967296
+end
 func MAX_PROGS() -> Int
     return 64
 end
@@ -117,6 +129,162 @@ func MAX_TENANTS() -> Int
 end
 func MAX_TRANSCRIPTS() -> Int
     return 32
+end
+
+# ---- R3 Lock-Free Hardware Atomic Pin + Seqlock Reclamation Primitives ----
+unsafe func pin_addr(base_raw: Int, byte_off: Int) -> Int
+    return base_raw + 16 + byte_off
+end
+
+unsafe func pin_open(addr: Int) -> Unit
+    memory_fence()
+    atomic_store64(addr, 0)
+end
+
+unsafe func pin_try_acquire(addr: Int) -> Bool
+    var cur: Int = atomic_load64(addr)
+    while cur < PIN_CLOSING() do
+        var prev: Int = atomic_cas64(addr, cur, cur + 1)
+        if prev == cur then
+            return true
+        end
+        cur = prev
+    end
+    return false
+end
+
+unsafe func pin_release(addr: Int) -> Unit
+    var _p: Int = atomic_add64(addr, -1)
+end
+
+unsafe func pin_mark_closing(addr: Int) -> Unit
+    var cur: Int = atomic_load64(addr)
+    while cur < PIN_CLOSING() do
+        var prev: Int = atomic_cas64(addr, cur, cur + PIN_CLOSING())
+        if prev == cur then
+            return
+        end
+        cur = prev
+    end
+end
+
+unsafe func pin_wait_drained(addr: Int) -> Unit
+    while atomic_load64(addr) != PIN_CLOSING() do
+        cpu_pause()
+    end
+end
+
+unsafe func pin_prog_handle(sa: Int, st: Buffer, prog_h: Int) -> Int
+    var s: Int = unpack_slot(prog_h, MAX_PROGS())
+    if s < 0 then
+        return -1
+    end
+    var paddr: Int = pin_addr(sa, OFF_PROG_PINS() + s * 64)
+    if not pin_try_acquire(paddr) then
+        return -1
+    end
+    var po: Int = OFF_PROGS() + s * 96
+    if atomic_load64(pin_addr(sa, po + 0)) != 1 or load_int(st, po + 8) != unpack_gen(prog_h) then
+        pin_release(paddr)
+        return -1
+    end
+    return s
+end
+
+unsafe func unpin_prog_slot(sa: Int, s: Int) -> Unit
+    if s >= 0 and s < MAX_PROGS() then
+        pin_release(pin_addr(sa, OFF_PROG_PINS() + s * 64))
+    end
+end
+
+unsafe func pin_fn_handle(sa: Int, st: Buffer, fn_h: Int) -> Int
+    var s: Int = unpack_slot(fn_h, MAX_FNS())
+    if s < 0 then
+        return -1
+    end
+    var paddr: Int = pin_addr(sa, OFF_FN_PINS() + s * 64)
+    if not pin_try_acquire(paddr) then
+        return -1
+    end
+    var fo: Int = OFF_FNS() + s * 96
+    if atomic_load64(pin_addr(sa, fo + 0)) != 1 or load_int(st, fo + 8) != unpack_gen(fn_h) then
+        pin_release(paddr)
+        return -1
+    end
+    return s
+end
+
+unsafe func unpin_fn_slot(sa: Int, s: Int) -> Unit
+    if s >= 0 and s < MAX_FNS() then
+        pin_release(pin_addr(sa, OFF_FN_PINS() + s * 64))
+    end
+end
+
+unsafe func pin_vault_handle(sa: Int, st: Buffer, vault_h: Int) -> Int
+    var s: Int = unpack_slot(vault_h, MAX_VAULTS())
+    if s < 0 then
+        return -1
+    end
+    var paddr: Int = pin_addr(sa, OFF_VAULT_PINS() + s * 64)
+    if not pin_try_acquire(paddr) then
+        return -1
+    end
+    var vo: Int = OFF_VAULTS() + s * 32
+    if atomic_load64(pin_addr(sa, vo + 0)) != 1 or load_int(st, vo + 8) != unpack_gen(vault_h) then
+        pin_release(paddr)
+        return -1
+    end
+    return s
+end
+
+unsafe func unpin_vault_slot(sa: Int, s: Int) -> Unit
+    if s >= 0 and s < MAX_VAULTS() then
+        pin_release(pin_addr(sa, OFF_VAULT_PINS() + s * 64))
+    end
+end
+
+unsafe func rf_invalidate_by_reg_locked(sa: Int, st: Buffer, reg_h: Int) -> Unit
+    var rfb: Int = OFF_REG_FAST()
+    var i: Int = 0
+    while i < 64 do
+        var off: Int = rfb + i * 192
+        if load_int(st, off + 8) == reg_h then
+            var sq_addr: Int = pin_addr(sa, off + 0)
+            var s0: Int = atomic_load64(sq_addr)
+            if s0 < 2 then
+                s0 = 2
+            end
+            atomic_store64(sq_addr, s0 + 1)
+            store_int(st, off + 8, 0)
+            store_int(st, off + 56, 0)
+            store_int(st, off + 72, 0)
+            memory_fence()
+            atomic_store64(sq_addr, s0 + 2)
+        end
+        i = i + 1
+    end
+end
+
+unsafe func rf_invalidate_by_prog_locked(sa: Int, st: Buffer, prog_h: Int) -> Unit
+    var rfb: Int = OFF_REG_FAST()
+    var i: Int = 0
+    while i < 64 do
+        var off: Int = rfb + i * 192
+        if load_int(st, off + 56) == prog_h then
+            var sq_addr: Int = pin_addr(sa, off + 0)
+            var s0: Int = atomic_load64(sq_addr)
+            if s0 < 2 then
+                s0 = 2
+            end
+            atomic_store64(sq_addr, s0 + 1)
+            store_int(st, off + 8, 0)
+            store_int(st, off + 56, 0)
+            store_int(st, off + 72, 0)
+            memory_fence()
+            atomic_store64(sq_addr, s0 + 2)
+        end
+        i = i + 1
+    end
 end
 
 unsafe func ensure_state() -> Int
@@ -252,6 +420,29 @@ unsafe func ensure_state() -> Int
         store_int(st, 208, stub_rx)
         store_int(st, 216, stub_rx + 16)
     end
+    # Initialize all R3 cache-line-aligned pin tables to PIN_CLOSING (closed until published)
+    var pi_p: Int = 0
+    while pi_p < MAX_PROGS() do
+        store_int(st, OFF_PROG_PINS() + pi_p * 64, PIN_CLOSING())
+        pi_p = pi_p + 1
+    end
+    var pi_f: Int = 0
+    while pi_f < MAX_FNS() do
+        store_int(st, OFF_FN_PINS() + pi_f * 64, PIN_CLOSING())
+        pi_f = pi_f + 1
+    end
+    var pi_v: Int = 0
+    while pi_v < MAX_VAULTS() do
+        store_int(st, OFF_VAULT_PINS() + pi_v * 64, PIN_CLOSING())
+        pi_v = pi_v + 1
+    end
+    var pi_rj: Int = 0
+    while pi_rj < 32 do
+        store_int(st, OFF_REG_JIT() + pi_rj * 128 + 64, PIN_CLOSING())
+        store_int(st, OFF_REG_JIT() + pi_rj * 128 + 80, 0)
+        pi_rj = pi_rj + 1
+    end
+    memory_fence()
     var prev_st: Int = raw_global_cas(qmeta.slot_os_state(), 0, raw)
     if prev_st != 0 then
         if stub_rx != 0 then
@@ -1211,7 +1402,6 @@ unsafe func persist_program_locked_core(state_addr: Int, art_buf: Buffer, art_le
     var gen: Int = load_int(st, 80)
     store_int(st, 80, gen + 1)
     var po: Int = OFF_PROGS() + slot * 96
-    store_int(st, po + 0, 1)
     store_int(st, po + 8, gen)
     store_int(st, po + 16, os_p)
     store_int(st, po + 24, os_tag)
@@ -1223,6 +1413,8 @@ unsafe func persist_program_locked_core(state_addr: Int, art_buf: Buffer, art_le
     store_int(st, po + 72, timeout_cap)
     store_int(st, po + 80, ver_seq)
     store_int(st, 88, load_int(st, 88) + 1)
+    atomic_store64(pin_addr(state_addr, po + 0), 1)
+    pin_open(pin_addr(state_addr, OFF_PROG_PINS() + slot * 64))
     return pack_handle(slot, gen)
 end
 
@@ -2019,6 +2211,8 @@ export unsafe func qi_runtime_program_free(prog_h: Int) -> Int
     if sa == 0 then
         return 1
     end
+    var det_buf: Buffer = buffer_new(32 * 48)
+    var det_cnt: Int = 0
     state_lock(sa)
     var st: Buffer = raw_buffer_view(sa)
     var po: Int = lookup_prog_off(st, prog_h)
@@ -2026,23 +2220,80 @@ export unsafe func qi_runtime_program_free(prog_h: Int) -> Int
         state_unlock(sa)
         return 1
     end
+    var pslot: Int = unpack_slot(prog_h, MAX_PROGS())
     var os_p: Int = load_int(st, po + 16)
     var os_b: Int = load_int(st, po + 24)
-    store_int(st, po + 0, 0)
-    store_int(st, po + 16, 0)
+    # Mark program draining & close reader pin BEFORE unlocking so no new readers enter
+    atomic_store64(pin_addr(sa, po + 0), 2)
+    pin_mark_closing(pin_addr(sa, OFF_PROG_PINS() + pslot * 64))
     store_int(st, 88, load_int(st, 88) - 1)
+    # Invalidate OFF_REG_FAST entries pointing to prog_h & detach matching OFF_REG_JIT RX pages for reclamation!
+    rf_invalidate_by_prog_locked(sa, st, prog_h)
+    var rj_base: Int = OFF_REG_JIT()
+    var rji: Int = 0
+    while rji < 32 do
+        var rjo: Int = rj_base + rji * 128
+        if load_int(st, rjo + 80) == 1 and load_int(st, rjo + 0) == prog_h then
+            atomic_store64(pin_addr(sa, rjo + 80), 2)
+            pin_mark_closing(pin_addr(sa, rjo + 64))
+            var doff: Int = det_cnt * 48
+            store_int(det_buf, doff + 0, rji)
+            store_int(det_buf, doff + 8, load_int(st, rjo + 16))
+            store_int(det_buf, doff + 16, load_int(st, rjo + 40))
+            store_int(det_buf, doff + 24, load_int(st, rjo + 48))
+            store_int(det_buf, doff + 32, load_int(st, rjo + 56))
+            store_int(det_buf, doff + 40, load_int(st, rjo + 72))
+            det_cnt = det_cnt + 1
+        end
+        rji = rji + 1
+    end
+    state_unlock(sa)
+
+    # Drain all in-flight readers OUTSIDE state_lock (zero deadlock, zero blocking other handles!)
+    pin_wait_drained(pin_addr(sa, OFF_PROG_PINS() + pslot * 64))
+    var di: Int = 0
+    while di < det_cnt do
+        var doff2: Int = di * 48
+        var d_rji: Int = load_int(det_buf, doff2 + 0)
+        var d_rx: Int = load_int(det_buf, doff2 + 8)
+        pin_wait_drained(pin_addr(sa, rj_base + d_rji * 128 + 64))
+        if d_rx > 0 then
+            var jh_d: Buffer = buffer_new(88)
+            store_int(jh_d, 0, 0)
+            store_int(jh_d, 8, d_rx)
+            store_int(jh_d, 16, load_int(det_buf, doff2 + 16))
+            store_int(jh_d, 48, load_int(det_buf, doff2 + 24))
+            store_int(jh_d, 56, load_int(det_buf, doff2 + 32))
+            store_int(jh_d, 64, load_int(det_buf, doff2 + 40))
+            store_int(jh_d, 80, 0)
+            jit.jit_free(jh_d)
+        end
+        di = di + 1
+    end
+    if os_b >= 0 and os_p != 0 then
+        var _f: Int = fm.os_free_pages(os_p, os_b)
+    end
+
+    # Return drained slots & slab slot back to free pools
+    state_lock(sa)
     if os_b < 0 then
         var sidx: Int = -1 - os_b
         if sidx >= 0 and sidx < 4 then
             store_int(st, OFF_PROG_SLAB() + 16 + sidx * 8, 0)
         end
-        state_unlock(sa)
-        return 0
+    end
+    store_int(st, po + 16, 0)
+    atomic_store64(pin_addr(sa, po + 0), 0)
+    var di2: Int = 0
+    while di2 < det_cnt do
+        var d_rji2: Int = load_int(det_buf, di2 * 48)
+        var rjo2: Int = rj_base + d_rji2 * 128
+        store_int(st, rjo2 + 0, 0)
+        store_int(st, rjo2 + 16, 0)
+        atomic_store64(pin_addr(sa, rjo2 + 80), 0)
+        di2 = di2 + 1
     end
     state_unlock(sa)
-    if os_p != 0 then
-        var _f: Int = fm.os_free_pages(os_p, os_b)
-    end
     return 0
 end
 
@@ -2128,7 +2379,6 @@ export unsafe func qi_runtime_bind_function(
     var gen: Int = load_int(st, 80)
     store_int(st, 80, gen + 1)
     var fo: Int = OFF_FNS() + slot * 96
-    store_int(st, fo + 0, 1)
     store_int(st, fo + 8, gen)
     store_int(st, fo + 16, prog_h)
     store_int(st, fo + 24, fn_id)
@@ -2141,6 +2391,8 @@ export unsafe func qi_runtime_bind_function(
     store_int(st, fo + 80, jit_cctx)
     store_int(st, fo + 88, is_view_jit)
     store_int(st, 96, load_int(st, 96) + 1)
+    atomic_store64(pin_addr(sa, fo + 0), 1)
+    pin_open(pin_addr(sa, OFF_FN_PINS() + slot * 64))
     state_unlock(sa)
 
     var fh: Int = pack_handle(slot, gen)
@@ -2166,6 +2418,7 @@ export unsafe func qi_runtime_function_free(fn_h: Int) -> Int
         state_unlock(sa)
         return 1
     end
+    var fslot: Int = unpack_slot(fn_h, MAX_FNS())
     var jh: Buffer = buffer_new(88)
     store_int(jh, 0, 0)
     store_int(jh, 8, load_int(st, fo + 48))
@@ -2174,13 +2427,19 @@ export unsafe func qi_runtime_function_free(fn_h: Int) -> Int
     store_int(jh, 56, load_int(st, fo + 72))
     store_int(jh, 64, load_int(st, fo + 80))
     store_int(jh, 80, 0)
-    store_int(st, fo + 0, 0)
-    store_int(st, fo + 48, 0)
+    atomic_store64(pin_addr(sa, fo + 0), 2)
+    pin_mark_closing(pin_addr(sa, OFF_FN_PINS() + fslot * 64))
     store_int(st, 96, load_int(st, 96) - 1)
     state_unlock(sa)
+    # Drain in-flight function readers OUTSIDE state_lock before freeing W^X RX pages!
+    pin_wait_drained(pin_addr(sa, OFF_FN_PINS() + fslot * 64))
     if load_int(jh, 8) != 0 then
         jit.jit_free(jh)
     end
+    state_lock(sa)
+    store_int(st, fo + 48, 0)
+    atomic_store64(pin_addr(sa, fo + 0), 0)
+    state_unlock(sa)
     return 0
 end
 
@@ -2217,24 +2476,35 @@ export unsafe func qi_runtime_invoke_pod(
         return 1
     end
     var st: Buffer = raw_buffer_view(sa)
-    var fo: Int = lookup_fn_off(st, fn_h)
-    if fo < 0 then
+    # Deadlock-free invariant: resolve TLS pool BEFORE acquiring any reader pin!
+    var tslot: Int = get_tls_slot(sa, st)
+    var tls_buf: Buffer = get_jit_tls_buf(sa, st, tslot)
+    var fslot: Int = pin_fn_handle(sa, st, fn_h)
+    if fslot < 0 then
         return 1
     end
+    var fo: Int = OFF_FNS() + fslot * 96
     var ib: Int = load_int(st, fo + 32)
     var ob: Int = load_int(st, fo + 40)
     if load_int(st, fo + 88) != 0 or ib < 0 or ob < 0 or in_len != ib or out_cap < ob then
+        unpin_fn_slot(sa, fslot)
         return 2
     end
-    var po: Int = lookup_prog_off(st, load_int(st, fo + 16))
-    if po < 0 then
+    var pslot: Int = pin_prog_handle(sa, st, load_int(st, fo + 16))
+    if pslot < 0 then
+        unpin_fn_slot(sa, fslot)
         return 1
     end
+    var po: Int = OFF_PROGS() + pslot * 96
     var cptr: Int = resolve_cancel_ptr(sa, st, cancel_h)
     if cptr < 0 then
+        unpin_prog_slot(sa, pslot)
+        unpin_fn_slot(sa, fslot)
         return 1
     end
     if cptr != 0 and raw_load_u8(cptr) != 0 then
+        unpin_prog_slot(sa, pslot)
+        unpin_fn_slot(sa, fslot)
         return 5
     end
     var eff_insts: Int = qc.qicart_clamp_instructions(max_instructions, load_int(st, po + 64))
@@ -2243,10 +2513,11 @@ export unsafe func qi_runtime_invoke_pod(
     end
     var rx_ptr: Int = load_int(st, fo + 48)
     if rx_ptr != 0 then
-        # Ultra-fast LOCK-FREE ZERO-MEMSET W^X Frame JIT + direct epilogue `*out_len_written = ob` (0 RtlMoveMemory!)
-        var tslot: Int = get_tls_slot(sa, st)
-        var tls_buf: Buffer = get_jit_tls_buf(sa, st, tslot)
-        return jit.jit_exec_raw_reentrant_out(rx_ptr, ib, ob, 1, in_ptr, out_ptr, out_len_written, eff_insts, cptr, tls_buf)
+        # Ultra-fast LOCK-FREE PINNED ZERO-MEMSET W^X Frame JIT + direct epilogue `*out_len_written = ob`
+        var jrc: Int = jit.jit_exec_raw_reentrant_out(rx_ptr, ib, ob, 1, in_ptr, out_ptr, out_len_written, eff_insts, cptr, tls_buf)
+        unpin_prog_slot(sa, pslot)
+        unpin_fn_slot(sa, fslot)
+        return jrc
     end
     # Fallback to pure-Jin VM POD kernel in thread-private TLS Warm Arena
     var prog: Buffer = raw_buffer_view(load_int(st, po + 16))
@@ -2271,6 +2542,8 @@ export unsafe func qi_runtime_invoke_pod(
         end
         write_u64_raw(out_len_written, wl)
     end
+    unpin_prog_slot(sa, pslot)
+    unpin_fn_slot(sa, fslot)
     return vrc
 end
 
@@ -2291,24 +2564,34 @@ export unsafe func qi_runtime_invoke_frame_batch(
         return 1
     end
     var st: Buffer = raw_buffer_view(sa)
-    var fo: Int = lookup_fn_off(st, fn_h)
-    if fo < 0 then
+    var tslot_b: Int = get_tls_slot(sa, st)
+    var tls_buf: Buffer = get_jit_tls_buf(sa, st, tslot_b)
+    var fslot: Int = pin_fn_handle(sa, st, fn_h)
+    if fslot < 0 then
         return 1
     end
+    var fo: Int = OFF_FNS() + fslot * 96
     var ib: Int = load_int(st, fo + 32)
     var ob: Int = load_int(st, fo + 40)
     if load_int(st, fo + 88) != 0 or ib < 0 or ob < 0 or in_len < count * ib or out_cap < count * ob then
+        unpin_fn_slot(sa, fslot)
         return 2
     end
-    var po: Int = lookup_prog_off(st, load_int(st, fo + 16))
-    if po < 0 then
+    var pslot: Int = pin_prog_handle(sa, st, load_int(st, fo + 16))
+    if pslot < 0 then
+        unpin_fn_slot(sa, fslot)
         return 1
     end
+    var po: Int = OFF_PROGS() + pslot * 96
     var cptr: Int = resolve_cancel_ptr(sa, st, cancel_h)
     if cptr < 0 then
+        unpin_prog_slot(sa, pslot)
+        unpin_fn_slot(sa, fslot)
         return 1
     end
     if cptr != 0 and raw_load_u8(cptr) != 0 then
+        unpin_prog_slot(sa, pslot)
+        unpin_fn_slot(sa, fslot)
         return 5
     end
     var eff_insts: Int = qc.qicart_clamp_instructions(max_instructions, load_int(st, po + 64))
@@ -2317,9 +2600,9 @@ export unsafe func qi_runtime_invoke_frame_batch(
     end
     var rx_ptr: Int = load_int(st, fo + 48)
     if rx_ptr != 0 then
-        var tslot_b: Int = get_tls_slot(sa, st)
-        var tls_buf: Buffer = get_jit_tls_buf(sa, st, tslot_b)
         var rc: Int = jit.jit_exec_raw_reentrant(rx_ptr, ib, ob, count, in_ptr, out_ptr, eff_insts, cptr, tls_buf)
+        unpin_prog_slot(sa, pslot)
+        unpin_fn_slot(sa, fslot)
         if rc == 0 then
             write_u64_raw(out_frames_ptr, count)
             write_u64_raw(out_bytes_ptr, count * ob)
@@ -2337,6 +2620,8 @@ export unsafe func qi_runtime_invoke_frame_batch(
     var i: Int = 0
     while i < count do
         if cptr != 0 and raw_load_u8(cptr) != 0 then
+            unpin_prog_slot(sa, pslot)
+            unpin_fn_slot(sa, fslot)
             write_u64_raw(out_frames_ptr, i)
             write_u64_raw(out_bytes_ptr, i * ob)
             return 5
@@ -2346,6 +2631,8 @@ export unsafe func qi_runtime_invoke_frame_batch(
         end
         var rc_i: Int = kv.lybc_exec_pod(prog, ws, fn_id, in_b, 0, ib, out_b, 0, ob, wb, eff_insts, dl, cbox)
         if rc_i != 0 then
+            unpin_prog_slot(sa, pslot)
+            unpin_fn_slot(sa, fslot)
             write_u64_raw(out_frames_ptr, i)
             write_u64_raw(out_bytes_ptr, i * ob)
             return rc_i
@@ -2355,6 +2642,8 @@ export unsafe func qi_runtime_invoke_frame_batch(
         end
         i = i + 1
     end
+    unpin_prog_slot(sa, pslot)
+    unpin_fn_slot(sa, fslot)
     write_u64_raw(out_frames_ptr, count)
     write_u64_raw(out_bytes_ptr, count * ob)
     return 0
@@ -2377,10 +2666,8 @@ export unsafe func qi_runtime_invoke_view(
         return 1
     end
     var st: Buffer = raw_buffer_view(sa)
-    var fo: Int = lookup_fn_off(st, fn_h)
-    if fo < 0 then
-        return 1
-    end
+    var tslot_v: Int = get_tls_slot(sa, st)
+    var tls_buf: Buffer = get_jit_tls_buf(sa, st, tslot_v)
     if views_len < 0 or views_len > 64 or (views_len > 0 and views_ptr == 0) then
         return 2
     end
@@ -2390,15 +2677,26 @@ export unsafe func qi_runtime_invoke_view(
     if out_cap < 0 or out_cap > 65536 or (out_cap > 0 and out_ptr == 0) then
         return 2
     end
-    var po: Int = lookup_prog_off(st, load_int(st, fo + 16))
-    if po < 0 then
+    var fslot: Int = pin_fn_handle(sa, st, fn_h)
+    if fslot < 0 then
         return 1
     end
+    var fo: Int = OFF_FNS() + fslot * 96
+    var pslot: Int = pin_prog_handle(sa, st, load_int(st, fo + 16))
+    if pslot < 0 then
+        unpin_fn_slot(sa, fslot)
+        return 1
+    end
+    var po: Int = OFF_PROGS() + pslot * 96
     var cptr: Int = resolve_cancel_ptr(sa, st, cancel_h)
     if cptr < 0 then
+        unpin_prog_slot(sa, pslot)
+        unpin_fn_slot(sa, fslot)
         return 1
     end
     if cptr != 0 and raw_load_u8(cptr) != 0 then
+        unpin_prog_slot(sa, pslot)
+        unpin_fn_slot(sa, fslot)
         return 5
     end
     var vlim: Int = max_view_bytes
@@ -2413,11 +2711,12 @@ export unsafe func qi_runtime_invoke_view(
     var ob: Int = load_int(st, fo + 40)
     var rx_ptr: Int = load_int(st, fo + 48)
     if rx_ptr != 0 and ob >= 0 and out_cap >= ob then
-        var tslot_v: Int = get_tls_slot(sa, st)
-        var tls_buf: Buffer = get_jit_tls_buf(sa, st, tslot_v)
         # FAST PATH: single BytesView/String parameter (hardware x86-64 JIT enforces `len <= vlim` and `len==0 || ptr!=0` -> rc=3!)
         if pod_in_len == 0 and views_len == 1 and ib == 16 then
-            return jit.jit_exec_raw_reentrant_view(rx_ptr, 16, ob, 1, views_ptr, out_ptr, out_len_written, eff_insts, cptr, vlim, tls_buf)
+            var vrc_fast: Int = jit.jit_exec_raw_reentrant_view(rx_ptr, 16, ob, 1, views_ptr, out_ptr, out_len_written, eff_insts, cptr, vlim, tls_buf)
+            unpin_prog_slot(sa, pslot)
+            unpin_fn_slot(sa, fslot)
+            return vrc_fast
         end
         # Validate every QiBytesView `{ptr: i64, len: i64}` before packing multi-arg frame
         var vi_m: Int = 0
@@ -2425,9 +2724,13 @@ export unsafe func qi_runtime_invoke_view(
             var vp_m: Int = read_u64_raw(views_ptr + vi_m * 16)
             var vl_m: Int = read_u64_raw(views_ptr + vi_m * 16 + 8)
             if vl_m < 0 or (vl_m > 0 and vp_m == 0) then
+                unpin_prog_slot(sa, pslot)
+                unpin_fn_slot(sa, fslot)
                 return 3
             end
             if vl_m > vlim then
+                unpin_prog_slot(sa, pslot)
+                unpin_fn_slot(sa, fslot)
                 return 4
             end
             vi_m = vi_m + 1
@@ -2437,6 +2740,8 @@ export unsafe func qi_runtime_invoke_view(
         var fn_id: Int = load_int(st, fo + 24)
         var sig0: Buffer = buffer_new(48)
         if kv.lybc_fn_sig_info(prog, fn_id, sig0) != 0 then
+            unpin_prog_slot(sa, pslot)
+            unpin_fn_slot(sa, fslot)
             return 2
         end
         var p_start: Int = load_int(sig0, 0)
@@ -2453,6 +2758,8 @@ export unsafe func qi_runtime_invoke_view(
             var ptid: Int = load_int(pinfo, 8)
             if ptag == 10 or ptag == 1 then
                 if v_pos >= views_len then
+                    unpin_prog_slot(sa, pslot)
+                    unpin_fn_slot(sa, fslot)
                     return 2
                 end
                 var rem8: Int = fpos % 8
@@ -2460,6 +2767,8 @@ export unsafe func qi_runtime_invoke_view(
                     fpos = fpos + (8 - rem8)
                 end
                 if fpos + 16 > ib then
+                    unpin_prog_slot(sa, pslot)
+                    unpin_fn_slot(sa, fslot)
                     return 2
                 end
                 store_int(frame_in, fpos, read_u64_raw(views_ptr + v_pos * 16))
@@ -2492,6 +2801,8 @@ export unsafe func qi_runtime_invoke_view(
                     end
                 end
                 if pod_pos + psz > pod_in_len or fpos + psz > ib then
+                    unpin_prog_slot(sa, pslot)
+                    unpin_fn_slot(sa, fslot)
                     return 2
                 end
                 if psz > 0 then
@@ -2503,18 +2814,27 @@ export unsafe func qi_runtime_invoke_view(
             pi = pi + 1
         end
         if pod_pos != pod_in_len or v_pos != views_len then
+            unpin_prog_slot(sa, pslot)
+            unpin_fn_slot(sa, fslot)
             return 2
         end
-        return jit.jit_exec_raw_reentrant_out(rx_ptr, ib, ob, 1, c_buffer_address(frame_in), out_ptr, out_len_written, eff_insts, cptr, tls_buf)
+        var vrc_gen: Int = jit.jit_exec_raw_reentrant_out(rx_ptr, ib, ob, 1, c_buffer_address(frame_in), out_ptr, out_len_written, eff_insts, cptr, tls_buf)
+        unpin_prog_slot(sa, pslot)
+        unpin_fn_slot(sa, fslot)
+        return vrc_gen
     end
     # Full `.lybc v17` VM fallback for 1-view functions using strings/lists/regex
     if pod_in_len == 0 and views_len == 1 then
         var vp0: Int = read_u64_raw(views_ptr)
         var vl0: Int = read_u64_raw(views_ptr + 8)
         if vl0 < 0 or (vl0 > 0 and vp0 == 0) then
+            unpin_prog_slot(sa, pslot)
+            unpin_fn_slot(sa, fslot)
             return 3
         end
         if vl0 > vlim then
+            unpin_prog_slot(sa, pslot)
+            unpin_fn_slot(sa, fslot)
             return 4
         end
         var vbuf: Buffer = buffer_new(vl0 + 1)
@@ -2527,6 +2847,8 @@ export unsafe func qi_runtime_invoke_view(
         var cbox_f: Buffer = buffer_new(1)
         var dl_f: Int = compute_deadline_ms(timeout_ms, load_int(st, po + 72))
         var vrc_f: Int = kv.lybc_exec_str_view(prog_f, vm_f, fn_id_f, vbuf, 0, vl0, eff_insts, dl_f, cbox_f)
+        unpin_prog_slot(sa, pslot)
+        unpin_fn_slot(sa, fslot)
         if vrc_f != 0 then
             return vrc_f
         end
@@ -2550,6 +2872,8 @@ export unsafe func qi_runtime_invoke_view(
         end
         return 2
     end
+    unpin_prog_slot(sa, pslot)
+    unpin_fn_slot(sa, fslot)
     return 2
 end
 
@@ -2800,15 +3124,16 @@ end
 
 # ---- LOCK-FREE HOT PATH: Full `QI_BIN_ABI_V1` Invocation ----
 
-unsafe func exec_bin_on_prog(
-    sret: Int, state_addr: Int, st: Buffer, po: Int, fn_id: Int,
+# Caller holds `prog_pin[pslot]`; this helper releases `prog_pin[pslot]` BEFORE `write_qibuf_buf_fast` (deadlock-free!)
+unsafe func exec_bin_on_prog_pinned(
+    sret: Int, state_addr: Int, st: Buffer, tslot: Int, pslot: Int, po: Int, fn_id: Int,
     req_ptr: Int, req_len: Int, max_insts: Int, timeout_ms: Int, cancel_h: Int
 ) -> Int
-    var tslot: Int = get_tls_slot(state_addr, st)
     var out_b: Buffer = get_bin_out_buf(state_addr, st, tslot)
     var wb: Buffer = buffer_new(8)
     var cptr: Int = resolve_cancel_ptr(state_addr, st, cancel_h)
     if cptr < 0 then
+        unpin_prog_slot(state_addr, pslot)
         var _e: Int = bw.encode_bin_error_response(1, "INVALID_HANDLE", "invalid cancel handle", out_b, 0, 131072, wb)
         return write_qibuf_buf_fast(state_addr, st, tslot, sret, out_b, load_int(wb, 0))
     end
@@ -2840,6 +3165,7 @@ unsafe func exec_bin_on_prog(
         var dmsg: Bytes = diagnose_bin_mismatch(prog, fn_id, req_b, req_len)
         var _ed: Int = bw.encode_bin_error_response(2, "QI4102_ARG_TYPE_MISMATCH", dmsg, out_b, 0, 131072, wb)
     end
+    unpin_prog_slot(state_addr, pslot)
     return write_qibuf_buf_fast(state_addr, st, tslot, sret, out_b, load_int(wb, 0))
 end
 
@@ -2857,21 +3183,26 @@ export unsafe func qi_runtime_invoke_bin(
         return write_qibuf_buf(sret, eb, load_int(wb, 0))
     end
     var st: Buffer = raw_buffer_view(sa)
-    var fo: Int = lookup_fn_off(st, fn_h)
-    if fo < 0 then
+    var tslot: Int = get_tls_slot(sa, st)
+    var fslot: Int = pin_fn_handle(sa, st, fn_h)
+    if fslot < 0 then
         var eb2: Buffer = buffer_new(128)
         var wb2: Buffer = buffer_new(8)
         var _e2: Int = bw.encode_bin_error_response(1, "INVALID_HANDLE", "invalid fn handle", eb2, 0, 128, wb2)
         return write_qibuf_buf(sret, eb2, load_int(wb2, 0))
     end
-    var po: Int = lookup_prog_off(st, load_int(st, fo + 16))
-    if po < 0 then
+    var fo: Int = OFF_FNS() + fslot * 96
+    var prog_h: Int = load_int(st, fo + 16)
+    var fn_id: Int = load_int(st, fo + 24)
+    var pslot: Int = pin_prog_handle(sa, st, prog_h)
+    unpin_fn_slot(sa, fslot)
+    if pslot < 0 then
         var eb3: Buffer = buffer_new(128)
         var wb3: Buffer = buffer_new(8)
         var _e3: Int = bw.encode_bin_error_response(1, "INVALID_HANDLE", "program freed", eb3, 0, 128, wb3)
         return write_qibuf_buf(sret, eb3, load_int(wb3, 0))
     end
-    return exec_bin_on_prog(sret, sa, st, po, load_int(st, fo + 24), req_ptr, req_len, max_instructions, timeout_ms, cancel_h)
+    return exec_bin_on_prog_pinned(sret, sa, st, tslot, pslot, OFF_PROGS() + pslot * 96, fn_id, req_ptr, req_len, max_instructions, timeout_ms, cancel_h)
 end
 
 # ---- Cooperative Cancellation Tokens ----
@@ -3110,7 +3441,7 @@ export unsafe func qi_runtime_registry_deploy(sret: Int, reg_h: Int, req_ptr: In
         var old_prev: Int = load_int(st, toff + 72)
         var old_act: Int = load_int(st, toff + 64)
         store_int(st, toff + 72, old_act)
-        store_int(st, toff + 64, sh)
+        atomic_store64(pin_addr(sa, toff + 64), sh)
         store_int(st, toff + 80, 0)
         store_int(st, toff + 88, 0)
         state_unlock(sa)
@@ -3166,7 +3497,7 @@ export unsafe func qi_runtime_registry_deploy(sret: Int, reg_h: Int, req_ptr: In
     else
         free_old = load_int(st, toff + 72)
         store_int(st, toff + 72, load_int(st, toff + 64))
-        store_int(st, toff + 64, new_ph)
+        atomic_store64(pin_addr(sa, toff + 64), new_ph)
     end
     state_unlock(sa)
     if free_old > 0 and free_old != new_ph then
@@ -3239,8 +3570,8 @@ export unsafe func qi_runtime_registry_rollback(sret: Int, reg_h: Int, tenant_pt
         state_unlock(sa)
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"no previous version\"}")
     end
-    store_int(st, toff + 64, prev)
     store_int(st, toff + 72, cur)
+    atomic_store64(pin_addr(sa, toff + 64), prev)
     state_unlock(sa)
     return write_qibuf_bytes(sret, concat3("{\"ok\":true,\"active_program_handle\":", int_bytes(prev), "}"))
 end
@@ -3280,12 +3611,15 @@ export unsafe func qi_runtime_registry_invoke_pod(
         return 1
     end
     var st: Buffer = raw_buffer_view(sa)
-    var ridx: Int = lookup_reg_idx(st, reg_h)
-    if ridx < 0 then
+    # Deadlock-free invariant: resolve per-thread TLS JIT scratch BEFORE acquiring any pin!
+    var tslot_f: Int = get_tls_slot(sa, st)
+    var tls_buf_f: Buffer = get_jit_tls_buf(sa, st, tslot_f)
+    var ridx0: Int = lookup_reg_idx(st, reg_h)
+    if ridx0 < 0 then
         return 1
     end
 
-    # ---- LOCK-FREE 64-SLOT FNV-1a DIRECT-HIT FAST PATH (0 string copy, 0 lybc_find_function, 0 RtlMoveMemory!) ----
+    # ---- R3 LOCK-FREE 64-SLOT SEQLOCK + ATOMIC-PIN DIRECT-HIT FAST PATH (0 lock, 0 heap alloc, 0 UAF!) ----
     var thash: Int = 0
     var fhash: Int = 0
     var can_fast: Bool = tenant_ptr != 0 and fn_ptr != 0 and tenant_len > 0 and tenant_len <= 48 and fn_len > 0 and fn_len <= 48 and timeout_ms <= 0
@@ -3297,33 +3631,55 @@ export unsafe func qi_runtime_registry_invoke_pod(
         var rfp: Int = 0
         while rfp < 4 do
             var rf_off: Int = rf_base + bit_and(rf_h + rfp, 63) * 192
-            var rf_st: Int = load_int(st, rf_off + 0)
-            if rf_st == 0 then
+            var sq_addr: Int = pin_addr(sa, rf_off + 0)
+            var seq1: Int = atomic_load64(sq_addr)
+            if seq1 == 0 then
                 break
             end
-            if rf_st == 1 and load_int(st, rf_off + 8) == reg_h and load_int(st, rf_off + 16) == thash and load_int(st, rf_off + 24) == fhash and load_int(st, rf_off + 32) == tenant_len and load_int(st, rf_off + 40) == fn_len then
-                var f_toff: Int = load_int(st, rf_off + 48)
-                var f_act: Int = load_int(st, rf_off + 56)
-                # Live RCU coherence guard: instantly detects deploy/rollback/shadow/timeout/free!
-                if load_int(st, f_toff + 0) == 1 and load_int(st, f_toff + 64) == f_act and (load_int(st, f_toff + 80) <= 0 or load_int(st, f_toff + 88) == 0) then
+            if seq1 >= 2 and bit_and(seq1, 1) == 0 then
+                var e_regh: Int = load_int(st, rf_off + 8)
+                var e_th: Int = load_int(st, rf_off + 16)
+                var e_fh: Int = load_int(st, rf_off + 24)
+                var e_tl: Int = load_int(st, rf_off + 32)
+                var e_fl: Int = load_int(st, rf_off + 40)
+                if e_regh == reg_h and e_th == thash and e_fh == fhash and e_tl == tenant_len and e_fl == fn_len then
+                    var f_toff: Int = load_int(st, rf_off + 48)
+                    var f_act: Int = load_int(st, rf_off + 56)
                     var f_po: Int = load_int(st, rf_off + 64)
-                    if load_int(st, f_po + 0) == 1 and load_int(st, f_po + 8) == unpack_gen(f_act) and load_int(st, f_po + 72) <= 0 and raw_eq_buf(tenant_ptr, tenant_len, st, rf_off + 96) and raw_eq_buf(fn_ptr, fn_len, st, rf_off + 144) then
-                        var f_rx: Int = load_int(st, rf_off + 72)
-                        var f_ib: Int = load_int(st, rf_off + 80)
-                        var f_ob: Int = load_int(st, rf_off + 88)
-                        if f_rx > 0 and in_len == f_ib and out_cap >= f_ob then
-                            var cptr_f: Int = resolve_cancel_ptr(sa, st, cancel_h)
-                            if cptr_f < 0 then
-                                return 1
+                    var f_rx: Int = load_int(st, rf_off + 72)
+                    var f_ibob: Int = load_int(st, rf_off + 80)
+                    var f_rji: Int = load_int(st, rf_off + 88)
+                    var names_ok: Bool = raw_eq_buf(tenant_ptr, tenant_len, st, rf_off + 96) and raw_eq_buf(fn_ptr, fn_len, st, rf_off + 144)
+                    memory_fence()
+                    var seq2: Int = atomic_load64(sq_addr)
+                    if seq2 == seq1 and names_ok and f_rx > 0 and f_rji >= 0 and f_rji < 32 then
+                        # Live RCU coherence check before pinning OFF_REG_JIT[f_rji]
+                        if atomic_load64(pin_addr(sa, f_toff + 0)) == 1 and atomic_load64(pin_addr(sa, f_toff + 64)) == f_act and (load_int(st, f_toff + 80) <= 0 or load_int(st, f_toff + 88) == 0) then
+                            var rj_off_f: Int = OFF_REG_JIT() + f_rji * 128
+                            var rj_paddr_f: Int = pin_addr(sa, rj_off_f + 64)
+                            if pin_try_acquire(rj_paddr_f) then
+                                # Re-verify OFF_REG_JIT + Program + Tenant identity AFTER pinning (zero UAF / ABA!)
+                                if atomic_load64(pin_addr(sa, rj_off_f + 80)) == 1 and load_int(st, rj_off_f + 0) == f_act and load_int(st, rj_off_f + 16) == f_rx and atomic_load64(pin_addr(sa, f_po + 0)) == 1 and load_int(st, f_po + 8) == unpack_gen(f_act) and load_int(st, f_po + 72) <= 0 and atomic_load64(pin_addr(sa, f_toff + 0)) == 1 and atomic_load64(pin_addr(sa, f_toff + 64)) == f_act then
+                                    var f_ib: Int = bit_shr(f_ibob, 32)
+                                    var f_ob: Int = bit_and(f_ibob, 4294967295)
+                                    if in_len == f_ib and out_cap >= f_ob then
+                                        var cptr_f: Int = resolve_cancel_ptr(sa, st, cancel_h)
+                                        if cptr_f < 0 then
+                                            pin_release(rj_paddr_f)
+                                            return 1
+                                        end
+                                        var eff_f: Int = qc.qicart_clamp_instructions(max_instructions, load_int(st, f_po + 64))
+                                        eff_f = qc.qicart_clamp_instructions(eff_f, load_int(st, f_toff + 104))
+                                        if eff_f <= 0 then
+                                            eff_f = 50000000
+                                        end
+                                        var rc_fast: Int = jit.jit_exec_raw_reentrant_out(f_rx, f_ib, f_ob, 1, in_ptr, out_ptr, out_written, eff_f, cptr_f, tls_buf_f)
+                                        pin_release(rj_paddr_f)
+                                        return rc_fast
+                                    end
+                                end
+                                pin_release(rj_paddr_f)
                             end
-                            var eff_f: Int = qc.qicart_clamp_instructions(max_instructions, load_int(st, f_po + 64))
-                            eff_f = qc.qicart_clamp_instructions(eff_f, load_int(st, f_toff + 104))
-                            if eff_f <= 0 then
-                                eff_f = 50000000
-                            end
-                            var tslot_f: Int = get_tls_slot(sa, st)
-                            var tls_buf_f: Buffer = get_jit_tls_buf(sa, st, tslot_f)
-                            return jit.jit_exec_raw_reentrant_out(f_rx, f_ib, f_ob, 1, in_ptr, out_ptr, out_written, eff_f, cptr_f, tls_buf_f)
                         end
                     end
                 end
@@ -3332,24 +3688,50 @@ export unsafe func qi_runtime_registry_invoke_pod(
         end
     end
 
+    # ---- SLOW / CACHE-FILL PATH: single state_lock -> compile/cache -> pin BEFORE unlock -> lock-free exec! ----
     var tenant: Bytes = read_bytes_from_raw(tenant_ptr, tenant_len)
     var fname: Bytes = read_bytes_from_raw(fn_ptr, fn_len)
+    var cptr: Int = resolve_cancel_ptr(sa, st, cancel_h)
+    if cptr < 0 then
+        return 1
+    end
+    var exec_mode: Int = 0
+    var exec_rx: Int = 0
+    var exec_ib: Int = 0
+    var exec_ob: Int = 0
+    var exec_rj_idx: Int = -1
+    var exec_eff_i: Int = 50000000
+    var exec_dl: Int = 0
+    var exec_prog_raw: Int = 0
+    var exec_fn_id: Int = -1
+    var exec_pslot: Int = -1
+    var exec_toff: Int = -1
+    var exec_sh_prog_raw: Int = 0
+    var exec_sh_fn_id: Int = -1
+    var exec_sh_pslot: Int = -1
+
+    state_lock(sa)
+    var ridx: Int = lookup_reg_idx(st, reg_h)
+    if ridx < 0 then
+        state_unlock(sa)
+        return 1
+    end
     var toff: Int = find_tenant_off(st, ridx, tenant, false)
     if toff < 0 then
+        state_unlock(sa)
         return 1
     end
     var act_ph: Int = load_int(st, toff + 64)
     var po: Int = lookup_prog_off(st, act_ph)
     if po < 0 then
+        state_unlock(sa)
         return 1
     end
-    var prog: Buffer = raw_buffer_view(load_int(st, po + 16))
+    var prog_raw: Int = load_int(st, po + 16)
+    var prog: Buffer = raw_buffer_view(prog_raw)
     var fn_id: Int = kv.lybc_find_function(prog, fname)
     if fn_id < 0 then
-        return 1
-    end
-    var cptr: Int = resolve_cancel_ptr(sa, st, cancel_h)
-    if cptr < 0 then
+        state_unlock(sa)
         return 1
     end
     var eff_i: Int = qc.qicart_clamp_instructions(max_instructions, load_int(st, po + 64))
@@ -3358,67 +3740,80 @@ export unsafe func qi_runtime_registry_invoke_pod(
         eff_i = 50000000
     end
     var dl: Int = compute_deadline_ms(timeout_ms, load_int(st, po + 72))
-    # LOCK-FREE W^X JIT Fast Path for Registry POD (caches (act_ph, fn_id) -> (rx_ptr, ib, ob) in OFF_REG_JIT[32])
     var sh_ph0: Int = load_int(st, toff + 80)
     var shadow_on: Bool = sh_ph0 > 0 and load_int(st, toff + 88) != 0
+    exec_eff_i = eff_i
+    exec_dl = dl
+    exec_toff = toff
+
     if not shadow_on and dl == 0 then
         var rj_base: Int = OFF_REG_JIT()
+        var rj_idx: Int = -1
         var rj_rx: Int = 0
         var rj_ib: Int = -1
         var rj_ob: Int = -1
-        var rj_found: Bool = false
-        var rji: Int = 0
-        state_lock(sa)
         var free_rj: Int = -1
+        var rji: Int = 0
         while rji < 32 do
-            var rjo: Int = rj_base + rji * 64
-            if load_int(st, rjo + 0) == act_ph and load_int(st, rjo + 8) == fn_id then
+            var rjo: Int = rj_base + rji * 128
+            var rj_st: Int = load_int(st, rjo + 80)
+            if rj_st == 1 and load_int(st, rjo + 0) == act_ph and load_int(st, rjo + 8) == fn_id then
+                rj_idx = rji
                 rj_rx = load_int(st, rjo + 16)
                 rj_ib = load_int(st, rjo + 24)
                 rj_ob = load_int(st, rjo + 32)
-                rj_found = true
                 break
             end
-            if load_int(st, rjo + 0) == 0 and free_rj < 0 then
+            if rj_st == 0 and free_rj < 0 then
                 free_rj = rji
             end
             rji = rji + 1
         end
-        if not rj_found then
+        if rj_idx < 0 then
             var jh_r: Buffer = jit.jit_compile_lybc_fn(prog, fn_id)
             if jit.jit_ok(jh_r) then
                 if free_rj >= 0 then
+                    rj_idx = free_rj
                     rj_rx = load_int(jh_r, 8)
                     rj_ib = jit.jit_exp_in_bytes(jh_r)
                     rj_ob = jit.jit_exp_out_bytes(jh_r)
-                    var foff: Int = rj_base + free_rj * 64
+                    var foff: Int = rj_base + free_rj * 128
+                    store_int(st, foff + 0, act_ph)
+                    store_int(st, foff + 8, fn_id)
                     store_int(st, foff + 16, rj_rx)
                     store_int(st, foff + 24, rj_ib)
                     store_int(st, foff + 32, rj_ob)
-                    store_int(st, foff + 8, fn_id)
-                    store_int(st, foff + 0, act_ph)
+                    store_int(st, foff + 40, load_int(jh_r, 16))
+                    store_int(st, foff + 48, load_int(jh_r, 48))
+                    store_int(st, foff + 56, load_int(jh_r, 56))
+                    store_int(st, foff + 72, load_int(jh_r, 64))
+                    pin_open(pin_addr(sa, foff + 64))
+                    atomic_store64(pin_addr(sa, foff + 80), 1)
                 else
-                    # Pool full: do not overwrite slot 0 (may be referenced by OFF_REG_FAST); free temp RX page & fall back cleanly.
                     jit.jit_free(jh_r)
                     rj_rx = -1
                 end
             else
                 rj_rx = -1
                 if free_rj >= 0 then
-                    var foff_n: Int = rj_base + free_rj * 64
+                    var foff_n: Int = rj_base + free_rj * 128
+                    store_int(st, foff_n + 0, act_ph)
+                    store_int(st, foff_n + 8, fn_id)
                     store_int(st, foff_n + 16, -1)
                     store_int(st, foff_n + 24, -1)
                     store_int(st, foff_n + 32, -1)
-                    store_int(st, foff_n + 8, fn_id)
-                    store_int(st, foff_n + 0, act_ph)
+                    store_int(st, foff_n + 40, 0)
+                    store_int(st, foff_n + 48, 0)
+                    store_int(st, foff_n + 56, 0)
+                    store_int(st, foff_n + 72, 0)
+                    pin_open(pin_addr(sa, foff_n + 64))
+                    atomic_store64(pin_addr(sa, foff_n + 80), 1)
                 end
             end
         end
-        state_unlock(sa)
-        if rj_rx > 0 and in_len == rj_ib and out_cap >= rj_ob then
-            # Populate 64-slot FNV-1a fast lookup entry so subsequent calls bypass string copy + fn scan!
+        if rj_idx >= 0 and rj_rx > 0 and in_len == rj_ib and out_cap >= rj_ob then
+            # Populate 64-slot Seqlock fast table while already holding state_lock (single lock!)
             if can_fast then
-                state_lock(sa)
                 var rf_b2: Int = OFF_REG_FAST()
                 var rf_h2: Int = bit_and(bit_xor(bit_xor(thash, fhash), reg_h), 63)
                 var chosen_rf: Int = bit_and(rf_h2, 63)
@@ -3427,14 +3822,19 @@ export unsafe func qi_runtime_registry_invoke_pod(
                     var idx_c: Int = bit_and(rf_h2 + rfp2, 63)
                     var off_c: Int = rf_b2 + idx_c * 192
                     var st_c: Int = load_int(st, off_c + 0)
-                    if st_c == 0 or (load_int(st, off_c + 8) == reg_h and load_int(st, off_c + 16) == thash and load_int(st, off_c + 24) == fhash) then
+                    if st_c == 0 or load_int(st, off_c + 8) == 0 or (load_int(st, off_c + 8) == reg_h and load_int(st, off_c + 16) == thash and load_int(st, off_c + 24) == fhash) then
                         chosen_rf = idx_c
                         break
                     end
                     rfp2 = rfp2 + 1
                 end
                 var c_off: Int = rf_b2 + chosen_rf * 192
-                store_int(st, c_off + 0, 2)
+                var sq_c: Int = pin_addr(sa, c_off + 0)
+                var s0_c: Int = atomic_load64(sq_c)
+                if s0_c < 2 then
+                    s0_c = 2
+                end
+                atomic_store64(sq_c, s0_c + 1)
                 store_int(st, c_off + 8, reg_h)
                 store_int(st, c_off + 16, thash)
                 store_int(st, c_off + 24, fhash)
@@ -3444,8 +3844,8 @@ export unsafe func qi_runtime_registry_invoke_pod(
                 store_int(st, c_off + 56, act_ph)
                 store_int(st, c_off + 64, po)
                 store_int(st, c_off + 72, rj_rx)
-                store_int(st, c_off + 80, rj_ib)
-                store_int(st, c_off + 88, rj_ob)
+                store_int(st, c_off + 80, rj_ib * 4294967296 + rj_ob)
+                store_int(st, c_off + 88, rj_idx)
                 var ti_c: Int = 0
                 while ti_c < tenant_len do
                     buffer_set(st, c_off + 96 + ti_c, byte_at(tenant, ti_c))
@@ -3456,14 +3856,56 @@ export unsafe func qi_runtime_registry_invoke_pod(
                     buffer_set(st, c_off + 144 + fi_c, byte_at(fname, fi_c))
                     fi_c = fi_c + 1
                 end
-                store_int(st, c_off + 0, 1)
-                state_unlock(sa)
+                memory_fence()
+                atomic_store64(sq_c, s0_c + 2)
             end
-            var tslot_r: Int = get_tls_slot(sa, st)
-            var tls_buf_r: Buffer = get_jit_tls_buf(sa, st, tslot_r)
-            return jit.jit_exec_raw_reentrant_out(rj_rx, rj_ib, rj_ob, 1, in_ptr, out_ptr, out_written, eff_i, cptr, tls_buf_r)
+            # Pin OFF_REG_JIT[rj_idx] BEFORE unlocking state_lock!
+            if pin_try_acquire(pin_addr(sa, rj_base + rj_idx * 128 + 64)) then
+                exec_mode = 1
+                exec_rx = rj_rx
+                exec_ib = rj_ib
+                exec_ob = rj_ob
+                exec_rj_idx = rj_idx
+            end
         end
     end
+
+    if exec_mode == 0 then
+        var pslot_a: Int = unpack_slot(act_ph, MAX_PROGS())
+        if pslot_a < 0 or not pin_try_acquire(pin_addr(sa, OFF_PROG_PINS() + pslot_a * 64)) then
+            state_unlock(sa)
+            return 1
+        end
+        exec_mode = 2
+        exec_pslot = pslot_a
+        exec_prog_raw = prog_raw
+        exec_fn_id = fn_id
+        if shadow_on then
+            var spo: Int = lookup_prog_off(st, sh_ph0)
+            if spo >= 0 then
+                var sh_ps: Int = unpack_slot(sh_ph0, MAX_PROGS())
+                if sh_ps >= 0 and pin_try_acquire(pin_addr(sa, OFF_PROG_PINS() + sh_ps * 64)) then
+                    var sp_raw: Int = load_int(st, spo + 16)
+                    var sfn0: Int = kv.lybc_find_function(raw_buffer_view(sp_raw), fname)
+                    if sfn0 >= 0 then
+                        exec_sh_pslot = sh_ps
+                        exec_sh_prog_raw = sp_raw
+                        exec_sh_fn_id = sfn0
+                    else
+                        unpin_prog_slot(sa, sh_ps)
+                    end
+                end
+            end
+        end
+    end
+    state_unlock(sa)
+
+    if exec_mode == 1 then
+        var rc_s: Int = jit.jit_exec_raw_reentrant_out(exec_rx, exec_ib, exec_ob, 1, in_ptr, out_ptr, out_written, exec_eff_i, cptr, tls_buf_f)
+        pin_release(pin_addr(sa, OFF_REG_JIT() + exec_rj_idx * 128 + 64))
+        return rc_s
+    end
+
     var ws: Buffer = kv.vm_ws_new()
     var in_b: Buffer = buffer_new(in_len + 1)
     if in_len > 0 then
@@ -3475,7 +3917,7 @@ export unsafe func qi_runtime_registry_invoke_pod(
     if cptr != 0 then
         buffer_set(cbox, 0, to_byte(raw_load_u8(cptr)))
     end
-    var rc: Int = kv.lybc_exec_pod(prog, ws, fn_id, in_b, 0, in_len, out_b, 0, out_cap, wb, eff_i, dl, cbox)
+    var rc: Int = kv.lybc_exec_pod(raw_buffer_view(exec_prog_raw), ws, exec_fn_id, in_b, 0, in_len, out_b, 0, out_cap, wb, exec_eff_i, exec_dl, cbox)
     var wl: Int = load_int(wb, 0)
     if rc == 0 then
         if wl > 0 then
@@ -3483,35 +3925,29 @@ export unsafe func qi_runtime_registry_invoke_pod(
         end
         write_u64_raw(out_written, wl)
     end
-    # Optional Shadow Dual-Run (never mutates Active output!)
-    var sh_ph: Int = load_int(st, toff + 80)
-    if sh_ph > 0 and load_int(st, toff + 88) != 0 then
-        var spo: Int = lookup_prog_off(st, sh_ph)
-        if spo >= 0 then
-            var sprog: Buffer = raw_buffer_view(load_int(st, spo + 16))
-            var sfn: Int = kv.lybc_find_function(sprog, fname)
-            if sfn >= 0 then
-                var sws: Buffer = kv.vm_ws_new()
-                var sout: Buffer = buffer_new(out_cap + 1)
-                var swb: Buffer = buffer_new(8)
-                var src: Int = kv.lybc_exec_pod(sprog, sws, sfn, in_b, 0, in_len, sout, 0, out_cap, swb, eff_i, dl, cbox)
-                var div: Bool = src != rc or load_int(swb, 0) != wl
-                if not div then
-                    var k: Int = 0
-                    while k < wl do
-                        if to_int(buffer_get(out_b, k)) != to_int(buffer_get(sout, k)) then
-                            div = true
-                            break
-                        end
-                        k = k + 1
-                    end
+    # Optional Shadow Dual-Run (pinned & lock-free; never mutates Active output!)
+    if exec_sh_pslot >= 0 then
+        var sws: Buffer = kv.vm_ws_new()
+        var sout: Buffer = buffer_new(out_cap + 1)
+        var swb: Buffer = buffer_new(8)
+        var src: Int = kv.lybc_exec_pod(raw_buffer_view(exec_sh_prog_raw), sws, exec_sh_fn_id, in_b, 0, in_len, sout, 0, out_cap, swb, exec_eff_i, exec_dl, cbox)
+        var div: Bool = src != rc or load_int(swb, 0) != wl
+        if not div then
+            var k: Int = 0
+            while k < wl do
+                if to_int(buffer_get(out_b, k)) != to_int(buffer_get(sout, k)) then
+                    div = true
+                    break
                 end
-                if div then
-                    store_int(st, toff + 96, load_int(st, toff + 96) + 1)
-                end
+                k = k + 1
             end
         end
+        if div then
+            var _dv: Int = atomic_add64(pin_addr(sa, exec_toff + 96), 1)
+        end
+        unpin_prog_slot(sa, exec_sh_pslot)
     end
+    unpin_prog_slot(sa, exec_pslot)
     return rc
 end
 
@@ -3531,32 +3967,45 @@ export unsafe func qi_runtime_registry_invoke_bin(
         return write_qibuf_buf(sret, eb, load_int(wb, 0))
     end
     var st: Buffer = raw_buffer_view(sa)
+    var tslot: Int = get_tls_slot(sa, st)
+    var tenant: Bytes = read_bytes_from_raw(tenant_ptr, tenant_len)
+    var fname: Bytes = read_bytes_from_raw(fn_ptr, fn_len)
+    state_lock(sa)
     var ridx: Int = lookup_reg_idx(st, reg_h)
     if ridx < 0 then
+        state_unlock(sa)
         var _e1: Int = bw.encode_bin_error_response(1, "INVALID_HANDLE", "invalid registry", eb, 0, 128, wb)
         return write_qibuf_buf(sret, eb, load_int(wb, 0))
     end
-    var tenant: Bytes = read_bytes_from_raw(tenant_ptr, tenant_len)
-    var fname: Bytes = read_bytes_from_raw(fn_ptr, fn_len)
     var toff: Int = find_tenant_off(st, ridx, tenant, false)
     if toff < 0 then
+        state_unlock(sa)
         var _e2: Int = bw.encode_bin_error_response(1, "TENANT_NOT_FOUND", "tenant not found", eb, 0, 128, wb)
         return write_qibuf_buf(sret, eb, load_int(wb, 0))
     end
     var act_ph: Int = load_int(st, toff + 64)
     var po: Int = lookup_prog_off(st, act_ph)
     if po < 0 then
+        state_unlock(sa)
         var _e3: Int = bw.encode_bin_error_response(1, "INVALID_HANDLE", "active program missing", eb, 0, 128, wb)
         return write_qibuf_buf(sret, eb, load_int(wb, 0))
     end
     var prog: Buffer = raw_buffer_view(load_int(st, po + 16))
     var fn_id: Int = kv.lybc_find_function(prog, fname)
     if fn_id < 0 then
+        state_unlock(sa)
         var _e4: Int = bw.encode_bin_error_response(1, "INVALID_HANDLE", "fn not found", eb, 0, 128, wb)
+        return write_qibuf_buf(sret, eb, load_int(wb, 0))
+    end
+    var pslot: Int = unpack_slot(act_ph, MAX_PROGS())
+    if pslot < 0 or not pin_try_acquire(pin_addr(sa, OFF_PROG_PINS() + pslot * 64)) then
+        state_unlock(sa)
+        var _e5: Int = bw.encode_bin_error_response(1, "INVALID_HANDLE", "active program closing", eb, 0, 128, wb)
         return write_qibuf_buf(sret, eb, load_int(wb, 0))
     end
     var p_inst: Int = load_int(st, toff + 104)
     var p_to: Int = load_int(st, toff + 112)
+    state_unlock(sa)
     var eff_inst_b: Int = max_instructions
     if p_inst > 0 and (eff_inst_b <= 0 or eff_inst_b > p_inst) then
         eff_inst_b = p_inst
@@ -3565,7 +4014,7 @@ export unsafe func qi_runtime_registry_invoke_bin(
     if p_to > 0 and (eff_to_b <= 0 or eff_to_b > p_to) then
         eff_to_b = p_to
     end
-    return exec_bin_on_prog(sret, sa, st, po, fn_id, req_ptr, req_len, eff_inst_b, eff_to_b, cancel_h)
+    return exec_bin_on_prog_pinned(sret, sa, st, tslot, pslot, po, fn_id, req_ptr, req_len, eff_inst_b, eff_to_b, cancel_h)
 end
 
 export unsafe func qi_runtime_registry_free(reg_h: Int) -> Int
@@ -3602,19 +4051,13 @@ export unsafe func qi_runtime_registry_free(reg_h: Int) -> Int
                 store_int(to_free, fcnt * 8, s)
                 fcnt = fcnt + 1
             end
-            store_int(st, toff + 0, 0)
+            atomic_store64(pin_addr(sa, toff + 64), 0)
+            atomic_store64(pin_addr(sa, toff + 0), 0)
         end
         i = i + 1
     end
     store_int(st, OFF_REG_HDRS() + ridx * 32, 0)
-    var rfi_clr: Int = 0
-    var rfb_clr: Int = OFF_REG_FAST()
-    while rfi_clr < 64 do
-        if load_int(st, rfb_clr + rfi_clr * 192 + 8) == reg_h then
-            store_int(st, rfb_clr + rfi_clr * 192 + 0, 0)
-        end
-        rfi_clr = rfi_clr + 1
-    end
+    rf_invalidate_by_reg_locked(sa, st, reg_h)
     store_int(st, 112, load_int(st, 112) - 1)
     state_unlock(sa)
     var fi: Int = 0
@@ -4924,11 +5367,12 @@ export unsafe func qi_runtime_vault_create(max_resident_nodes: Int, max_resident
     var gen: Int = load_int(st, 80)
     store_int(st, 80, gen + 1)
     var vo: Int = OFF_VAULTS() + slot * 32
-    store_int(st, vo + 0, 1)
     store_int(st, vo + 8, gen)
     store_int(st, vo + 16, vraw)
     store_int(st, vo + 24, 0)
     store_int(st, OFF_LIVE_VAULTS(), load_int(st, OFF_LIVE_VAULTS()) + 1)
+    atomic_store64(pin_addr(sa, vo + 0), 1)
+    pin_open(pin_addr(sa, OFF_VAULT_PINS() + slot * 64))
     state_unlock(sa)
     return pack_handle(slot, gen)
 end
@@ -4973,19 +5417,26 @@ export unsafe func qi_runtime_vault_invoke_pod(
         return 2
     end
     var st: Buffer = raw_buffer_view(sa)
-    var vo: Int = lookup_vault_off(st, vault_h)
-    if vo < 0 then
+    # Deadlock-free invariant: resolve per-thread TLS scratch BEFORE pinning vault/hot slot!
+    var tslot_h: Int = get_tls_slot(sa, st)
+    var tbuf_h: Buffer = get_jit_tls_buf(sa, st, tslot_h)
+    var vslot: Int = pin_vault_handle(sa, st, vault_h)
+    if vslot < 0 then
         return 1
     end
+    var vo: Int = OFF_VAULTS() + vslot * 32
     var vraw: Int = load_int(st, vo + 16)
     if vraw == 0 then
+        unpin_vault_slot(sa, vslot)
         return 1
     end
     var cptr: Int = resolve_cancel_ptr(sa, st, cancel_h)
     if cptr < 0 then
+        unpin_vault_slot(sa, vslot)
         return 1
     end
     if cptr != 0 and raw_load_u8(cptr) != 0 then
+        unpin_vault_slot(sa, vslot)
         return 5
     end
     var eff_i: Int = max_instructions
@@ -4993,40 +5444,51 @@ export unsafe func qi_runtime_vault_invoke_pod(
         eff_i = 50000000
     end
     var nh: Int = nv.fnv1a_raw(node_id_ptr, node_id_len)
-    # 1. Resident hit path protected by state_lock so concurrent eviction cannot free RX pages mid-exec (zero UAF / race).
-    state_lock(sa)
-    var hslot: Int = nv.vault_hot_probe_lockfree(vraw, node_id_ptr, node_id_len, nh)
+    # 1. R3 TRUE MULTI-CORE LOCK-FREE HOT HIT PATH (ZERO state_lock! Per-slot atomic pin + per-slot hit counter!)
+    var hslot: Int = nv.vault_hot_probe_and_pin_lockfree(vraw, node_id_ptr, node_id_len, nh)
     if hslot >= 0 then
-        var tslot_h: Int = get_tls_slot(sa, st)
-        var tbuf_h: Buffer = get_jit_tls_buf(sa, st, tslot_h)
         var hrc: Int = nv.vault_exec_hot_slot(vraw, hslot, in_ptr, in_len, out_ptr, out_cap, out_len_written, eff_i, cptr, tbuf_h)
-        state_unlock(sa)
+        nv.vault_unpin_hot_slot(vraw, hslot)
+        unpin_vault_slot(sa, vslot)
         return hrc
     end
-    # 2. COLD MISS PATH: promote / Markov-2 observe+prefetch / admission-bypass VM fallback
+    # 2. COLD MISS PATH: hold state_lock ONLY for lookup/promote/markov2 + pin, then UNLOCK before executing!
     var exec_info: Buffer = buffer_new(40)
-    var rrc: Int = nv.vault_resolve_miss_locked(vraw, node_id_ptr, node_id_len, nh, exec_info)
-    if rrc != 0 then
+    state_lock(sa)
+    if atomic_load64(pin_addr(sa, vo + 0)) != 1 then
         state_unlock(sa)
+        unpin_vault_slot(sa, vslot)
+        return 1
+    end
+    var rrc: Int = nv.vault_resolve_miss_locked(vraw, node_id_ptr, node_id_len, nh, exec_info)
+    state_unlock(sa)
+    if rrc != 0 then
+        unpin_vault_slot(sa, vslot)
         return rrc
     end
     var mode: Int = load_int(exec_info, 0)
     var ib: Int = load_int(exec_info, 24)
     var ob: Int = load_int(exec_info, 32)
     if in_len != ib or out_cap < ob then
-        state_unlock(sa)
+        if mode == 1 then
+            nv.vault_unpin_hot_slot(vraw, load_int(exec_info, 16))
+        else
+            if mode == 2 then
+                nv.vault_unpin_cold_vm(vraw)
+            end
+        end
+        unpin_vault_slot(sa, vslot)
         return 2
     end
     if mode == 1 then
         var rx: Int = load_int(exec_info, 8)
-        var tslot_m: Int = get_tls_slot(sa, st)
-        var tbuf_m: Buffer = get_jit_tls_buf(sa, st, tslot_m)
-        var mrc: Int = jit.jit_exec_raw_reentrant_out(rx, ib, ob, 1, in_ptr, out_ptr, out_len_written, eff_i, cptr, tbuf_m)
-        state_unlock(sa)
+        var pslot_h: Int = load_int(exec_info, 16)
+        var mrc: Int = jit.jit_exec_raw_reentrant_out(rx, ib, ob, 1, in_ptr, out_ptr, out_len_written, eff_i, cptr, tbuf_h)
+        nv.vault_unpin_hot_slot(vraw, pslot_h)
+        unpin_vault_slot(sa, vslot)
         return mrc
     end
-    state_unlock(sa)
-    # Mode 2: Admission-bypassed cold execution via Pure-Jin VM (zero hot-pool eviction!)
+    # Mode 2: Admission-bypassed cold execution via Pure-Jin VM (cold_vm_pin held -> zero UAF on replace/free!)
     var prog_p: Int = load_int(exec_info, 8)
     var fn_id: Int = load_int(exec_info, 16)
     var prog: Buffer = raw_buffer_view(prog_p)
@@ -5050,6 +5512,8 @@ export unsafe func qi_runtime_vault_invoke_pod(
         end
         write_u64_raw(out_len_written, wl)
     end
+    nv.vault_unpin_cold_vm(vraw)
+    unpin_vault_slot(sa, vslot)
     return vrc
 end
 
@@ -5082,12 +5546,19 @@ export unsafe func qi_runtime_vault_free(vault_h: Int) -> Int
         state_unlock(sa)
         return 1
     end
+    var vslot: Int = unpack_slot(vault_h, MAX_VAULTS())
     var vraw: Int = load_int(st, vo + 16)
-    store_int(st, vo + 0, 0)
-    store_int(st, vo + 16, 0)
+    atomic_store64(pin_addr(sa, vo + 0), 2)
+    pin_mark_closing(pin_addr(sa, OFF_VAULT_PINS() + vslot * 64))
     store_int(st, OFF_LIVE_VAULTS(), load_int(st, OFF_LIVE_VAULTS()) - 1)
     state_unlock(sa)
+    # Drain all in-flight vault readers OUTSIDE state_lock before freeing vault pages!
+    pin_wait_drained(pin_addr(sa, OFF_VAULT_PINS() + vslot * 64))
     nv.vault_free_raw(vraw)
+    state_lock(sa)
+    store_int(st, vo + 16, 0)
+    atomic_store64(pin_addr(sa, vo + 0), 0)
+    state_unlock(sa)
     return 0
 end
 

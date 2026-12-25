@@ -72,6 +72,10 @@ try {
         Build-JinFile "$bench/qi_verify_native.lyi" "$dest/qi_verify_native.exe"
         Build-JinFile "$bench/bench_capi_head2head.lyi" "$dest/bench_capi_head2head.exe"
         Build-JinFile "$bench/qi_harness_workers.lyi" "$dest/qi_harness_workers.dll"
+        Build-JinFile "$bench/qi_r3_workers.lyi" "$dest/qi_r3_workers.dll"
+        Build-JinFile "$bench/qi_r3_workers.lyi" "$dest/libqi_r3_workers.so" @('--target','linux-x64')
+        Build-JinFile "$bench/qi_r3_concurrency_bench.lyi" "$dest/qi_r3_concurrency_bench.exe"
+        Build-JinFile "$bench/qi_r3_concurrency_bench.lyi" "$dest/qi_r3_concurrency_bench_linux" @('--target','linux-x64')
         Build-JinFile "$root/libraries/qi_ext/hanzi5/scripts/build_hanzi5_hz5.lyi" "$dest/qi_build_hanzi5.exe"
         Build-JinFile "$root/libraries/qi_ext/hanzi5/scripts/build_open_dicts_hz5p.lyi" "$dest/qi_build_hz5p.exe"
     }

@@ -504,17 +504,25 @@ export func run_comprehensive_audit(repo_root: Bytes) -> Int
     end
     var redos_ms_x100: Int = (monotonic_ns() - t_rd0) / 10000
 
-    # Cache Corruption Auto-Heal Check
+    # Cache Corruption Auto-Heal Check (isolated LOCALAPPDATA inside temp dir so >4096 global cache files never hide it!)
+    var lbuf: Buffer = buffer_new(1024)
+    var llen: Int = fs.fs_getenv("LOCALAPPDATA", lbuf)
+    var orig_lad: Bytes = ""
+    if llen > 0 then
+        orig_lad = buffer_bytes(lbuf, 0, llen)
+    end
+    var iso_lad: Bytes = h.concat2(td, "\\iso_lad")
+    var _mk_il: Int = fs.fs_mkdir_p(iso_lad)
+    h.set_env("LOCALAPPDATA", iso_lad)
     var heal_qi: Bytes = h.concat2(td, "\\heal_test.qi")
     var _wh: Int = fm.write_file_overwrite(heal_qi, h.concat3("// nonce_", int_bytes(monotonic_ns()), "\npub fun main() { println(\"HEAL_OK_42\") }\n"))
     var h1_out: Bytes = run_ok(h.concat3(q(native_cli), " run ", q(heal_qi)))
     if not h.str_contains(h1_out, "HEAL_OK_42") then
+        h.set_env("LOCALAPPDATA", orig_lad)
         h.err_ln("FAIL: heal run 1")
         return 35
     end
-    var lbuf: Buffer = buffer_new(1024)
-    var llen: Int = fs.fs_getenv("LOCALAPPDATA", lbuf)
-    var cdir: Bytes = h.concat2(buffer_bytes(lbuf, 0, llen), "\\qi-native-cache-v2")
+    var cdir: Bytes = h.concat2(iso_lad, "\\qi-native-cache-v2")
     var wblob: Buffer = buffer_new(1048576)
     var wmeta: Buffer = buffer_new(4096 * 32)
     var wcnt: Int = fs.fs_walk_dir(cdir, wblob, wmeta, 4096)
@@ -538,11 +546,13 @@ export func run_comprehensive_audit(repo_root: Bytes) -> Int
         wi = wi + 1
     end
     if byte_count(best_path) == 0 then
+        h.set_env("LOCALAPPDATA", orig_lad)
         h.err_ln("FAIL: no cache .lybc found")
         return 36
     end
     var _corrupt: Int = fm.write_file_overwrite(best_path, "CORRUPTED_GARBAGE_BYTES_1234567890_INVALID_MAGIC_HEADER")
     var h2_out: Bytes = run_ok(h.concat3(q(native_cli), " run ", q(heal_qi)))
+    h.set_env("LOCALAPPDATA", orig_lad)
     if not h.str_contains(h2_out, "HEAL_OK_42") then
         h.err_ln("FAIL: heal run 2")
         return 37
@@ -1078,7 +1088,7 @@ export func run_comprehensive_audit(repo_root: Bytes) -> Int
         return 55
     end
     var bg_out: Bytes = run_ok(h.concat4(q(native_cli), " bindgen ", q(h.concat2(td, "\\pod80.qi")), " --lang jin-bridge"))
-    if not (h.str_contains(bg_out, "std/jin_qi_vm_kernel.lyi") and h.str_contains(bg_out, "std/jin_qi_jit_x64.lyi")) then
+    if not (h.str_contains(bg_out, "std/qi_vm_kernel_fast.lyi") and h.str_contains(bg_out, "std/qi_v17_jit_x64.lyi")) then
         h.err_ln("FAIL: bindgen RFC-QI-02")
         return 56
     end

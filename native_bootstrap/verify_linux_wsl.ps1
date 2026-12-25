@@ -18,10 +18,12 @@ $Root = (Resolve-Path "$PSScriptRoot\..").Path
 $Out = Join-Path $Root 'native_bootstrap\out'
 $SoPath = Join-Path $Out 'libqi_runtime_jin.so'
 $AotSoPath = Join-Path $Out 'qic_v2_aot.so'
+$R3WorkersSo = Join-Path $Out 'libqi_r3_workers.so'
+$R3BenchLinux = Join-Path $Out 'qi_r3_concurrency_bench_linux'
 $QlibPath = Join-Path $Out 'qi_std.qlib'
 $CliLinux = Join-Path $Out 'qi-native-linux'
 $CliWin = Join-Path $Out 'qi-native.exe'
-foreach ($req in @($SoPath, $AotSoPath, $QlibPath, $CliLinux, $CliWin)) {
+foreach ($req in @($SoPath, $AotSoPath, $R3WorkersSo, $R3BenchLinux, $QlibPath, $CliLinux, $CliWin)) {
     if (-not (Test-Path $req)) { throw "Missing artifact: $req" }
 }
 $JinRoot = & (Join-Path $Root 'scripts\resolve-jin.ps1') -ProjectRoot $Root
@@ -38,9 +40,14 @@ try {
     # 1. Build tiny POD `.lybc` matching `qi_linux_so_probe.lyi`
     $PodQi = Join-Path $Tmp 'probe.qi'
     $PodLy = Join-Path $Tmp 'probe.lybc'
+    $PodV2Qi = Join-Path $Tmp 'probe_v2.qi'
+    $PodV2Ly = Join-Path $Tmp 'probe_v2.lybc'
     [IO.File]::WriteAllText($PodQi, "@layout(c, size = 16)`nstruct In16 { a: Int, b: Int }`n@layout(c, size = 16)`nstruct Out16 { sum: Int, diff: Int }`npub fun calc(x: In16) -> Out16 { let d = x.a - x.b; if d < 0 { d = 0 - d }; return Out16(sum: x.a + x.b, diff: d) }`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($PodV2Qi, "@layout(c, size = 16)`nstruct In16 { a: Int, b: Int }`n@layout(c, size = 16)`nstruct Out16 { sum: Int, diff: Int }`npub fun calc(x: In16) -> Out16 { return Out16(sum: x.a + x.b + 100, diff: x.a - x.b + 100) }`n", [Text.UTF8Encoding]::new($false))
     & $CliWin build --no-cache $PodQi -o $PodLy | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Windows build of probe.qi failed' }
+    & $CliWin build --no-cache $PodV2Qi -o $PodV2Ly | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Windows build of probe_v2.qi failed' }
     $ZhEx = Join-Path $Root 'examples\中文清单与步骤.qi'
     $ZhWinLy = Join-Path $Tmp 'zh_win.lybc'
     & $CliWin build --no-cache $ZhEx -o $ZhWinLy | Out-Null
@@ -82,10 +89,13 @@ try {
     $wRoot = ConvertTo-WslPath $Root
     $wSo = ConvertTo-WslPath $SoPath
     $wAotSo = ConvertTo-WslPath $AotSoPath
+    $wR3Wk = ConvertTo-WslPath $R3WorkersSo
+    $wR3Bin = ConvertTo-WslPath $R3BenchLinux
     $wQlib = ConvertTo-WslPath $QlibPath
     $wCli = ConvertTo-WslPath $CliLinux
     $wProbe = ConvertTo-WslPath $ProbeBin
     $wLy = ConvertTo-WslPath $PodLy
+    $wLyV2 = ConvertTo-WslPath $PodV2Ly
     $wCart = ConvertTo-WslPath $CartV3
     $wCartV4 = ConvertTo-WslPath $CartV4
     $wPng = ConvertTo-WslPath $SamplePng
@@ -110,16 +120,22 @@ test "`$EXP_CNT" -eq 127
 cd '$wRoot'
 cp '$wSo' /tmp/qi_so_probe_lib.so
 cp '$wAotSo' /tmp/qic_v2_aot.so
+cp '$wR3Wk' /tmp/libqi_r3_workers.so
+cp '$wR3Bin' /tmp/qi_r3_bench_linux
 cp '$wQlib' /tmp/qi_std.qlib
 cp '$wLy' /tmp/qi_so_probe.lybc
+cp '$wLyV2' /tmp/qi_so_probe_v2.lybc
 cp '$wProbe' /tmp/qi_so_probe
 cp '$wCli' /tmp/qi-native-linux
-chmod +x /tmp/qi_so_probe /tmp/qi-native-linux
-trap 'rm -rf /tmp/qi_wsl_cache /tmp/qi_so_probe_lib.so /tmp/qic_v2_aot.so /tmp/qi_std.qlib /tmp/qi_so_probe.lybc /tmp/qi_so_probe /tmp/qi-native-linux /tmp/qi_zh_lin.lybc /tmp/qi_zh3g_lin.lybc /tmp/qi_bad_lin.qi /tmp/qi_v34_fix_lin.qi /tmp/qi_v34_ci_lin.qi /tmp/qi_lin.jqcr /tmp/qi_lin_bad.jqcr /tmp/qi_lin.jinpcc' EXIT
+chmod +x /tmp/qi_so_probe /tmp/qi-native-linux /tmp/qi_r3_bench_linux
+ldd /tmp/libqi_r3_workers.so | grep -q 'libc\.so\.6'
+ldd /tmp/qi_r3_bench_linux | grep -q 'libc\.so\.6'
+trap 'rm -rf /tmp/qi_wsl_cache /tmp/qi_so_probe_lib.so /tmp/qic_v2_aot.so /tmp/libqi_r3_workers.so /tmp/qi_r3_bench_linux /tmp/qi_std.qlib /tmp/qi_so_probe.lybc /tmp/qi_so_probe_v2.lybc /tmp/qi_so_probe /tmp/qi-native-linux /tmp/qi_zh_lin.lybc /tmp/qi_zh3g_lin.lybc /tmp/qi_bad_lin.qi /tmp/qi_v34_fix_lin.qi /tmp/qi_v34_ci_lin.qi /tmp/qi_lin.jqcr /tmp/qi_lin_bad.jqcr /tmp/qi_lin.jinpcc' EXIT
 export TMPDIR=/tmp/qi_wsl_cache
 mkdir -p "`$TMPDIR"
 /tmp/qi-native-linux --version
 /tmp/qi_so_probe
+/tmp/qi_r3_bench_linux /tmp/qi_so_probe_lib.so /tmp/libqi_r3_workers.so /tmp/qi_so_probe.lybc /tmp/qi_so_probe_v2.lybc
 /tmp/qi-native-linux cartridge verify --envelope '$wCart' --public-key '$wPub' --min-version-seq 1 --json
 /tmp/qi-native-linux cartridge verify --envelope '$wCartV4' --public-key '$wPub' --min-version-seq 2 --min-revocation-epoch 2 --allow-cap-mask "read" --allow-cap-mask "0x8000000000000000" --json | grep -q '"schema_version":4'
 set +e
@@ -200,7 +216,7 @@ echo "LINUX_JINPCC_BYTES=`$(wc -c < /tmp/qi_lin.jinpcc)"
     $rc = $LASTEXITCODE
     $out = ($lines | Out-String).Trim()
     Write-Host $out
-    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_QICART_V4=OK' -or $out -notmatch 'LINUX_MEDIA_CLI=OK' -or $out -notmatch 'LINUX_V34_TRACK_A=OK' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]') {
+    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch 'R3_CONCURRENCY_OK.*vault_hits=1000009.*live_handles=0' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_QICART_V4=OK' -or $out -notmatch 'LINUX_MEDIA_CLI=OK' -or $out -notmatch 'LINUX_V34_TRACK_A=OK' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]') {
         throw "WSL2 Linux verification failed (rc=$rc)"
     }
     Write-Host "`nWSL2_LINUX_VERIFY_OK (bare-metal non-WSL Linux & ARM64 Linux remain unverified)"

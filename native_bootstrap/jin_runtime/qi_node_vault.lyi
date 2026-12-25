@@ -50,8 +50,55 @@ end
 func V_OFF_CAT() -> Int
     return 16640
 end
+func V_OFF_HOT_PIN() -> Int
+    return 115200
+end
+func V_OFF_COLD_PIN() -> Int
+    return 119296
+end
 func V_TOTAL_BYTES() -> Int
     return 131072
+end
+func V_PIN_CLOSING() -> Int
+    return 4294967296
+end
+
+unsafe func v_pin_open(addr: Int) -> Unit
+    memory_fence()
+    atomic_store64(addr, 0)
+end
+
+unsafe func v_pin_try_acquire(addr: Int) -> Bool
+    var cur: Int = atomic_load64(addr)
+    while cur < V_PIN_CLOSING() do
+        var prev: Int = atomic_cas64(addr, cur, cur + 1)
+        if prev == cur then
+            return true
+        end
+        cur = prev
+    end
+    return false
+end
+
+unsafe func v_pin_release(addr: Int) -> Unit
+    var _p: Int = atomic_add64(addr, -1)
+end
+
+unsafe func v_pin_mark_closing(addr: Int) -> Unit
+    var cur: Int = atomic_load64(addr)
+    while cur < V_PIN_CLOSING() do
+        var prev: Int = atomic_cas64(addr, cur, cur + V_PIN_CLOSING())
+        if prev == cur then
+            return
+        end
+        cur = prev
+    end
+end
+
+unsafe func v_pin_wait_drained(addr: Int) -> Unit
+    while atomic_load64(addr) != V_PIN_CLOSING() do
+        cpu_pause()
+    end
 end
 
 export unsafe func fnv1a_raw(ptr: Int, len: Int) -> Int
@@ -169,11 +216,33 @@ export unsafe func vault_alloc_raw(max_res_nodes: Int, max_res_bytes: Int) -> In
         store_int(v, mo + 24, 0)
         mi = mi + 1
     end
+    # Initialize per-slot cache-line-aligned pin words to PIN_CLOSING (empty/closed)
+    var pi: Int = 0
+    while pi < V_MAX_RES() do
+        var hp: Int = V_OFF_HOT_PIN() + pi * 64
+        store_int(v, hp + 0, V_PIN_CLOSING())
+        store_int(v, hp + 8, 0)
+        pi = pi + 1
+    end
+    store_int(v, V_OFF_COLD_PIN(), 0)
+    memory_fence()
     return raw
 end
 
-func free_hot_slot_jit(v: Buffer, slot: Int) -> Unit
+unsafe func free_hot_slot_jit(raw: Int, v: Buffer, slot: Int) -> Unit
     var so: Int = V_OFF_HOT() + slot * 128
+    var hp_off: Int = V_OFF_HOT_PIN() + slot * 64
+    var hp_addr: Int = raw + 16 + hp_off
+    # Mark slot busy & close to new lock-free readers, then drain in-flight readers before freeing RX pages!
+    atomic_store64(raw + 16 + so, 2)
+    v_pin_mark_closing(hp_addr)
+    v_pin_wait_drained(hp_addr)
+    # Fold cache-line-local hit counter into global v[56] after readers drained
+    var lhits: Int = atomic_load64(hp_addr + 8)
+    if lhits > 0 then
+        store_int(v, 56, load_int(v, 56) + lhits)
+        atomic_store64(hp_addr + 8, 0)
+    end
     var rx: Int = load_int(v, so + 32)
     if rx != 0 then
         var jh: Buffer = buffer_new(88)
@@ -199,8 +268,8 @@ func free_hot_slot_jit(v: Buffer, slot: Int) -> Unit
             store_int(v, co + 72, -1)
         end
     end
-    store_int(v, so + 0, 0)
     store_int(v, so + 32, 0)
+    atomic_store64(raw + 16 + so, 0)
 end
 
 export unsafe func vault_free_raw(raw: Int) -> Unit
@@ -215,9 +284,12 @@ export unsafe func vault_free_raw(raw: Int) -> Unit
     var s: Int = 0
     while s < V_MAX_RES() do
         if load_int(v, V_OFF_HOT() + s * 128) != 0 then
-            free_hot_slot_jit(v, s)
+            free_hot_slot_jit(raw, v, s)
         end
         s = s + 1
+    end
+    while atomic_load64(raw + 16 + V_OFF_COLD_PIN()) > 0 do
+        cpu_pause()
     end
     var rc: Int = load_int(v, 24)
     var ci: Int = 0
@@ -316,12 +388,15 @@ export unsafe func vault_register_locked(
         store_int(v, 144, used + node_id_len)
         store_int(v, 24, rc + 1)
     else
-        # Free previous program & resident JIT slot if replacing
+        # Free previous program & resident JIT slot if replacing (drain hot pin & cold VM readers first!)
         var co_old: Int = V_OFF_CAT() + target * 96
         var old_rs: Int = load_int(v, co_old + 72)
         if old_rs >= 0 then
-            free_hot_slot_jit(v, old_rs)
+            free_hot_slot_jit(raw, v, old_rs)
             store_int(v, 32, load_int(v, 32) - 1)
+        end
+        while atomic_load64(raw + 16 + V_OFF_COLD_PIN()) > 0 do
+            cpu_pause()
         end
         var old_pp: Int = load_int(v, co_old + 32)
         var old_psz: Int = load_int(v, co_old + 40)
@@ -355,7 +430,7 @@ end
 
 # Promote a cold catalog node into the 64-slot resident W^X JIT pool (caller holds state_lock)
 # Returns resident slot index [0..cap-1] or -1 if admission-bypassed / non-JIT
-unsafe func promote_node_locked(v: Buffer, reg_idx: Int, force_admit: Bool) -> Int
+unsafe func promote_node_locked(raw: Int, v: Buffer, reg_idx: Int, force_admit: Bool) -> Int
     var co: Int = V_OFF_CAT() + reg_idx * 96
     var existing: Int = load_int(v, co + 72)
     if existing >= 0 then
@@ -394,14 +469,14 @@ unsafe func promote_node_locked(v: Buffer, reg_idx: Int, force_admit: Bool) -> I
         s = s + 1
     end
     if chosen < 0 then
-        # Evict victim with smallest (freq * 16 + recent_bonus)
+        # Evict victim with smallest (freq * 64 - age)
         var best_score: Int = 9223372036854775800
         var clk: Int = load_int(v, 96)
         s = 0
         while s < cap_n do
             var so: Int = V_OFF_HOT() + s * 128
             var age: Int = clk - load_int(v, so + 64)
-            var fq: Int = load_int(v, so + 72)
+            var fq: Int = load_int(v, so + 72) + atomic_load64(raw + 16 + V_OFF_HOT_PIN() + s * 64 + 8)
             var score: Int = fq * 64 - age
             if score < best_score then
                 best_score = score
@@ -410,8 +485,7 @@ unsafe func promote_node_locked(v: Buffer, reg_idx: Int, force_admit: Bool) -> I
             s = s + 1
         end
         if chosen >= 0 then
-            store_int(v, V_OFF_HOT() + chosen * 128, 2)
-            free_hot_slot_jit(v, chosen)
+            free_hot_slot_jit(raw, v, chosen)
             store_int(v, 32, load_int(v, 32) - 1)
             store_int(v, 72, load_int(v, 72) + 1)
         end
@@ -439,8 +513,7 @@ unsafe func promote_node_locked(v: Buffer, reg_idx: Int, force_admit: Bool) -> I
         if v_slot < 0 then
             break
         end
-        store_int(v, V_OFF_HOT() + v_slot * 128, 2)
-        free_hot_slot_jit(v, v_slot)
+        free_hot_slot_jit(raw, v, v_slot)
         store_int(v, 32, load_int(v, 32) - 1)
         store_int(v, 72, load_int(v, 72) + 1)
     end
@@ -453,7 +526,7 @@ unsafe func promote_node_locked(v: Buffer, reg_idx: Int, force_admit: Bool) -> I
     var clk2: Int = load_int(v, 96) + 1
     store_int(v, 96, clk2)
 
-    store_int(v, dst + 0, 2)
+    atomic_store64(raw + 16 + dst, 2)
     store_int(v, dst + 8, nh)
     store_int(v, dst + 16, ilen)
     store_int(v, dst + 24, reg_idx)
@@ -481,12 +554,15 @@ unsafe func promote_node_locked(v: Buffer, reg_idx: Int, force_admit: Bool) -> I
         store_int(v, 40, load_int(v, 32))
     end
     store_int(v, 48, load_int(v, 48) + psz)
-    store_int(v, dst + 0, 1)
+    var hp_chosen: Int = raw + 16 + V_OFF_HOT_PIN() + chosen * 64
+    atomic_store64(hp_chosen + 8, 0)
+    v_pin_open(hp_chosen)
+    atomic_store64(raw + 16 + dst, 1)
     return chosen
 end
 
 # Update Markov-2 `(prev2, prev1) -> cur` transition & optionally pre-warm predicted next node!
-func markov2_observe_and_prefetch_locked(v: Buffer, cur_idx: Int) -> Unit
+unsafe func markov2_observe_and_prefetch_locked(raw: Int, v: Buffer, cur_idx: Int) -> Unit
     var p2: Int = load_int(v, 104)
     var p1: Int = load_int(v, 112)
     if p2 >= 0 and p1 >= 0 then
@@ -522,7 +598,7 @@ func markov2_observe_and_prefetch_locked(v: Buffer, cur_idx: Int) -> Unit
             if pred_idx >= 0 and pred_idx < load_int(v, 24) then
                 var pco: Int = V_OFF_CAT() + pred_idx * 96
                 if load_int(v, pco + 72) < 0 and load_int(v, 32) < load_int(v, 8) then
-                    var ps: Int = promote_node_locked(v, pred_idx, true)
+                    var ps: Int = promote_node_locked(raw, v, pred_idx, true)
                     if ps >= 0 then
                         store_int(v, pco + 80, 1)
                         store_int(v, 120, load_int(v, 120) + 1)
@@ -533,14 +609,54 @@ func markov2_observe_and_prefetch_locked(v: Buffer, cur_idx: Int) -> Unit
     end
 end
 
-# Lock-free hot lookup: returns resident slot index [0..cap-1] or -1 on miss!
+# Lock-free hot lookup + atomic reader pin: returns pinned resident slot [0..cap-1] or -1 on miss!
+# Caller MUST call `vault_unpin_hot_slot(raw, slot)` when `slot >= 0`.
+export unsafe func vault_hot_probe_and_pin_lockfree(raw: Int, node_id_ptr: Int, node_id_len: Int, node_hash: Int) -> Int
+    if node_id_len > 24 then
+        return -1
+    end
+    var v: Buffer = raw_buffer_view(raw)
+    var cap_n: Int = load_int(v, 8)
+    var s: Int = 0
+    while s < cap_n do
+        var so: Int = V_OFF_HOT() + s * 128
+        if atomic_load64(raw + 16 + so) == 1 and load_int(v, so + 8) == node_hash and load_int(v, so + 16) == node_id_len then
+            if inline_id_matches(v, so, node_id_ptr, node_id_len) then
+                var hp_addr: Int = raw + 16 + V_OFF_HOT_PIN() + s * 64
+                if v_pin_try_acquire(hp_addr) then
+                    # Re-verify state & identity AFTER pinning (zero ABA / zero eviction race!)
+                    if atomic_load64(raw + 16 + so) == 1 and load_int(v, so + 8) == node_hash and load_int(v, so + 16) == node_id_len and inline_id_matches(v, so, node_id_ptr, node_id_len) then
+                        return s
+                    end
+                    v_pin_release(hp_addr)
+                end
+            end
+        end
+        s = s + 1
+    end
+    return -1
+end
+
+export unsafe func vault_unpin_hot_slot(raw: Int, slot: Int) -> Unit
+    if raw != 0 and slot >= 0 and slot < V_MAX_RES() then
+        v_pin_release(raw + 16 + V_OFF_HOT_PIN() + slot * 64)
+    end
+end
+
+export unsafe func vault_unpin_cold_vm(raw: Int) -> Unit
+    if raw != 0 then
+        var _c: Int = atomic_add64(raw + 16 + V_OFF_COLD_PIN(), -1)
+    end
+end
+
+# Legacy probe wrapper (kept for compatibility)
 export unsafe func vault_hot_probe_lockfree(raw: Int, node_id_ptr: Int, node_id_len: Int, node_hash: Int) -> Int
     var v: Buffer = raw_buffer_view(raw)
     var cap_n: Int = load_int(v, 8)
     var s: Int = 0
     while s < cap_n do
         var so: Int = V_OFF_HOT() + s * 128
-        if load_int(v, so + 0) == 1 and load_int(v, so + 8) == node_hash and load_int(v, so + 16) == node_id_len and node_id_len <= 24 then
+        if atomic_load64(raw + 16 + so) == 1 and load_int(v, so + 8) == node_hash and load_int(v, so + 16) == node_id_len and node_id_len <= 24 then
             if inline_id_matches(v, so, node_id_ptr, node_id_len) then
                 return s
             end
@@ -550,7 +666,7 @@ export unsafe func vault_hot_probe_lockfree(raw: Int, node_id_ptr: Int, node_id_
     return -1
 end
 
-# Execute a hot resident slot directly via W^X JIT (ZERO locks, ZERO heap alloc!)
+# Execute a PINNED hot resident slot directly via W^X JIT (ZERO locks, ZERO heap alloc, ZERO shared cache-line bouncing!)
 export unsafe func vault_exec_hot_slot(
     raw: Int, slot: Int,
     in_ptr: Int, in_len: Int, out_ptr: Int, out_cap: Int, out_written: Int,
@@ -564,13 +680,13 @@ export unsafe func vault_exec_hot_slot(
     if rx == 0 or in_len != ib or out_cap < ob then
         return 2
     end
-    store_int(v, 56, load_int(v, 56) + 1)
-    store_int(v, so + 72, load_int(v, so + 72) + 1)
+    var _h: Int = atomic_add64(raw + 16 + V_OFF_HOT_PIN() + slot * 64 + 8, 1)
     return jit.jit_exec_raw_reentrant_out(rx, ib, ob, 1, in_ptr, out_ptr, out_written, eff_insts, cptr, tls_buf)
 end
 
 # Cold-miss handler (caller holds state_lock): finds catalog node, promotes/bypasses, observes Markov-2,
-# and writes `[0]=mode(1=hot_jit, 2=vm_fallback, 0=not_found), [8]=rx_or_prog_ptr, [16]=fn_id, [24]=ib, [32]=ob` into `out_exec`!
+# PINS the returned execution target BEFORE returning so caller can safely unlock state_lock before executing!
+# Writes `[0]=mode(1=hot_jit [hot_slot pinned!], 2=vm_fallback [cold_vm pinned!], 0=not_found), [8]=rx_or_prog_ptr, [16]=slot_or_fn_id, [24]=ib, [32]=ob` into `out_exec`!
 export unsafe func vault_resolve_miss_locked(
     raw: Int, node_id_ptr: Int, node_id_len: Int, node_hash: Int, out_exec: Buffer
 ) -> Int
@@ -598,33 +714,39 @@ export unsafe func vault_resolve_miss_locked(
     # Check if already promoted by another thread or Markov-2 prefetch
     var cur_slot: Int = load_int(v, co_f + 72)
     if cur_slot >= 0 then
-        var so_e: Int = V_OFF_HOT() + cur_slot * 128
         if load_int(v, co_f + 80) != 0 then
             store_int(v, co_f + 80, 0)
             store_int(v, 128, load_int(v, 128) + 1)
         end
-        store_int(v, 56, load_int(v, 56) + 1)
-        store_int(out_exec, 0, 1)
-        store_int(out_exec, 8, load_int(v, so_e + 32))
-        store_int(out_exec, 16, cur_slot)
-        store_int(out_exec, 24, load_int(v, so_e + 40))
-        store_int(out_exec, 32, load_int(v, so_e + 48))
-        markov2_observe_and_prefetch_locked(v, found)
-        return 0
+        markov2_observe_and_prefetch_locked(raw, v, found)
+        var fslot_e: Int = load_int(v, co_f + 72)
+        if fslot_e >= 0 and v_pin_try_acquire(raw + 16 + V_OFF_HOT_PIN() + fslot_e * 64) then
+            var so_e: Int = V_OFF_HOT() + fslot_e * 128
+            var _he: Int = atomic_add64(raw + 16 + V_OFF_HOT_PIN() + fslot_e * 64 + 8, 1)
+            store_int(out_exec, 0, 1)
+            store_int(out_exec, 8, load_int(v, so_e + 32))
+            store_int(out_exec, 16, fslot_e)
+            store_int(out_exec, 24, load_int(v, so_e + 40))
+            store_int(out_exec, 32, load_int(v, so_e + 48))
+            return 0
+        end
+    else
+        store_int(v, 64, load_int(v, 64) + 1)
+        var _ns: Int = promote_node_locked(raw, v, found, false)
+        markov2_observe_and_prefetch_locked(raw, v, found)
+        var fslot_n: Int = load_int(v, co_f + 72)
+        if fslot_n >= 0 and v_pin_try_acquire(raw + 16 + V_OFF_HOT_PIN() + fslot_n * 64) then
+            var so_n: Int = V_OFF_HOT() + fslot_n * 128
+            store_int(out_exec, 0, 1)
+            store_int(out_exec, 8, load_int(v, so_n + 32))
+            store_int(out_exec, 16, fslot_n)
+            store_int(out_exec, 24, load_int(v, so_n + 40))
+            store_int(out_exec, 32, load_int(v, so_n + 48))
+            return 0
+        end
     end
-    store_int(v, 64, load_int(v, 64) + 1)
-    var new_slot: Int = promote_node_locked(v, found, false)
-    markov2_observe_and_prefetch_locked(v, found)
-    if new_slot >= 0 then
-        var so_n: Int = V_OFF_HOT() + new_slot * 128
-        store_int(out_exec, 0, 1)
-        store_int(out_exec, 8, load_int(v, so_n + 32))
-        store_int(out_exec, 16, new_slot)
-        store_int(out_exec, 24, load_int(v, so_n + 40))
-        store_int(out_exec, 32, load_int(v, so_n + 48))
-        return 0
-    end
-    # Admission-bypassed cold node: execute via Pure-Jin VM without evicting hot resident slots!
+    # Admission-bypassed cold node: pin cold VM counter before caller unlocks state_lock!
+    var _cp: Int = atomic_add64(raw + 16 + V_OFF_COLD_PIN(), 1)
     store_int(out_exec, 0, 2)
     store_int(out_exec, 8, load_int(v, co_f + 32))
     store_int(out_exec, 16, load_int(v, co_f + 24))
@@ -641,6 +763,13 @@ export unsafe func vault_metrics_json(raw: Int) -> Bytes
     if load_int(v, 0) == 0 then
         return "{\"ok\":false,\"code\":\"InvalidHandle\",\"message\":\"invalid vault handle\"}"
     end
+    var total_hits: Int = load_int(v, 56)
+    var cap_m: Int = load_int(v, 8)
+    var si_m: Int = 0
+    while si_m < cap_m do
+        total_hits = total_hits + atomic_load64(raw + 16 + V_OFF_HOT_PIN() + si_m * 64 + 8)
+        si_m = si_m + 1
+    end
     var b: Buffer = buffer_new(768)
     var _i: Int = bb.init(b)
     var _p0: Int = bb.push_bytes(b, "{\"ok\":true,\"registered_nodes\":")
@@ -656,7 +785,7 @@ export unsafe func vault_metrics_json(raw: Int) -> Bytes
     var _pa: Int = bb.push_bytes(b, ",\"max_resident_bytes\":")
     var _pb: Int = bb.push_int(b, load_int(v, 16))
     var _pc: Int = bb.push_bytes(b, ",\"hits\":")
-    var _pd: Int = bb.push_int(b, load_int(v, 56))
+    var _pd: Int = bb.push_int(b, total_hits)
     var _pe: Int = bb.push_bytes(b, ",\"misses\":")
     var _pf: Int = bb.push_int(b, load_int(v, 64))
     var _pg: Int = bb.push_bytes(b, ",\"evictions\":")
