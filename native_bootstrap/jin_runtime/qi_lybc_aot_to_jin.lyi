@@ -1391,6 +1391,8 @@ func emit_function(ob: Buffer, pos_box: Buffer, prog: Buffer, const_sid_map: Buf
     end
     if prog_fn_name_eq(prog, fi, "link_and_preprocess") then
         var fn_cnt_lp: Int = load_int(prog, 16)
+        var id_q4has: Int = -1
+        var id_q4pass: Int = -1
         var id_pol: Int = -1
         var id_ii: Int = -1
         var id_farr: Int = -1
@@ -1398,6 +1400,12 @@ func emit_function(ob: Buffer, pos_box: Buffer, prog: Buffer, const_sid_map: Buf
         var id_ila: Int = -1
         var fk_lp: Int = 0
         while fk_lp < fn_cnt_lp do
+            if prog_fn_name_eq(prog, fk_lp, "q4_has_v4_constructs") then
+                id_q4has = fk_lp
+            end
+            if prog_fn_name_eq(prog, fk_lp, "desugar_qi_v4_pass") then
+                id_q4pass = fk_lp
+            end
             if prog_fn_name_eq(prog, fk_lp, "desugar_policy_tables") then
                 id_pol = fk_lp
             end
@@ -1416,7 +1424,15 @@ func emit_function(ob: Buffer, pos_box: Buffer, prog: Buffer, const_sid_map: Buf
             fk_lp = fk_lp + 1
         end
         if id_pol >= 0 and id_ii >= 0 and id_farr >= 0 and id_gen >= 0 and id_ila >= 0 then
-            emit_str(ob, pos_box, "var lm_fast: Int = kv.aot_link_and_merge(prog, vm, vb, p0)\nif lm_fast >= 0 then\n    var lm_fl: Int = load_int(vm, 392)\n    var lm_cur: Int = lm_fast\n    if bit_and(lm_fl, 1) != 0 then\n        var lm_r1: Int = qf_")
+            emit_str(ob, pos_box, "var lm_fast: Int = kv.aot_link_and_merge(prog, vm, vb, p0)\nif lm_fast >= 0 then\n    var lm_fl: Int = load_int(vm, 392)\n    var lm_cur: Int = lm_fast\n")
+            if id_q4has >= 0 and id_q4pass >= 0 then
+                emit_str(ob, pos_box, "    if qf_")
+                emit_int(ob, pos_box, id_q4has)
+                emit_str(ob, pos_box, "(prog, vm, vb, lm_cur) != 0 then\n        var lm_r0: Int = qf_")
+                emit_int(ob, pos_box, id_q4pass)
+                emit_str(ob, pos_box, "(prog, vm, vb, lm_cur)\n        if rf(vm, lm_r0, 0) == 0 then\n            return lm_r0\n        end\n        lm_cur = rf(vm, lm_r0, 2)\n        lm_fl = bit_or(lm_fl, 1)\n    end\n")
+            end
+            emit_str(ob, pos_box, "    if bit_and(lm_fl, 1) != 0 then\n        var lm_r1: Int = qf_")
             emit_int(ob, pos_box, id_pol)
             emit_str(ob, pos_box, "(prog, vm, vb, lm_cur)\n        if rf(vm, lm_r1, 0) == 0 then\n            return lm_r1\n        end\n        lm_cur = rf(vm, lm_r1, 2)\n    end\n    if bit_and(lm_fl, 2) != 0 then\n        var lm_r2: Int = qf_")
             emit_int(ob, pos_box, id_ii)

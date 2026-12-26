@@ -456,6 +456,24 @@ export func cmd_explain(code: Bytes) -> Int
         out_ln("  Fix:    Adjust the arm return expression or run `qi-native policy-report <file> --json`.")
         return 0
     end
+    if eq(code, "QI4901") then
+        out_ln("[QI4901] 5D Dimensional Vortex (Unit Mismatch) / 跨量纲旋涡（单位不兼容或缺失）")
+        out_ln("  Cause:  An `意图`/`intent` mixed incompatible unit families (e.g. `万分比` vs `步`, `元` vs `毫秒`), used an unknown unit, or omitted a unit on a non-zero physical literal.")
+        out_ln("  Fix:    Align both sides to the same unit family or declare custom units via `量纲 <名> = <基量纲>`.")
+        return 0
+    end
+    if eq(code, "QI4902") then
+        out_ln("[QI4902] 5D Epistemic Leak Vortex / 五态认知泄漏旋涡")
+        out_ln("  Cause:  An `Epistemic`/`五态` field received a raw integer instead of `实证/直觉/假说/模糊/未知`, or an arm promoted to `实证` without satisfying its `格林` conservation premise.")
+        out_ln("  Fix:    Use native `五态` states and ensure earlier rejection arms guarantee the `格林` epistemic law before emitting `实证`.")
+        return 0
+    end
+    if eq(code, "QI4903") then
+        out_ln("[QI4903] 5D Green Conservation / Irrotational Vortex / 格林闭环守恒旋涡 (curl != 0)")
+        out_ln("  Cause:  A decision arm violates a `格林`/`green` `无旋`/`irrotational` or `守恒`/`conserve` law across the input->output boundary.")
+        out_ln("  Fix:    Reorder priority arms, add missing guard combinations, or fix the violating output expression; inspect via `qi-native policy-report <file> --json`.")
+        return 0
+    end
     if eq(code, "QI4102") or eq(code, "-900002") or eq(code, "VM_ERR_LAYOUT_MISMATCH") or eq(code, "2") then
         out_ln("[QI4102 / -900002 / VM_ERR_LAYOUT_MISMATCH (rc=2)] Argument Type or POD Layout Mismatch / 跨语言调用参数类型或内存布局不匹配")
         out_ln("  Cause:  Host passed wrong argument count, wrong type (e.g. String passed to Int param), or wrong `@layout(c)` POD byte size.")
@@ -513,6 +531,8 @@ export func cmd_spec(as_json: Bool) -> Int
         out_ln("  * Lists: `建立整数清单 分数。` / `把 10 加入 分数。` / `清单长度 分数` / `分数的长度` / `逐项遍历 分数 中的 项：... 结束`")
         out_ln("  * Steps: `定义 双倍(数: 整数) -> 整数：返回 数 乘 2。结束` / `双倍(5)`")
         out_ln("  * Flow:  `如果/否则如果/否则：...结束`, `重复N次：...结束`, `当条件：...结束`, `跳出`/`继续`, `增加`/`减少`, `取余`, `确认`, `输出`")
+        out_ln("- 5D Intent & Static Green Curl Prover (`意图`/`升维`/`降维`/`格林`/`量纲`/`相位`/`五态`):")
+        out_ln("  * Built-in + custom `量纲` units (`QI4901`), native `五态` epistemic states (`QI4902`), `无旋`/`守恒` Green laws (`QI4903`), auto-inherited `.qicart v4` `预算`/`权限`.")
         out_ln("- Zero-copy POD ABI: `@layout(c, size = N) pub struct ...` -> W^X x86-64 JIT & Universal AVX-512F DLUT1.")
         out_ln("- Zero-alloc text scan: `BytesView` + compile-time Auto-AC `.lybc v17` `.rodata_tbl` (AVX2 Teddy).")
         out_ln("- Policy audit & corpora: `policy-report --json --strict`, `jqc1 pack|verify`, `export-jqf1`, `pcc-bench --export-table`.")

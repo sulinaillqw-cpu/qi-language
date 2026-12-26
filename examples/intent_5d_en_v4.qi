@@ -1,0 +1,51 @@
+// Qi v4.0 Phase 4.1 English Isomorphic 5D Intent Example:
+// Custom units, phase channel, Epistemic 5-state, cross-boundary conservation (`granted <= remaining`),
+// and `.qicart v4` budget/caps auto-inheritance.
+
+unit Credit = cent
+unit Bandwidth = B / s
+phase Channel = Public | Internal | Restricted
+
+intent QuotaDispatch
+  lift QuotaReq {
+    epistemic: Epistemic
+    channel: Channel
+    remaining: 0..=1000000 Credit
+    requested: 0..=1000000 Credit
+    latency: 0..=60000 ms
+  }
+  lower QuotaVerdict {
+    allow: 0..=1 flag
+    granted: 0..=500000 Credit
+    out_state: Epistemic
+  }
+  green {
+    irrotational epistemic != Known => allow == 0 && out_state == Unknown
+    irrotational latency > 2 s => allow == 0
+    irrotational remaining >= 0 Credit => granted <= remaining
+    conserve allow == 1 only_if epistemic == Known && latency <= 2000 ms
+  }
+  budget 3000us, caps read, audio
+
+  when epistemic != Known       => QuotaVerdict(allow: 0, granted: 0 Credit, out_state: Unknown)
+  when latency > 2 s            => QuotaVerdict(allow: 0, granted: 0 Credit, out_state: Ambiguous)
+  when remaining < 100 yuan     => QuotaVerdict(allow: 0, granted: 0 Credit, out_state: Known)
+  when requested > 5000 yuan    => QuotaVerdict(allow: 0, granted: 0 Credit, out_state: Known)
+  when remaining >= 5000 yuan   => QuotaVerdict(allow: 1, granted: 100 yuan, out_state: Known)
+  else                          => QuotaVerdict(allow: 1, granted: remaining - 50 yuan, out_state: Known)
+end
+
+pub fun main() -> Int {
+  let ok1 = QuotaDispatch(QuotaReq(epistemic: Known, channel: Public, remaining: 600000, requested: 10000, latency: 500))
+  assert(ok1.allow == 1 && ok1.granted == 10000 && ok1.out_state == Known)
+
+  let ok2 = QuotaDispatch(QuotaReq(epistemic: Known, channel: Internal, remaining: 20000, requested: 10000, latency: 500))
+  assert(ok2.allow == 1 && ok2.granted == 15000 && ok2.out_state == Known)
+
+  let slow = QuotaDispatch(QuotaReq(epistemic: Known, channel: Public, remaining: 600000, requested: 10000, latency: 2500))
+  assert(slow.allow == 0 && slow.granted == 0 && slow.out_state == Ambiguous)
+
+  let unk = QuotaDispatch(QuotaReq(epistemic: Hypothesis, channel: Restricted, remaining: 600000, requested: 10000, latency: 100))
+  assert(unk.allow == 0 && unk.granted == 0 && unk.out_state == Unknown)
+  return 0
+}

@@ -7128,6 +7128,8 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
         var c_out: Bytes = ""
         var c_fmt: Bytes = "v2"
         var c_cap_mask_s: Bytes = ""
+        var c_has_cap: Bool = false
+        var c_has_tms: Bool = false
         var c_pol_ver: Int = 1
         var c_rev_ep: Int = 0
         var c_mvp: Int = 0
@@ -7169,6 +7171,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                                             pi = pi + 2
                                         else
                                             if str_eq(a, "--permissions") and pi + 1 < ac then
+                                                c_has_cap = true
                                                 if byte_count(c_perms) > 0 then
                                                     c_perms = concat3(c_perms, ",", get_arg(pi + 1))
                                                 else
@@ -7185,6 +7188,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                                                         pi = pi + 2
                                                     else
                                                         if str_eq(a, "--timeout-ms") and pi + 1 < ac then
+                                                            c_has_tms = true
                                                             c_tms = parse_int_arg(get_arg(pi + 1), 1000)
                                                             pi = pi + 2
                                                         else
@@ -7213,6 +7217,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                                                                                     pi = pi + 2
                                                                                 else
                                                                                     if str_eq(a, "--cap-mask") and pi + 1 < ac then
+                                                                                        c_has_cap = true
                                                                                         if byte_count(c_cap_mask_s) > 0 then
                                                                                             c_cap_mask_s = concat3(c_cap_mask_s, ",", get_arg(pi + 1))
                                                                                         else
@@ -7313,6 +7318,40 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                 return 4
             end
             var cap_m4: Int = load_int(cap_m4_buf, 0)
+            # Qi v4.0: auto-inherit `预算` (`timeout_ms`) & `权限` (`cap_mask`) from `意图`/`intent` when CLI flags omitted
+            if byte_count(c_src) > 0 and ((not c_has_cap) or (not c_has_tms)) then
+                var mlb_v4: Buffer = buffer_new(8)
+                var msb_v4: Buffer = build_bundled_source(c_src, "//@@BINDGEN:intent-v4-meta\n", mlb_v4)
+                if load_int(mlb_v4, 0) > 0 then
+                    var rlb_v4: Buffer = buffer_new(8)
+                    var rb_v4: Buffer = invoke_qic_str_fn(load_qic_v2_prog(), "bindgen_jin_entry", msb_v4, load_int(mlb_v4, 0), rlb_v4)
+                    var rlen_v4: Int = load_int(rlb_v4, 0)
+                    if rlen_v4 > 3 and to_int(buffer_get(rb_v4, 0)) == 79 and to_int(buffer_get(rb_v4, 1)) == 75 and to_int(buffer_get(rb_v4, 2)) == 58 then
+                        var meta_s: Bytes = buffer_bytes(rb_v4, 3, rlen_v4 - 3)
+                        var mn4: Int = byte_count(meta_s)
+                        var bar1: Int = 0
+                        while bar1 < mn4 and to_int(byte_at(meta_s, bar1)) != 124 do
+                            bar1 = bar1 + 1
+                        end
+                        var bar2: Int = bar1 + 1
+                        while bar2 < mn4 and to_int(byte_at(meta_s, bar2)) != 124 do
+                            bar2 = bar2 + 1
+                        end
+                        if bar1 < mn4 then
+                            var inh_cap: Int = parse_int_arg(slice_bytes(meta_s, 0, bar1), 0)
+                            if (not c_has_cap) and inh_cap > 0 then
+                                cap_m4 = inh_cap
+                            end
+                            if bar2 <= mn4 and bar2 > bar1 + 1 then
+                                var inh_tms: Int = parse_int_arg(slice_bytes(meta_s, bar1 + 1, bar2), 0)
+                                if (not c_has_tms) and inh_tms > 0 then
+                                    c_tms = inh_tms
+                                end
+                            end
+                        end
+                    end
+                end
+            end
             return qcart.cmd_cartridge_sign_and_write_v4(c_id, c_ver, c_seq, c_entry, c_max_i, c_tms, cap_m4, c_pol_ver, c_rev_ep, c_mvp, art_buf, art_len, c_key, c_out, c_json)
         end
         return qcart.cmd_cartridge_sign_and_write(c_id, c_name, c_author, c_ver, c_seq, c_dom, c_desc, c_tags, c_perms, c_entry, c_max_i, c_tms, c_abi, art_buf, art_len, c_key, c_out, c_fmt, c_json)

@@ -1996,7 +1996,23 @@ export func aot_lex_source_fast(prog: Buffer, vm: Buffer, vb: Buffer, src_sid: I
                     end
                 end
             end
-            if (i + 1 < n and to_int(buffer_get(sbuf, src_base + i)) == 46 and to_int(buffer_get(sbuf, src_base + i + 1)) >= 48 and to_int(buffer_get(sbuf, src_base + i + 1)) <= 57) or (i < n and (to_int(buffer_get(sbuf, src_base + i)) == 101 or to_int(buffer_get(sbuf, src_base + i)) == 69)) then
+            var has_sci_e: Bool = false
+            if i < n and (to_int(buffer_get(sbuf, src_base + i)) == 101 or to_int(buffer_get(sbuf, src_base + i)) == 69) then
+                if i + 1 < n then
+                    var ec1: Int = to_int(buffer_get(sbuf, src_base + i + 1))
+                    if ec1 >= 48 and ec1 <= 57 then
+                        has_sci_e = true
+                    else
+                        if (ec1 == 43 or ec1 == 45) and i + 2 < n then
+                            var ec2: Int = to_int(buffer_get(sbuf, src_base + i + 2))
+                            if ec2 >= 48 and ec2 <= 57 then
+                                has_sci_e = true
+                            end
+                        end
+                    end
+                end
+            end
+            if (i + 1 < n and to_int(buffer_get(sbuf, src_base + i)) == 46 and to_int(buffer_get(sbuf, src_base + i + 1)) >= 48 and to_int(buffer_get(sbuf, src_base + i + 1)) <= 57) or has_sci_e then
                 var frac_digits: Int = 0
                 var sig_digits: Int = 0
                 var tmp_v: Int = ival

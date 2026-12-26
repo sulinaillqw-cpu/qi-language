@@ -582,8 +582,15 @@ fun lex_source(src: String) -> LexOut {
                     else if dc == 95 { i = i + 1 }
                     else { scanning_i = false }
                 }
-                if (i + 1 < n && string_char_at(src, i) == 46 && is_digit(string_char_at(src, i + 1))) ||
-                    (i < n && (string_char_at(src, i) == 101 || string_char_at(src, i) == 69)) {
+                let has_sci_exp = false
+                if i < n && (string_char_at(src, i) == 101 || string_char_at(src, i) == 69) {
+                    let e1 = if i + 1 < n { string_char_at(src, i + 1) } else { 0 }
+                    let e2 = if i + 2 < n { string_char_at(src, i + 2) } else { 0 }
+                    if is_digit(e1) || ((e1 == 43 || e1 == 45) && is_digit(e2)) {
+                        has_sci_exp = true
+                    }
+                }
+                if (i + 1 < n && string_char_at(src, i) == 46 && is_digit(string_char_at(src, i + 1))) || has_sci_exp {
                     let frac_digits = 0
                     let sig_digits = 0
                     let tmp_v = val
@@ -744,7 +751,7 @@ fun lex_source(src: String) -> LexOut {
         } else if ch == 125 || ch == 0xFF5D {
             toks = list_append(toks, Tok(k: 23, s: "}", v: 0, ln: line))
             i = i + 1
-        } else if ch == 44 || ch == 0xFF0C {
+        } else if ch == 44 || ch == 0xFF0C || ch == 0x3001 {
             toks = list_append(toks, Tok(k: 26, s: ",", v: 0, ln: line))
             i = i + 1
         } else if ch == 91 || ch == 0x3010 {

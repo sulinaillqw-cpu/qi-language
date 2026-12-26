@@ -1853,4 +1853,100 @@ try {
     Remove-Item -Recurse -Force $TmpG32 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 32/32 ZERO-RUST ZERO-PYTHON QI V3.4 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [33/33] Qi v4.0 Phase 4.1 Gate (5D Intent + Open Units + Epistemic + Green Curl QI4901-4903 + A/B Crucible + .qicart v4 Auto-Inherit) ==="
+$TmpG33 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g33-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG33 | Out-Null
+try {
+    $exCruc = Join-Path $Root "examples\intent_5d_crucible_v4.qi"
+    $exRel  = Join-Path $Root "examples\intent_5d_rel_query_v4.qi"
+    $exEn   = Join-Path $Root "examples\intent_5d_en_v4.qi"
+    $goldRel = Join-Path $Root "libraries\qi_ext\rel_query_guard\golden_rel_query_guard.jsonl"
+
+    # 33.1 Live run CN + EN 5D intents & verify Auto-AC AC_FLAG_ASCII_CI=2 in .rodata_tbl
+    & $QiNative run --no-cache $exCruc | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 33 CN intent_5d_crucible_v4 run failed ($LASTEXITCODE)" }
+    & $QiNative run --no-cache $exEn | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 33 EN intent_5d_en_v4 run failed ($LASTEXITCODE)" }
+    $crucLy = Join-Path $TmpG33 "cruc.lybc"
+    & $QiNative build --no-cache $exCruc -o $crucLy | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 33 build crucible failed" }
+    $crucBytes = [System.IO.File]::ReadAllBytes($crucLy)
+    $foundCi33 = $false
+    for ($bi = 0; $bi -le $crucBytes.Length - 16; $bi++) {
+        $ns = [BitConverter]::ToUInt32($crucBytes, $bi); $ss = [BitConverter]::ToUInt32($crucBytes, $bi + 4)
+        $fl = [BitConverter]::ToUInt32($crucBytes, $bi + 8); $rv = [BitConverter]::ToUInt32($crucBytes, $bi + 12)
+        if ($ns -ge 2 -and $ns -le 500 -and $ss -ge 1 -and $ss -le 8 -and $fl -eq 2 -and $rv -eq 0) { $foundCi33 = $true; break }
+    }
+    if (-not $foundCi33) { throw "Gate 33 intent_5d_crucible_v4 missing Auto-AC AC_FLAG_ASCII_CI=2 table" }
+
+    # 33.2 policy-report --json --strict green_curl verification
+    $prC = (& $QiNative policy-report $exCruc --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $prC.green_curl.intents_count -ne 2 -or $prC.green_curl.laws_checked -ne 3 -or $prC.green_curl.curl_vortices -ne 0 -or -not $prC.green_curl.irrotational) {
+        throw "Gate 33 crucible policy-report failed"
+    }
+    $prR = (& $QiNative policy-report $exRel --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $prR.green_curl.intents_count -ne 1 -or $prR.green_curl.laws_checked -ne 6 -or $prR.green_curl.curl_vortices -ne 0 -or -not $prR.green_curl.irrotational) {
+        throw "Gate 33 rel_query_v4 policy-report failed"
+    }
+    $prE = (& $QiNative policy-report $exEn --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $prE.green_curl.intents_count -ne 1 -or $prE.green_curl.laws_checked -ne 4 -or $prE.green_curl.curl_vortices -ne 0 -or -not $prE.green_curl.irrotational) {
+        throw "Gate 33 en_v4 policy-report failed"
+    }
+
+    # 33.3 Objective A/B parity (30/30 golden replay) + AVX-512F DLUT1 & .jinpcc bit-exact code_bytes
+    Assert-QiReplay 'examples\intent_5d_rel_query_v4.qi' 'libraries\qi_ext\rel_query_guard\golden_rel_query_guard.jsonl' 30 1
+    $pccRelV4 = (& $QiNative pcc-bench $exRel --fn 裁决关系查询意图 --items 2048 --iters 20 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $pccRelV4 -notmatch "DLUT1_PCC_OK.*code_bytes=1314" -or $pccRelV4 -notmatch "tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23") {
+        throw "Gate 33 rel_query_v4 DLUT1/PCC failed: $pccRelV4"
+    }
+    $pccCrucV4 = (& $QiNative pcc-bench $exCruc --fn 假说证伪门禁 --items 2048 --iters 20 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $pccCrucV4 -notmatch "DLUT1_PCC_OK" -or $pccCrucV4 -notmatch "tamper_3of3=PASS parity_3way=73/73 witness_arms=11/11 witness_parity=11/11") {
+        throw "Gate 33 crucible DLUT1/PCC failed: $pccCrucV4"
+    }
+
+    # 33.4 qi.manifest/1 intents_5d + deduped capabilities + .qicart v4 budget/caps auto-inherit
+    $m33 = (& $QiNative bindgen $exCruc --lang manifest 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $m33.intents_5d.Count -ne 2 -or $m33.capabilities.bitmask -ne 1 -or $m33.capabilities.declared.Count -ne 1 -or $m33.capabilities.declared[0] -ne "read") {
+        throw "Gate 33 manifest intents_5d failed"
+    }
+    $kPriv33 = Join-Path $TmpG33 "k33.priv"
+    $kPub33  = Join-Path $TmpG33 "k33.pub"
+    $cart33  = Join-Path $TmpG33 "quota33.qicart"
+    & $QiNative cartridge keygen --private $kPriv33 --public $kPub33 --force | Out-Null
+    $pk33 = (& $QiNative cartridge pack --format v4 --id g33-quota --version 1.0.0 --source $exEn --entry QuotaDispatch --sign-key $kPriv33 --out $cart33 --force --json 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $pk33.ok -or $pk33.schema_version -ne 4 -or -not $pk33.signature_valid -or $pk33.cap_mask -ne 33 -or $pk33.timeout_ms -ne 3) {
+        throw "Gate 33 .qicart v4 auto-inherit failed: $($pk33 | ConvertTo-Json -Compress)"
+    }
+
+    # 33.5 6-bug Green Curl static rejection proofs (QI4901 / QI4902 / QI4903 / QI4801)
+    $rawCruc = [System.IO.File]::ReadAllText($exCruc)
+    $rawRel  = [System.IO.File]::ReadAllText($exRel)
+    $rawEn   = [System.IO.File]::ReadAllText($exEn)
+    $negCases = @(
+        @{ name = "unit_vortex";   src = ($rawCruc -replace '若 新颖度 < 1200 万分比', '若 新颖度 < 1200 步'); code = "QI4901" },
+        @{ name = "epi_raw_int";   src = ($rawCruc -replace '晋升态: 实证', '晋升态: 0'); code = "QI4902" },
+        @{ name = "epi_leak";      src = ($rawCruc -replace '若 稳定性 > 20 百分比 或 稳定性 < 0 万分比 => 裁决\(动作: 10, 晋升态: 未知\)', ''); code = "QI4902" },
+        @{ name = "pii_swallow";   src = ($rawRel  -replace '若 请求行数上限 == 0 且 \(列掩码标志 & 1\) != 0\s+=> 关系查询裁决32\(决策: 3, 原因码: 9141, 生效上限: 100 行, 风险等级: 1\)', ''); code = "QI4903" },
+        @{ name = "xbound_over";   src = ($rawEn   -replace 'granted: remaining - 50 yuan', 'granted: 200 yuan'); code = "QI4903" },
+        @{ name = "missing_else";  src = ($rawCruc -replace '其余\s+=> 裁决\(动作: 1,\s+晋升态: 假说\)', ''); code = "QI4801" }
+    )
+    foreach ($nc in $negCases) {
+        $nf = Join-Path $TmpG33 ("neg_" + $nc.name + ".qi")
+        [System.IO.File]::WriteAllText($nf, $nc.src, [System.Text.UTF8Encoding]::new($false))
+        $nr = (& $QiNative check --json $nf 2>&1 | Out-String) | ConvertFrom-Json
+        if ($nr.ok -or $nr.code -ne $nc.code) {
+            throw "Gate 33 negative case $($nc.name) expected $($nc.code), got ok=$($nr.ok) code=$($nr.code)"
+        }
+    }
+    $sp33 = (& $QiNative spec --ai --json 2>&1 | Out-String) | ConvertFrom-Json
+    if (-not ($sp33.core_pillars -contains "intent_5d_green_curl")) { throw "Gate 33 spec missing intent_5d_green_curl" }
+    foreach ($ec in @("QI4901", "QI4902", "QI4903")) {
+        $eo = (& $QiNative explain $ec 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $eo -notmatch $ec) { throw "Gate 33 explain $ec failed" }
+    }
+    Write-Host "  [V40_PHASE41_GATE_OK] cn_en_intents=PASS ac_ci=2 replay_30=PASS dlut1_exact=1314B qicart_v4_inherit=cap33_t3ms neg_green_curl=6/6"
+} finally {
+    Remove-Item -Recurse -Force $TmpG33 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 33/33 ZERO-RUST ZERO-PYTHON QI V3.4+V4.0-P4.1 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

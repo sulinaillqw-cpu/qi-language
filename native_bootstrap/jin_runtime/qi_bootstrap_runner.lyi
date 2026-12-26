@@ -192,7 +192,7 @@ func main() -> Int
             out_ln(entry_name)
             return 4
         end
-        var ws: Buffer = vm.vm_full_new_scaled(268435456, 256)
+        var ws: Buffer = vm.vm_full_new_scaled(268435456, 512)
         var t0: Int = monotonic_ns()
         var rc: Int = vm.lybc_exec_str_view(prog_qic, ws, fid, src_buf, 0, ns, 2000000000, 0, cbox)
         var dt_ms: Int = (monotonic_ns() - t0) / 1000000

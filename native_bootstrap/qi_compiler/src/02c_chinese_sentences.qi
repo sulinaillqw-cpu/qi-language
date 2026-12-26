@@ -2323,7 +2323,7 @@ fun lex_entry(src: String) -> LexOut {
         } else { break }
     }
     if i < n && string_char_at(src,i) >= 128 {
-        if zh_at(src,i,"策略表") || zh_at(src,i,"异步") {
+        if zh_at(src,i,"策略表") || zh_at(src,i,"异步") || zh_at(src,i,"意图") || zh_at(src,i,"量纲") || zh_at(src,i,"相位") {
             return lex_source(src)
         }
         if zh_at(src,i,"枚举") || zh_at(src,i,"匹配") {

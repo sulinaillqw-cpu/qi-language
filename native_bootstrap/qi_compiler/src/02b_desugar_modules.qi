@@ -1315,14 +1315,16 @@ fun pol_check_field_ranges_expr(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int
     return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0)
 }
 
-fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
+fun analyze_policy_tables_report(raw_toks: List<Tok>, as_json: Bool) -> String {
+    let q4r = q4_desugar_and_verify(raw_toks, false)
+    let toks = q4r.toks
     let n = list_length(toks)
     let tbl_chunks = List<String>()
     let total_tables = 0
     let total_dead = 0
     let total_overlap = 0
     let total_empty = 0
-    let total_inv_err = 0
+    let total_inv_err = list_length(q4r.vortices)
     let fr_scan = pol_collect_field_ranges(toks)
     let frs = fr_scan.items
     if !fr_scan.ok {
@@ -1522,6 +1524,7 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
         res = res + ",\"dead_arms_count\":" + int_to_string(total_dead)
         res = res + ",\"overlaps_count\":" + int_to_string(total_overlap)
         res = res + ",\"invariant_violations_count\":" + int_to_string(total_inv_err)
+        res = res + ",\"green_curl\":" + q4_green_curl_json(q4r)
         res = res + ",\"tables\":["
         let ti = 0
         while ti < list_length(tbl_chunks) {
@@ -1531,7 +1534,12 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
         }
         return res + "]}\n"
     }
-    let out_t = "OK:POLICY_REPORT tables=" + int_to_string(total_tables) + " empty=" + int_to_string(total_empty) + " dead=" + int_to_string(total_dead) + " overlaps=" + int_to_string(total_overlap) + " inv_errors=" + int_to_string(total_inv_err) + "\n"
+    let out_t = "OK:POLICY_REPORT tables=" + int_to_string(total_tables) + " empty=" + int_to_string(total_empty) + " dead=" + int_to_string(total_dead) + " overlaps=" + int_to_string(total_overlap) + " inv_errors=" + int_to_string(total_inv_err) + " green_intents=" + int_to_string(list_length(q4r.intents)) + " green_laws=" + int_to_string(q4r.laws_checked) + " curl_vortices=" + int_to_string(list_length(q4r.vortices)) + "\n"
+    let vi_r = 0
+    while vi_r < list_length(q4r.vortices) {
+        out_t = out_t + "  [" + q4r.vortices[vi_r].code + "] " + q4r.vortices[vi_r].message + "\n"
+        vi_r = vi_r + 1
+    }
     let ti = 0
     while ti < list_length(tbl_chunks) {
         out_t = out_t + tbl_chunks[ti]
@@ -2988,6 +2996,15 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
             ci = ci + 1
         }
         merged = list_append(merged, mk_tok(99, "", 0, 1))
+    }
+
+    // Pass 0 (Qi v4.0): 5D Intent, Open Units, Native Epistemic (`五态`), Phase, & Static Green Curl Prover!
+    if q4_has_v4_constructs(merged) {
+        let q4p = desugar_qi_v4_pass(merged)
+        if !q4p.ok {
+            return q4p
+        }
+        merged = q4p.toks
     }
 
     // Fast 1-pass feature scan so we skip unnecessary token-stream copies!

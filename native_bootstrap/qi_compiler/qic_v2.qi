@@ -582,8 +582,15 @@ fun lex_source(src: String) -> LexOut {
                     else if dc == 95 { i = i + 1 }
                     else { scanning_i = false }
                 }
-                if (i + 1 < n && string_char_at(src, i) == 46 && is_digit(string_char_at(src, i + 1))) ||
-                    (i < n && (string_char_at(src, i) == 101 || string_char_at(src, i) == 69)) {
+                let has_sci_exp = false
+                if i < n && (string_char_at(src, i) == 101 || string_char_at(src, i) == 69) {
+                    let e1 = if i + 1 < n { string_char_at(src, i + 1) } else { 0 }
+                    let e2 = if i + 2 < n { string_char_at(src, i + 2) } else { 0 }
+                    if is_digit(e1) || ((e1 == 43 || e1 == 45) && is_digit(e2)) {
+                        has_sci_exp = true
+                    }
+                }
+                if (i + 1 < n && string_char_at(src, i) == 46 && is_digit(string_char_at(src, i + 1))) || has_sci_exp {
                     let frac_digits = 0
                     let sig_digits = 0
                     let tmp_v = val
@@ -744,7 +751,7 @@ fun lex_source(src: String) -> LexOut {
         } else if ch == 125 || ch == 0xFF5D {
             toks = list_append(toks, Tok(k: 23, s: "}", v: 0, ln: line))
             i = i + 1
-        } else if ch == 44 || ch == 0xFF0C {
+        } else if ch == 44 || ch == 0xFF0C || ch == 0x3001 {
             toks = list_append(toks, Tok(k: 26, s: ",", v: 0, ln: line))
             i = i + 1
         } else if ch == 91 || ch == 0x3010 {
@@ -2719,14 +2726,16 @@ fun pol_check_field_ranges_expr(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int
     return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 0)
 }
 
-fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
+fun analyze_policy_tables_report(raw_toks: List<Tok>, as_json: Bool) -> String {
+    let q4r = q4_desugar_and_verify(raw_toks, false)
+    let toks = q4r.toks
     let n = list_length(toks)
     let tbl_chunks = List<String>()
     let total_tables = 0
     let total_dead = 0
     let total_overlap = 0
     let total_empty = 0
-    let total_inv_err = 0
+    let total_inv_err = list_length(q4r.vortices)
     let fr_scan = pol_collect_field_ranges(toks)
     let frs = fr_scan.items
     if !fr_scan.ok {
@@ -2926,6 +2935,7 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
         res = res + ",\"dead_arms_count\":" + int_to_string(total_dead)
         res = res + ",\"overlaps_count\":" + int_to_string(total_overlap)
         res = res + ",\"invariant_violations_count\":" + int_to_string(total_inv_err)
+        res = res + ",\"green_curl\":" + q4_green_curl_json(q4r)
         res = res + ",\"tables\":["
         let ti = 0
         while ti < list_length(tbl_chunks) {
@@ -2935,7 +2945,12 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
         }
         return res + "]}\n"
     }
-    let out_t = "OK:POLICY_REPORT tables=" + int_to_string(total_tables) + " empty=" + int_to_string(total_empty) + " dead=" + int_to_string(total_dead) + " overlaps=" + int_to_string(total_overlap) + " inv_errors=" + int_to_string(total_inv_err) + "\n"
+    let out_t = "OK:POLICY_REPORT tables=" + int_to_string(total_tables) + " empty=" + int_to_string(total_empty) + " dead=" + int_to_string(total_dead) + " overlaps=" + int_to_string(total_overlap) + " inv_errors=" + int_to_string(total_inv_err) + " green_intents=" + int_to_string(list_length(q4r.intents)) + " green_laws=" + int_to_string(q4r.laws_checked) + " curl_vortices=" + int_to_string(list_length(q4r.vortices)) + "\n"
+    let vi_r = 0
+    while vi_r < list_length(q4r.vortices) {
+        out_t = out_t + "  [" + q4r.vortices[vi_r].code + "] " + q4r.vortices[vi_r].message + "\n"
+        vi_r = vi_r + 1
+    }
     let ti = 0
     while ti < list_length(tbl_chunks) {
         out_t = out_t + tbl_chunks[ti]
@@ -4392,6 +4407,15 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
             ci = ci + 1
         }
         merged = list_append(merged, mk_tok(99, "", 0, 1))
+    }
+
+    // Pass 0 (Qi v4.0): 5D Intent, Open Units, Native Epistemic (`五态`), Phase, & Static Green Curl Prover!
+    if q4_has_v4_constructs(merged) {
+        let q4p = desugar_qi_v4_pass(merged)
+        if !q4p.ok {
+            return q4p
+        }
+        merged = q4p.toks
     }
 
     // Fast 1-pass feature scan so we skip unnecessary token-stream copies!
@@ -6767,7 +6791,7 @@ fun lex_entry(src: String) -> LexOut {
         } else { break }
     }
     if i < n && string_char_at(src,i) >= 128 {
-        if zh_at(src,i,"策略表") || zh_at(src,i,"异步") {
+        if zh_at(src,i,"策略表") || zh_at(src,i,"异步") || zh_at(src,i,"意图") || zh_at(src,i,"量纲") || zh_at(src,i,"相位") {
             return lex_source(src)
         }
         if zh_at(src,i,"枚举") || zh_at(src,i,"匹配") {
@@ -6799,6 +6823,2425 @@ fun lex_entry(src: String) -> LexOut {
         }
     }
     return lex_source(src)
+}
+
+// =============================================================================
+// 02d_intent_5d_green.qi — Qi v4.0 "Lift · 5D Bulk · Green Loop · Lower"
+// Native First-Class 5D Intent, Open Units, Native Epistemic (`五态`),
+// S1 Phase Channels (`相位`), and Static Green Curl Prover (`QI4901..QI4903`)
+// =============================================================================
+// Strictly written in Qi-SelfCore (0% Rust, 0% Python, C2 == C3 self-hostable).
+//
+// Lowers:
+//   - `量纲` / `unit` open unit declarations (built-in + alias + scaled + compound)
+//   - `相位` / `phase` orthogonal channel declarations
+//   - `五态` / `Epistemic` native 5-state cognitive type (`实证=0..未知=4`)
+//   - `意图` / `intent` blocks (`升维/lift`, `降维/lower`, `格林/green`,
+//     `预算/budget`, `权限/caps`, `若/when`, `其余/else/default`, `结束/end`)
+//   into standard `@layout(c)` POD structs with `@range` bounds + static
+//   exhaustive `pub policy table` (so AVX-512F DLUT1, AVX2 Teddy Auto-AC,
+//   .jinpcc, .qicart v4, and baremetal-x64/arm64 AOT inherit 100% zero-tax!).
+
+struct Q4Unit {
+    name: String
+    family: String
+    scale: Int
+    is_bare_ok: Bool
+    is_epistemic: Bool
+}
+
+struct Q4Const {
+    name: String
+    family: String
+    val: Int
+    is_epistemic: Bool
+}
+
+struct Q4Field {
+    name: String
+    qi_type: String
+    has_range: Bool
+    lo: Int
+    hi: Int
+    unit_name: String
+    unit_family: String
+    unit_scale: Int
+    is_bare_ok: Bool
+    is_epistemic: Bool
+}
+
+struct Q4Vortex {
+    code: String
+    intent_name: String
+    line: Int
+    law_line: Int
+    message: String
+}
+
+struct Q4GreenLaw {
+    kind: Int      // 1 = irrotational (P => Q), 2 = conserve_only_if (Q only_if P), 3 = conserve_always (Q)
+    ln: Int
+    is_epistemic: Bool
+    prem_toks: List<Tok>
+    out_toks: List<Tok>
+    raw_text: String
+}
+
+struct Q4Arm {
+    ln: Int
+    is_default: Bool
+    cond_toks: List<Tok>
+    out_toks: List<Tok>
+}
+
+struct Q4IntentMeta {
+    name: String
+    in_struct: String
+    out_struct: String
+    budget_us: Int
+    caps_csv: String
+    caps_mask: Int
+    green_laws: Int
+    epistemic_fields_csv: String
+    field_units_json: String
+}
+
+struct Q4PassOut {
+    ok: Bool
+    err: String
+    toks: List<Tok>
+    intents: List<Q4IntentMeta>
+    laws_checked: Int
+    vortices: List<Q4Vortex>
+}
+
+struct Q4TokRes {
+    ok: Bool
+    err: String
+    toks: List<Tok>
+    vortices: List<Q4Vortex>
+}
+
+struct Q4ExprInfo {
+    ok: Bool
+    err: String
+    code: String
+    ln: Int
+    family: String
+    unit_name: String
+    scale: Int
+    is_bare_ok: Bool
+    is_epistemic: Bool
+    is_lit: Bool
+    lit_val: Int
+    has_explicit_unit: Bool
+    toks: List<Tok>
+}
+
+struct Q4BoundOpt {
+    has_lo: Bool
+    lo: Int
+    has_hi: Bool
+    hi: Int
+}
+
+struct Q4ParseIdx {
+    ok: Bool
+    err: String
+    next_pos: Int
+    field: Q4Field
+}
+
+// =============================================================================
+// 1. BILINGUAL KEYWORD & UNIT HELPERS
+// =============================================================================
+
+fun q4_is_unit_kw(s: String) -> Bool {
+    return s == "量纲" || s == "unit"
+}
+
+fun q4_is_phase_kw(s: String) -> Bool {
+    return s == "相位" || s == "phase"
+}
+
+fun q4_is_intent_kw(s: String) -> Bool {
+    return s == "意图" || s == "intent"
+}
+
+fun q4_is_lift_kw(s: String) -> Bool {
+    return s == "升维" || s == "lift"
+}
+
+fun q4_is_lower_kw(s: String) -> Bool {
+    return s == "降维" || s == "lower"
+}
+
+fun q4_is_green_kw(s: String) -> Bool {
+    return s == "格林" || s == "green"
+}
+
+fun q4_is_irrot_kw(s: String) -> Bool {
+    return s == "无旋" || s == "irrotational"
+}
+
+fun q4_is_conserve_kw(s: String) -> Bool {
+    return s == "守恒" || s == "conserve"
+}
+
+fun q4_is_only_if_kw(s: String) -> Bool {
+    return s == "仅当" || s == "only_if"
+}
+
+fun q4_is_budget_kw(s: String) -> Bool {
+    return s == "预算" || s == "budget"
+}
+
+fun q4_is_caps_kw(s: String) -> Bool {
+    return s == "权限" || s == "caps"
+}
+
+fun q4_is_when_tok(t: Tok) -> Bool {
+    return t.k == 1 && (t.s == "若" || t.s == "when")
+}
+
+fun q4_is_default_tok(t: Tok) -> Bool {
+    return (t.k == 1 && (t.s == "其余" || t.s == "default")) || t.k == 8
+}
+
+fun q4_is_end_tok(t: Tok) -> Bool {
+    return t.k == 1 && (t.s == "结束" || t.s == "end")
+}
+
+fun q4_is_epistemic_type(s: String) -> Bool {
+    return s == "五态" || s == "Epistemic"
+}
+
+fun q4_is_contains_any_kw(s: String) -> Bool {
+    return s == "含任意" || s == "contains_any"
+}
+
+fun q4_is_ignore_case_kw(s: String) -> Bool {
+    return s == "忽略大小写" || s == "ignore_case"
+}
+
+fun q4_has_v4_constructs(toks: List<Tok>) -> Bool {
+    let n = list_length(toks)
+    let i = 0
+    let bd = 0
+    while i < n {
+        let tk = toks[i].k
+        if tk == 22 { bd = bd + 1 }
+        else if tk == 23 && bd > 0 { bd = bd - 1 }
+        else if tk == 1 {
+            let s = toks[i].s
+            if q4_is_epistemic_type(s) {
+                return true
+            }
+            if bd == 0 && i + 1 < n && toks[i + 1].k == 1 {
+                if q4_is_intent_kw(s) || q4_is_unit_kw(s) || q4_is_phase_kw(s) {
+                    return true
+                }
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fun q4_builtin_units() -> List<Q4Unit> {
+    let us = List<Q4Unit>()
+    // Native Epistemic 5-state type
+    us = list_append(us, Q4Unit(name: "五态", family: "epistemic", scale: 1, is_bare_ok: false, is_epistemic: true))
+    us = list_append(us, Q4Unit(name: "Epistemic", family: "epistemic", scale: 1, is_bare_ok: false, is_epistemic: true))
+    // Time (base: us / 微秒)
+    us = list_append(us, Q4Unit(name: "微秒", family: "time", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "us", family: "time", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "毫秒", family: "time", scale: 1000, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "ms", family: "time", scale: 1000, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "秒", family: "time", scale: 1000000, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "s", family: "time", scale: 1000000, is_bare_ok: false, is_epistemic: false))
+    // Money (base: cent / 分)
+    us = list_append(us, Q4Unit(name: "分", family: "money", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "cent", family: "money", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "元", family: "money", scale: 100, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "yuan", family: "money", scale: 100, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "万元", family: "money", scale: 1000000, is_bare_ok: false, is_epistemic: false))
+    // Length (base: mm / 毫米)
+    us = list_append(us, Q4Unit(name: "毫米", family: "length", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "mm", family: "length", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "厘米", family: "length", scale: 10, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "cm", family: "length", scale: 10, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "米", family: "length", scale: 1000, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "m", family: "length", scale: 1000, is_bare_ok: false, is_epistemic: false))
+    // Ratio (base: bp / 万分比)
+    us = list_append(us, Q4Unit(name: "万分比", family: "ratio", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "bp", family: "ratio", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "百分比", family: "ratio", scale: 100, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "pct", family: "ratio", scale: 100, is_bare_ok: false, is_epistemic: false))
+    // Steps
+    us = list_append(us, Q4Unit(name: "步", family: "step", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "step", family: "step", scale: 1, is_bare_ok: false, is_epistemic: false))
+    // Bytes
+    us = list_append(us, Q4Unit(name: "字节", family: "bytes", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "B", family: "bytes", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "KiB", family: "bytes", scale: 1024, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "MiB", family: "bytes", scale: 1048576, is_bare_ok: false, is_epistemic: false))
+    // Angle
+    us = list_append(us, Q4Unit(name: "度", family: "angle", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "deg", family: "angle", scale: 1, is_bare_ok: false, is_epistemic: false))
+    // Discrete flags / counts / ids (incompatible with physical families, bare ints allowed)
+    us = list_append(us, Q4Unit(name: "标志", family: "flag", scale: 1, is_bare_ok: true, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "flag", family: "flag", scale: 1, is_bare_ok: true, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "行", family: "count", scale: 1, is_bare_ok: true, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "条", family: "count", scale: 1, is_bare_ok: true, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "项", family: "count", scale: 1, is_bare_ok: true, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "次", family: "count", scale: 1, is_bare_ok: true, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "row", family: "count", scale: 1, is_bare_ok: true, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "item", family: "count", scale: 1, is_bare_ok: true, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "编号", family: "id", scale: 1, is_bare_ok: true, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "号", family: "id", scale: 1, is_bare_ok: true, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "id", family: "id", scale: 1, is_bare_ok: true, is_epistemic: false))
+    return us
+}
+
+fun q4_builtin_consts() -> List<Q4Const> {
+    let cs = List<Q4Const>()
+    cs = list_append(cs, Q4Const(name: "实证", family: "epistemic", val: 0, is_epistemic: true))
+    cs = list_append(cs, Q4Const(name: "直觉", family: "epistemic", val: 1, is_epistemic: true))
+    cs = list_append(cs, Q4Const(name: "假说", family: "epistemic", val: 2, is_epistemic: true))
+    cs = list_append(cs, Q4Const(name: "模糊", family: "epistemic", val: 3, is_epistemic: true))
+    cs = list_append(cs, Q4Const(name: "未知", family: "epistemic", val: 4, is_epistemic: true))
+    cs = list_append(cs, Q4Const(name: "Known", family: "epistemic", val: 0, is_epistemic: true))
+    cs = list_append(cs, Q4Const(name: "Intuition", family: "epistemic", val: 1, is_epistemic: true))
+    cs = list_append(cs, Q4Const(name: "Hypothesis", family: "epistemic", val: 2, is_epistemic: true))
+    cs = list_append(cs, Q4Const(name: "Ambiguous", family: "epistemic", val: 3, is_epistemic: true))
+    cs = list_append(cs, Q4Const(name: "Unknown", family: "epistemic", val: 4, is_epistemic: true))
+    return cs
+}
+
+fun q4_find_unit(us: List<Q4Unit>, name: String) -> Int {
+    let i = list_length(us) - 1
+    while i >= 0 {
+        if us[i].name == name { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+fun q4_find_const(cs: List<Q4Const>, name: String) -> Int {
+    let i = list_length(cs) - 1
+    while i >= 0 {
+        if cs[i].name == name { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+fun q4_find_field(fs: List<Q4Field>, name: String) -> Int {
+    let i = 0
+    let n = list_length(fs)
+    while i < n {
+        if fs[i].name == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fun q4_cap_bit(tok: String) -> Int {
+    if tok == "纯计算" || tok == "无" || tok == "pure" || tok == "none" { return 0 }
+    if tok == "只读" || tok == "读" || tok == "read" || tok == "fs.read" { return 1 }
+    if tok == "可写" || tok == "写" || tok == "write" || tok == "fs.write" { return 2 }
+    if tok == "网络" || tok == "net" || tok == "network" { return 4 }
+    if tok == "执行" || tok == "进程" || tok == "exec" || tok == "process" { return 8 }
+    if tok == "显卡" || tok == "gpu" { return 16 }
+    if tok == "音频" || tok == "audio" { return 32 }
+    if tok == "模型" || tok == "model" { return 64 }
+    return -1
+}
+
+fun q4_cap_canon(tok: String) -> String {
+    let b = q4_cap_bit(tok)
+    if b == 0 { return "pure" }
+    if b == 1 { return "read" }
+    if b == 2 { return "write" }
+    if b == 4 { return "net" }
+    if b == 8 { return "exec" }
+    if b == 16 { return "gpu" }
+    if b == 32 { return "audio" }
+    if b == 64 { return "model" }
+    return ""
+}
+
+fun q4_slice_toks(toks: List<Tok>, s: Int, e: Int) -> List<Tok> {
+    let out = List<Tok>()
+    let i = s
+    while i < e {
+        out = list_append(out, toks[i])
+        i = i + 1
+    }
+    return out
+}
+
+fun q4_toks_preview(toks: List<Tok>, s: Int, e: Int) -> String {
+    let out = ""
+    let i = s
+    while i < e {
+        if i > s { out = out + " " }
+        let t = toks[i]
+        if t.k == 2 { out = out + int_to_string(t.v) }
+        else if t.k == 3 { out = out + "\"" + t.s + "\"" }
+        else { out = out + t.s }
+        i = i + 1
+    }
+    return out
+}
+
+// =============================================================================
+// 2. FIELD SPEC PARSER (`五态`, `PhaseName`, `lo..=hi [Unit]`, `Unit`, `Int`/`BytesView`)
+// =============================================================================
+
+fun q4_parse_field_spec(toks: List<Tok>, pos_in: Int, end_lim: Int, fname: String, units: List<Q4Unit>, phase_names: List<String>, phase_maxs: List<Int>) -> Q4ParseIdx {
+    let p = pos_in
+    let empty_f = Q4Field(name: fname, qi_type: "Int", has_range: false, lo: 0, hi: 0, unit_name: "", unit_family: "", unit_scale: 1, is_bare_ok: true, is_epistemic: false)
+    if p >= end_lim {
+        return Q4ParseIdx(ok: false, err: "QI4901: expected type/unit for field '" + fname + "'", next_pos: p, field: empty_f)
+    }
+    // 1. Native `五态` / `Epistemic`
+    if toks[p].k == 1 && q4_is_epistemic_type(toks[p].s) {
+        let f = Q4Field(name: fname, qi_type: "Int", has_range: true, lo: 0, hi: 4, unit_name: toks[p].s, unit_family: "epistemic", unit_scale: 1, is_bare_ok: false, is_epistemic: true)
+        return Q4ParseIdx(ok: true, err: "", next_pos: p + 1, field: f)
+    }
+    // 2. Bounded range `lo..=hi [Unit]` or `lo..hi [Unit]` (lo/hi may be negative)
+    let lo_p = p
+    let has_lo_num = false
+    let lo_v = 0
+    if lo_p < end_lim && toks[lo_p].k == 2 {
+        has_lo_num = true
+        lo_v = toks[lo_p].v
+        lo_p = lo_p + 1
+    } else if lo_p + 1 < end_lim && toks[lo_p].k == 38 && toks[lo_p + 1].k == 2 {
+        has_lo_num = true
+        lo_v = 0 - toks[lo_p + 1].v
+        lo_p = lo_p + 2
+    }
+    if has_lo_num && lo_p < end_lim && (toks[lo_p].k == 55 || toks[lo_p].k == 56) {
+        let is_inc = toks[lo_p].k == 56
+        let hi_p = lo_p + 1
+        let has_hi_num = false
+        let hi_v = 0
+        if hi_p < end_lim && toks[hi_p].k == 2 {
+            has_hi_num = true
+            hi_v = toks[hi_p].v
+            hi_p = hi_p + 1
+        } else if hi_p + 1 < end_lim && toks[hi_p].k == 38 && toks[hi_p + 1].k == 2 {
+            has_hi_num = true
+            hi_v = 0 - toks[hi_p + 1].v
+            hi_p = hi_p + 2
+        }
+        if !has_hi_num {
+            return Q4ParseIdx(ok: false, err: "QI4901: expected upper bound integer for field '" + fname + "' at line " + int_to_string(toks[p].ln), next_pos: hi_p, field: empty_f)
+        }
+        let eff_hi = if is_inc { hi_v } else { hi_v - 1 }
+        if lo_v > eff_hi {
+            return Q4ParseIdx(ok: false, err: "QI4803: lower bound exceeds upper bound for field '" + fname + "' at line " + int_to_string(toks[p].ln), next_pos: hi_p, field: empty_f)
+        }
+        let u_name = ""
+        let u_fam = ""
+        let u_scale = 1
+        let u_bare = true
+        let u_epi = false
+        if hi_p < end_lim && toks[hi_p].k == 1 && toks[hi_p].ln == toks[p].ln {
+            let ui = q4_find_unit(units, toks[hi_p].s)
+            if ui >= 0 {
+                u_name = units[ui].name
+                u_fam = units[ui].family
+                u_scale = units[ui].scale
+                u_bare = units[ui].is_bare_ok
+                u_epi = units[ui].is_epistemic
+                hi_p = hi_p + 1
+            } else {
+                // Unknown unit name on the same line after range!
+                return Q4ParseIdx(ok: false, err: "QI4901: unknown unit '" + toks[hi_p].s + "' for field '" + fname + "' at line " + int_to_string(toks[hi_p].ln) + " (未知量纲，请先用「量纲 " + toks[hi_p].s + " = ...」声明)", next_pos: hi_p + 1, field: empty_f)
+            }
+        }
+        let f = Q4Field(name: fname, qi_type: "Int", has_range: true, lo: lo_v, hi: eff_hi, unit_name: u_name, unit_family: u_fam, unit_scale: u_scale, is_bare_ok: u_bare, is_epistemic: u_epi)
+        return Q4ParseIdx(ok: true, err: "", next_pos: hi_p, field: f)
+    }
+    // 3. Phase type name
+    if toks[p].k == 1 {
+        let tn = toks[p].s
+        let pi = list_str_index(phase_names, tn)
+        if pi >= 0 {
+            let ui_p = q4_find_unit(units, tn)
+            let pfam = if ui_p >= 0 { units[ui_p].family } else { "phase:" + tn }
+            let pepi = if ui_p >= 0 { units[ui_p].is_epistemic } else { false }
+            let f = Q4Field(name: fname, qi_type: "Int", has_range: true, lo: 0, hi: phase_maxs[pi], unit_name: tn, unit_family: pfam, unit_scale: 1, is_bare_ok: false, is_epistemic: pepi)
+            return Q4ParseIdx(ok: true, err: "", next_pos: p + 1, field: f)
+        }
+        // 4. Bare unit name (unbounded Int with unit)
+        let ui_u = q4_find_unit(units, tn)
+        if ui_u >= 0 {
+            let u = units[ui_u]
+            let f = Q4Field(name: fname, qi_type: "Int", has_range: false, lo: 0, hi: 0, unit_name: u.name, unit_family: u.family, unit_scale: u.scale, is_bare_ok: u.is_bare_ok, is_epistemic: u.is_epistemic)
+            return Q4ParseIdx(ok: true, err: "", next_pos: p + 1, field: f)
+        }
+        // 5. Standard Qi type (`Int`, `Bool`, `String`, `BytesView`, etc.)
+        let f = Q4Field(name: fname, qi_type: tn, has_range: false, lo: 0, hi: 0, unit_name: "", unit_family: "", unit_scale: 1, is_bare_ok: true, is_epistemic: false)
+        return Q4ParseIdx(ok: true, err: "", next_pos: p + 1, field: f)
+    }
+    return Q4ParseIdx(ok: false, err: "QI4901: invalid field spec for '" + fname + "' at line " + int_to_string(toks[p].ln), next_pos: p + 1, field: empty_f)
+}
+
+// =============================================================================
+// 3. EXPRESSION UNIT CHECKER + FIELD REWRITER + AUTO-AC DESUGARER
+// =============================================================================
+
+fun q4_expr_err(code: String, ln: Int, msg: String) -> Q4ExprInfo {
+    return Q4ExprInfo(ok: false, err: msg, code: code, ln: ln, family: "", unit_name: "", scale: 1, is_bare_ok: true, is_epistemic: false, is_lit: false, lit_val: 0, has_explicit_unit: false, toks: List<Tok>())
+}
+
+// Rewrites an atomic/arithmetic expression inside an intent arm or Green law:
+//   - Resolves `field` and `StructName.field` -> `__qi_in.field` (or `param_name` if scalar)
+//   - Resolves `N <Unit>` -> scaled integer literal + unit family info
+//   - Checks unit compatibility on `+`/`-` (`QI4901`) and epistemic hygiene (`QI4902`)
+fun q4_rewrite_arith(
+    toks: List<Tok>, s_in: Int, e_in: Int,
+    in_is_struct: Bool, in_struct_name: String, in_param: String,
+    fields: List<Q4Field>, units: List<Q4Unit>, consts: List<Q4Const>,
+    is_out_ctx: Bool
+) -> Q4ExprInfo {
+    let s = s_in
+    let e = e_in
+    while s < e && toks[s].k == 20 && toks[e - 1].k == 21 {
+        let cp = find_matching_tok(toks, s, 20, 21)
+        if cp == e - 1 { s = s + 1; e = e - 1 } else { break }
+    }
+    let ln = if s < e { toks[s].ln } else { 1 }
+    if s >= e {
+        return q4_expr_err("QI4901", ln, "QI4901: empty expression at line " + int_to_string(ln))
+    }
+
+    // 1. Check for top-level `+` (37), `-` (38), `&` (42), `%` (41), `*` (39), `/` (40)
+    let split = -1
+    let d = 0
+    let i = e - 1
+    while i > s {
+        let tk = toks[i].k
+        if tk == 21 || tk == 25 { d = d + 1 }
+        else if tk == 20 || tk == 24 { d = d - 1 }
+        else if d == 0 && (tk == 37 || tk == 38 || tk == 42 || tk == 41) {
+            // Avoid treating unary minus right after another operator as binary split
+            let pk = toks[i - 1].k
+            let is_unary_minus = tk == 38 && (pk == 37 || pk == 38 || pk == 39 || pk == 40 || pk == 41 || pk == 42 || pk == 20)
+            if !is_unary_minus {
+                split = i
+                break
+            }
+        }
+        i = i - 1
+    }
+    if split > s && split + 1 < e {
+        let opk = toks[split].k
+        let lhs = q4_rewrite_arith(toks, s, split, in_is_struct, in_struct_name, in_param, fields, units, consts, is_out_ctx)
+        if !lhs.ok { return lhs }
+        let rhs = q4_rewrite_arith(toks, split + 1, e, in_is_struct, in_struct_name, in_param, fields, units, consts, is_out_ctx)
+        if !rhs.ok { return rhs }
+        let out_t = List<Tok>()
+        if opk == 42 || opk == 41 {
+            // Bitmask `(x & mask)` or modulo `(x % m)`: preserve parens for PolBound!
+            if lhs.is_epistemic || rhs.is_epistemic {
+                return q4_expr_err("QI4902", ln, "QI4902: epistemic field cannot be used in bitwise/modulo arithmetic at line " + int_to_string(ln) + " (五态认知字段禁止参与位运算/取余)")
+            }
+            out_t = list_append(out_t, mk_tok(20, "(", 0, ln))
+            out_t = append_toks(out_t, lhs.toks)
+            out_t = list_append(out_t, toks[split])
+            out_t = append_toks(out_t, rhs.toks)
+            out_t = list_append(out_t, mk_tok(21, ")", 0, ln))
+            return Q4ExprInfo(ok: true, err: "", code: "", ln: ln, family: lhs.family, unit_name: lhs.unit_name, scale: lhs.scale, is_bare_ok: true, is_epistemic: false, is_lit: false, lit_val: 0, has_explicit_unit: false, toks: out_t)
+        }
+        // `+` / `-`: enforce dimensional compatibility!
+        if lhs.is_epistemic || rhs.is_epistemic {
+            return q4_expr_err("QI4902", ln, "QI4902: epistemic state cannot be added/subtracted at line " + int_to_string(ln) + " (五态认知值禁止加减运算)")
+        }
+        if string_length(lhs.family) > 0 && string_length(rhs.family) > 0 && lhs.family != rhs.family {
+            return q4_expr_err("QI4901", ln, "QI4901: dimensional vortex at line " + int_to_string(ln) + ": cannot combine '" + lhs.unit_name + "' (" + lhs.family + ") with '" + rhs.unit_name + "' (" + rhs.family + ") (跨量纲旋涡：不同量纲禁止加减)")
+        }
+        let r_toks = rhs.toks
+        if string_length(lhs.family) > 0 && string_length(rhs.family) > 0 && lhs.scale != rhs.scale && rhs.is_lit {
+            if rhs.scale >= lhs.scale && (rhs.scale % lhs.scale) == 0 {
+                let sv = rhs.lit_val * (rhs.scale / lhs.scale)
+                r_toks = List<Tok>()
+                if sv < 0 {
+                    r_toks = list_append(r_toks, mk_tok(38, "-", 0, ln))
+                    r_toks = list_append(r_toks, mk_tok(2, "", 0 - sv, ln))
+                } else {
+                    r_toks = list_append(r_toks, mk_tok(2, "", sv, ln))
+                }
+            } else {
+                return q4_expr_err("QI4901", ln, "QI4901: fixed-point unit conversion precision loss at line " + int_to_string(ln) + " ('" + rhs.unit_name + "' -> '" + lhs.unit_name + "')")
+            }
+        }
+        out_t = append_toks(out_t, lhs.toks)
+        out_t = list_append(out_t, toks[split])
+        out_t = append_toks(out_t, r_toks)
+        let res_fam = if string_length(lhs.family) > 0 { lhs.family } else { rhs.family }
+        let res_un = if string_length(lhs.unit_name) > 0 { lhs.unit_name } else { rhs.unit_name }
+        let res_sc = if string_length(lhs.family) > 0 { lhs.scale } else { rhs.scale }
+        let res_bare = if string_length(lhs.family) > 0 { lhs.is_bare_ok } else { rhs.is_bare_ok }
+        return Q4ExprInfo(ok: true, err: "", code: "", ln: ln, family: res_fam, unit_name: res_un, scale: res_sc, is_bare_ok: res_bare, is_epistemic: false, is_lit: false, lit_val: 0, has_explicit_unit: false, toks: out_t)
+    }
+
+    // 2. Integer literal with optional unit: `500 万分比` or `-100 毫秒` or `42`
+    let has_num = false
+    let nv = 0
+    let after_num = s
+    if toks[s].k == 2 {
+        has_num = true
+        nv = toks[s].v
+        after_num = s + 1
+    } else if s + 1 < e && toks[s].k == 38 && toks[s + 1].k == 2 {
+        has_num = true
+        nv = 0 - toks[s + 1].v
+        after_num = s + 2
+    }
+    if has_num {
+        let lit_toks = List<Tok>()
+        if nv < 0 {
+            lit_toks = list_append(lit_toks, mk_tok(38, "-", 0, ln))
+            lit_toks = list_append(lit_toks, mk_tok(2, "", 0 - nv, ln))
+        } else {
+            lit_toks = list_append(lit_toks, mk_tok(2, "", nv, ln))
+        }
+        if after_num == e {
+            return Q4ExprInfo(ok: true, err: "", code: "", ln: ln, family: "", unit_name: "", scale: 1, is_bare_ok: true, is_epistemic: false, is_lit: true, lit_val: nv, has_explicit_unit: false, toks: lit_toks)
+        }
+        if after_num + 1 == e && toks[after_num].k == 1 {
+            let ui = q4_find_unit(units, toks[after_num].s)
+            if ui >= 0 {
+                let u = units[ui]
+                return Q4ExprInfo(ok: true, err: "", code: "", ln: ln, family: u.family, unit_name: u.name, scale: u.scale, is_bare_ok: u.is_bare_ok, is_epistemic: u.is_epistemic, is_lit: true, lit_val: nv, has_explicit_unit: true, toks: lit_toks)
+            }
+            return q4_expr_err("QI4901", ln, "QI4901: unknown unit '" + toks[after_num].s + "' on literal at line " + int_to_string(ln) + " (未知量纲单位)")
+        }
+    }
+
+    // 3. `StructName.field` or bare `field`
+    if e - s == 3 && toks[s].k == 1 && toks[s + 1].k == 28 && toks[s + 2].k == 1 {
+        if toks[s].s == in_struct_name || toks[s].s == in_param {
+            let fi = q4_find_field(fields, toks[s + 2].s)
+            if fi >= 0 {
+                let f = fields[fi]
+                let ft = List<Tok>()
+                if is_out_ctx {
+                    ft = list_append(ft, mk_tok(1, f.name, 0, ln))
+                } else if in_is_struct {
+                    ft = list_append(ft, mk_tok(1, in_param, 0, ln))
+                    ft = list_append(ft, mk_tok(28, ".", 0, ln))
+                    ft = list_append(ft, mk_tok(1, f.name, 0, ln))
+                } else {
+                    ft = list_append(ft, mk_tok(1, f.name, 0, ln))
+                }
+                return Q4ExprInfo(ok: true, err: "", code: "", ln: ln, family: f.unit_family, unit_name: f.unit_name, scale: f.unit_scale, is_bare_ok: f.is_bare_ok, is_epistemic: f.is_epistemic, is_lit: false, lit_val: 0, has_explicit_unit: string_length(f.unit_family) > 0, toks: ft)
+            }
+        }
+    }
+    if e - s == 1 && toks[s].k == 1 {
+        let nm = toks[s].s
+        // Check field first
+        let fi = q4_find_field(fields, nm)
+        if fi >= 0 {
+            let f = fields[fi]
+            let ft = List<Tok>()
+            if is_out_ctx {
+                ft = list_append(ft, mk_tok(1, f.name, 0, ln))
+            } else if in_is_struct {
+                ft = list_append(ft, mk_tok(1, in_param, 0, ln))
+                ft = list_append(ft, mk_tok(28, ".", 0, ln))
+                ft = list_append(ft, mk_tok(1, f.name, 0, ln))
+            } else {
+                ft = list_append(ft, mk_tok(1, f.name, 0, ln))
+            }
+            return Q4ExprInfo(ok: true, err: "", code: "", ln: ln, family: f.unit_family, unit_name: f.unit_name, scale: f.unit_scale, is_bare_ok: f.is_bare_ok, is_epistemic: f.is_epistemic, is_lit: false, lit_val: 0, has_explicit_unit: string_length(f.unit_family) > 0, toks: ft)
+        }
+        // Check epistemic / phase constants (`实证`, `假说`, `Known`, ...)
+        let ci = q4_find_const(consts, nm)
+        if ci >= 0 {
+            let c = consts[ci]
+            let ct = List<Tok>()
+            ct = list_append(ct, mk_tok(2, "", c.val, ln))
+            return Q4ExprInfo(ok: true, err: "", code: "", ln: ln, family: c.family, unit_name: c.name, scale: 1, is_bare_ok: false, is_epistemic: c.is_epistemic, is_lit: true, lit_val: c.val, has_explicit_unit: true, toks: ct)
+        }
+    }
+
+    // 4. Fallback: copy tokens verbatim (replacing any bare field/const tokens)
+    let fb = List<Tok>()
+    let k = s
+    while k < e {
+        if toks[k].k == 1 && (k == s || toks[k - 1].k != 28) {
+            let fi2 = q4_find_field(fields, toks[k].s)
+            if fi2 >= 0 && in_is_struct && !is_out_ctx {
+                fb = list_append(fb, mk_tok(1, in_param, 0, toks[k].ln))
+                fb = list_append(fb, mk_tok(28, ".", 0, toks[k].ln))
+                fb = list_append(fb, mk_tok(1, toks[k].s, 0, toks[k].ln))
+            } else {
+                let ci2 = q4_find_const(consts, toks[k].s)
+                if ci2 >= 0 {
+                    fb = list_append(fb, mk_tok(2, "", consts[ci2].val, toks[k].ln))
+                } else {
+                    fb = list_append(fb, toks[k])
+                }
+            }
+        } else {
+            fb = list_append(fb, toks[k])
+        }
+        k = k + 1
+    }
+    return Q4ExprInfo(ok: true, err: "", code: "", ln: ln, family: "", unit_name: "", scale: 1, is_bare_ok: true, is_epistemic: false, is_lit: false, lit_val: 0, has_explicit_unit: false, toks: fb)
+}
+
+// Rewrites a single atomic comparison or `含任意` predicate and enforces QI4901/QI4902!
+fun q4_rewrite_atom_pred(
+    toks: List<Tok>, s_in: Int, e_in: Int,
+    intent_name: String, in_is_struct: Bool, in_struct_name: String, in_param: String,
+    fields: List<Q4Field>, units: List<Q4Unit>, consts: List<Q4Const>,
+    is_out_ctx: Bool
+) -> Q4TokRes {
+    let s = s_in
+    let e = e_in
+    while s < e && toks[s].k == 20 && toks[e - 1].k == 21 {
+        let cp = find_matching_tok(toks, s, 20, 21)
+        if cp == e - 1 { s = s + 1; e = e - 1 } else { break }
+    }
+    let ln = if s < e { toks[s].ln } else { 1 }
+    let vs = List<Q4Vortex>()
+    if s >= e {
+        return Q4TokRes(ok: true, err: "", toks: List<Tok>(), vortices: vs)
+    }
+
+    // Check `<target> 含任意 ["a", "b"] [(忽略大小写)]` -> Auto-AC chain!
+    let ca_pos = -1
+    let ci = s
+    let cd = 0
+    while ci < e {
+        if toks[ci].k == 20 || toks[ci].k == 24 { cd = cd + 1 }
+        else if toks[ci].k == 21 || toks[ci].k == 25 { cd = cd - 1 }
+        else if cd == 0 && toks[ci].k == 1 && q4_is_contains_any_kw(toks[ci].s) {
+            ca_pos = ci
+            break
+        }
+        ci = ci + 1
+    }
+    if ca_pos > s && ca_pos + 2 < e && toks[ca_pos + 1].k == 24 {
+        let br_end = find_matching_tok(toks, ca_pos + 1, 24, 25)
+        if br_end > ca_pos + 1 && br_end < e {
+            let tgt = q4_rewrite_arith(toks, s, ca_pos, in_is_struct, in_struct_name, in_param, fields, units, consts, is_out_ctx)
+            if !tgt.ok {
+                vs = list_append(vs, Q4Vortex(code: tgt.code, intent_name: intent_name, line: tgt.ln, law_line: 0, message: tgt.err))
+                return Q4TokRes(ok: false, err: tgt.err, toks: List<Tok>(), vortices: vs)
+            }
+            let ignore_ci = false
+            if br_end + 3 < e && toks[br_end + 1].k == 20 && toks[br_end + 2].k == 1 && q4_is_ignore_case_kw(toks[br_end + 2].s) && toks[br_end + 3].k == 21 {
+                ignore_ci = true
+            }
+            let meth = if ignore_ci { "contains_ascii_ci" } else { "contains" }
+            let out = List<Tok>()
+            let n_cnt = 0
+            let ni = ca_pos + 2
+            while ni < br_end {
+                if toks[ni].k == 3 {
+                    if n_cnt > 0 { out = list_append(out, mk_tok(48, "||", 0, ln)) }
+                    out = append_toks(out, tgt.toks)
+                    out = list_append(out, mk_tok(28, ".", 0, ln))
+                    out = list_append(out, mk_tok(1, meth, 0, ln))
+                    out = list_append(out, mk_tok(20, "(", 0, ln))
+                    out = list_append(out, toks[ni])
+                    out = list_append(out, mk_tok(21, ")", 0, ln))
+                    n_cnt = n_cnt + 1
+                }
+                ni = ni + 1
+            }
+            if n_cnt == 0 {
+                let err_ca = "QI4901: contains_any / 含任意 requires at least one string literal at line " + int_to_string(ln)
+                vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: ln, law_line: 0, message: err_ca))
+                return Q4TokRes(ok: false, err: err_ca, toks: List<Tok>(), vortices: vs)
+            }
+            return Q4TokRes(ok: true, err: "", toks: out, vortices: vs)
+        }
+    }
+
+    // Find top-level comparison operator: `==`(31), `!=`(32), `<`(33), `<=`(34), `>`(35), `>=`(36)
+    let cmp_pos = -1
+    let d = 0
+    let k = s
+    while k < e {
+        let tk = toks[k].k
+        if tk == 20 || tk == 24 { d = d + 1 }
+        else if tk == 21 || tk == 25 { d = d - 1 }
+        else if d == 0 && tk >= 31 && tk <= 36 {
+            cmp_pos = k
+            break
+        }
+        k = k + 1
+    }
+    if cmp_pos > s && cmp_pos + 1 < e {
+        let lhs = q4_rewrite_arith(toks, s, cmp_pos, in_is_struct, in_struct_name, in_param, fields, units, consts, is_out_ctx)
+        if !lhs.ok {
+            vs = list_append(vs, Q4Vortex(code: lhs.code, intent_name: intent_name, line: lhs.ln, law_line: 0, message: lhs.err))
+            return Q4TokRes(ok: false, err: lhs.err, toks: List<Tok>(), vortices: vs)
+        }
+        let rhs = q4_rewrite_arith(toks, cmp_pos + 1, e, in_is_struct, in_struct_name, in_param, fields, units, consts, is_out_ctx)
+        if !rhs.ok {
+            vs = list_append(vs, Q4Vortex(code: rhs.code, intent_name: intent_name, line: rhs.ln, law_line: 0, message: rhs.err))
+            return Q4TokRes(ok: false, err: rhs.err, toks: List<Tok>(), vortices: vs)
+        }
+        // Check epistemic discipline (QI4902)
+        if lhs.is_epistemic || rhs.is_epistemic {
+            if !(lhs.is_epistemic && rhs.is_epistemic) {
+                let emsg = "QI4902: epistemic leak vortex at line " + int_to_string(ln) + ": Epistemic/五态 value cannot be compared against raw integer or non-epistemic unit '" + (if lhs.is_epistemic { rhs.unit_name } else { lhs.unit_name }) + "' (认知态泄漏旋涡：五态字段仅允许与 实证/直觉/假说/模糊/未知 或五态字段比较)"
+                vs = list_append(vs, Q4Vortex(code: "QI4902", intent_name: intent_name, line: ln, law_line: 0, message: emsg))
+                return Q4TokRes(ok: false, err: emsg, toks: List<Tok>(), vortices: vs)
+            }
+        }
+        // Check dimensional compatibility (QI4901)
+        if string_length(lhs.family) > 0 && string_length(rhs.family) > 0 && lhs.family != rhs.family {
+            let umsg = "QI4901: dimensional vortex at line " + int_to_string(ln) + ": cannot compare '" + lhs.unit_name + "' (" + lhs.family + ") with '" + rhs.unit_name + "' (" + rhs.family + ") (跨量纲旋涡：量纲不兼容，请统一量纲)"
+            vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: ln, law_line: 0, message: umsg))
+            return Q4TokRes(ok: false, err: umsg, toks: List<Tok>(), vortices: vs)
+        }
+        // Reject bare non-zero literal against strict physical/phase unit!
+        if string_length(lhs.family) > 0 && !lhs.is_bare_ok && !lhs.is_epistemic && rhs.is_lit && !rhs.has_explicit_unit && rhs.lit_val != 0 {
+            let bmsg = "QI4901: missing unit on literal " + int_to_string(rhs.lit_val) + " at line " + int_to_string(ln) + ": expected unit compatible with '" + lhs.unit_name + "' (" + lhs.family + ") (量纲缺失旋涡：请显式标注单位，例如 " + int_to_string(rhs.lit_val) + " " + lhs.unit_name + ")"
+            vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: ln, law_line: 0, message: bmsg))
+            return Q4TokRes(ok: false, err: bmsg, toks: List<Tok>(), vortices: vs)
+        }
+        // Exact fixed-point scale normalization when both sides share a unit family
+        let l_toks = lhs.toks
+        let r_toks = rhs.toks
+        if string_length(lhs.family) > 0 && string_length(rhs.family) > 0 && lhs.scale != rhs.scale {
+            if rhs.is_lit && rhs.scale >= lhs.scale && (rhs.scale % lhs.scale) == 0 {
+                let sv = rhs.lit_val * (rhs.scale / lhs.scale)
+                r_toks = List<Tok>()
+                if sv < 0 {
+                    r_toks = list_append(r_toks, mk_tok(38, "-", 0, ln))
+                    r_toks = list_append(r_toks, mk_tok(2, "", 0 - sv, ln))
+                } else {
+                    r_toks = list_append(r_toks, mk_tok(2, "", sv, ln))
+                }
+            } else if rhs.is_lit && lhs.scale > rhs.scale && (lhs.scale % rhs.scale) == 0 {
+                let mul = lhs.scale / rhs.scale
+                let nl = List<Tok>()
+                nl = list_append(nl, mk_tok(20, "(", 0, ln))
+                nl = append_toks(nl, lhs.toks)
+                nl = list_append(nl, mk_tok(39, "*", 0, ln))
+                nl = list_append(nl, mk_tok(2, "", mul, ln))
+                nl = list_append(nl, mk_tok(21, ")", 0, ln))
+                l_toks = nl
+            } else {
+                let smsg = "QI4901: incompatible unit scales at line " + int_to_string(ln) + " ('" + lhs.unit_name + "' vs '" + rhs.unit_name + "')"
+                vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: ln, law_line: 0, message: smsg))
+                return Q4TokRes(ok: false, err: smsg, toks: List<Tok>(), vortices: vs)
+            }
+        }
+        let out = List<Tok>()
+        out = append_toks(out, l_toks)
+        out = list_append(out, toks[cmp_pos])
+        out = append_toks(out, r_toks)
+        return Q4TokRes(ok: true, err: "", toks: out, vortices: vs)
+    }
+
+    // Fallback single expression
+    let one = q4_rewrite_arith(toks, s, e, in_is_struct, in_struct_name, in_param, fields, units, consts, is_out_ctx)
+    if !one.ok {
+        vs = list_append(vs, Q4Vortex(code: one.code, intent_name: intent_name, line: one.ln, law_line: 0, message: one.err))
+        return Q4TokRes(ok: false, err: one.err, toks: List<Tok>(), vortices: vs)
+    }
+    return Q4TokRes(ok: true, err: "", toks: one.toks, vortices: vs)
+}
+
+// Rewrites boolean formula (`&&`/`||`/`,`) of predicates, checking QI4901/QI4902 on every atom!
+fun q4_rewrite_bool_expr(
+    toks: List<Tok>, s: Int, e: Int,
+    intent_name: String, in_is_struct: Bool, in_struct_name: String, in_param: String,
+    fields: List<Q4Field>, units: List<Q4Unit>, consts: List<Q4Const>,
+    is_out_ctx: Bool
+) -> Q4TokRes {
+    let out = List<Tok>()
+    let vs = List<Q4Vortex>()
+    let cur = s
+    let ps = s
+    let pd = 0
+    while cur <= e {
+        let is_sep = (cur == e) || (pd == 0 && (toks[cur].k == 47 || toks[cur].k == 48 || toks[cur].k == 26))
+        if cur < e {
+            let tk = toks[cur].k
+            if tk == 20 || tk == 24 { pd = pd + 1 }
+            else if tk == 21 || tk == 25 { pd = pd - 1 }
+        }
+        if is_sep {
+            if cur > ps {
+                let sub = q4_rewrite_atom_pred(toks, ps, cur, intent_name, in_is_struct, in_struct_name, in_param, fields, units, consts, is_out_ctx)
+                if !sub.ok { return sub }
+                out = append_toks(out, sub.toks)
+            }
+            if cur < e {
+                let op = toks[cur]
+                if op.k == 26 { out = list_append(out, mk_tok(47, "&&", 0, op.ln)) }
+                else { out = list_append(out, op) }
+            }
+            ps = cur + 1
+        }
+        cur = cur + 1
+    }
+    return Q4TokRes(ok: true, err: "", toks: out, vortices: vs)
+}
+
+// Rewrites an arm output expression (`OutStruct(f1: e1, f2: e2)` or direct scalar `expr`)
+// and enforces dimensional (QI4901) & epistemic (QI4902) discipline on every output field!
+fun q4_rewrite_output_expr(
+    toks: List<Tok>, s_in: Int, e_in: Int,
+    intent_name: String,
+    in_is_struct: Bool, in_struct_name: String, in_param: String, in_fields: List<Q4Field>,
+    out_is_struct: Bool, out_struct_name: String, out_fields: List<Q4Field>,
+    units: List<Q4Unit>, consts: List<Q4Const>
+) -> Q4TokRes {
+    let s = s_in
+    let e = e_in
+    while e > s && toks[e - 1].k == 26 { e = e - 1 }
+    let ln = if s < e { toks[s].ln } else { 1 }
+    let vs = List<Q4Vortex>()
+    if !out_is_struct {
+        let rv = q4_rewrite_arith(toks, s, e, in_is_struct, in_struct_name, in_param, in_fields, units, consts, false)
+        if !rv.ok {
+            vs = list_append(vs, Q4Vortex(code: rv.code, intent_name: intent_name, line: rv.ln, law_line: 0, message: rv.err))
+            return Q4TokRes(ok: false, err: rv.err, toks: List<Tok>(), vortices: vs)
+        }
+        if list_length(out_fields) > 0 {
+            let of = out_fields[0]
+            if of.is_epistemic && !rv.is_epistemic {
+                let em = "QI4902: epistemic leak vortex at line " + int_to_string(ln) + ": return value for Epistemic/五态 must be a 五态 constant or 五态 field"
+                vs = list_append(vs, Q4Vortex(code: "QI4902", intent_name: intent_name, line: ln, law_line: 0, message: em))
+                return Q4TokRes(ok: false, err: em, toks: List<Tok>(), vortices: vs)
+            }
+            if string_length(of.unit_family) > 0 && string_length(rv.family) > 0 && of.unit_family != rv.family {
+                let um = "QI4901: dimensional vortex at line " + int_to_string(ln) + ": return unit '" + rv.unit_name + "' does not match declared '" + of.unit_name + "'"
+                vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: ln, law_line: 0, message: um))
+                return Q4TokRes(ok: false, err: um, toks: List<Tok>(), vortices: vs)
+            }
+        }
+        return Q4TokRes(ok: true, err: "", toks: rv.toks, vortices: vs)
+    }
+
+    // Struct constructor: `OutStruct(f1: e1, f2: e2, ...)`
+    if e - s < 4 || toks[s].k != 1 || toks[s].s != out_struct_name || toks[s + 1].k != 20 || toks[e - 1].k != 21 {
+        let em = "QI4901: intent '" + intent_name + "' arm at line " + int_to_string(ln) + " must construct '" + out_struct_name + "(...)'"
+        vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: ln, law_line: 0, message: em))
+        return Q4TokRes(ok: false, err: em, toks: List<Tok>(), vortices: vs)
+    }
+    let out = List<Tok>()
+    out = list_append(out, mk_tok(1, out_struct_name, 0, ln))
+    out = list_append(out, mk_tok(20, "(", 0, ln))
+    let ap = s + 2
+    let aps = ap
+    let ad = 0
+    let f_out_cnt = 0
+    while ap <= e - 1 {
+        let is_sep = (ap == e - 1) || (ad == 0 && toks[ap].k == 26)
+        if ap < e - 1 {
+            let ak = toks[ap].k
+            if ak == 20 || ak == 24 || ak == 22 { ad = ad + 1 }
+            else if ak == 21 || ak == 25 || ak == 23 { ad = ad - 1 }
+        }
+        if is_sep && ap > aps {
+            if ap - aps < 3 || toks[aps].k != 1 || toks[aps + 1].k != 27 {
+                let em2 = "QI4901: expected 'field: expr' in '" + out_struct_name + "(...)' at line " + int_to_string(toks[aps].ln)
+                vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: toks[aps].ln, law_line: 0, message: em2))
+                return Q4TokRes(ok: false, err: em2, toks: List<Tok>(), vortices: vs)
+            }
+            let fnm = toks[aps].s
+            let ofi = q4_find_field(out_fields, fnm)
+            if ofi < 0 {
+                let em3 = "QI4901: unknown output field '" + fnm + "' on '" + out_struct_name + "' at line " + int_to_string(toks[aps].ln)
+                vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: toks[aps].ln, law_line: 0, message: em3))
+                return Q4TokRes(ok: false, err: em3, toks: List<Tok>(), vortices: vs)
+            }
+            let of = out_fields[ofi]
+            let fv = q4_rewrite_arith(toks, aps + 2, ap, in_is_struct, in_struct_name, in_param, in_fields, units, consts, false)
+            if !fv.ok {
+                vs = list_append(vs, Q4Vortex(code: fv.code, intent_name: intent_name, line: fv.ln, law_line: 0, message: fv.err))
+                return Q4TokRes(ok: false, err: fv.err, toks: List<Tok>(), vortices: vs)
+            }
+            // Epistemic check (QI4902)
+            if of.is_epistemic && !fv.is_epistemic {
+                let em4 = "QI4902: epistemic leak vortex at line " + int_to_string(toks[aps].ln) + ": output field '" + fnm + "' is Epistemic/五态 and cannot accept raw integer or non-epistemic value (认知态泄漏旋涡：五态输出字段禁止赋裸整数)"
+                vs = list_append(vs, Q4Vortex(code: "QI4902", intent_name: intent_name, line: toks[aps].ln, law_line: 0, message: em4))
+                return Q4TokRes(ok: false, err: em4, toks: List<Tok>(), vortices: vs)
+            }
+            if !of.is_epistemic && fv.is_epistemic {
+                let em5 = "QI4902: epistemic leak vortex at line " + int_to_string(toks[aps].ln) + ": cannot assign Epistemic/五态 value into non-epistemic field '" + fnm + "'"
+                vs = list_append(vs, Q4Vortex(code: "QI4902", intent_name: intent_name, line: toks[aps].ln, law_line: 0, message: em5))
+                return Q4TokRes(ok: false, err: em5, toks: List<Tok>(), vortices: vs)
+            }
+            // Dimensional check (QI4901)
+            if string_length(of.unit_family) > 0 && string_length(fv.family) > 0 && of.unit_family != fv.family {
+                let um2 = "QI4901: dimensional vortex at line " + int_to_string(toks[aps].ln) + ": output field '" + fnm + "' expects '" + of.unit_name + "' (" + of.unit_family + "), got '" + fv.unit_name + "' (" + fv.family + ") (跨量纲旋涡：输出字段量纲不匹配)"
+                vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: toks[aps].ln, law_line: 0, message: um2))
+                return Q4TokRes(ok: false, err: um2, toks: List<Tok>(), vortices: vs)
+            }
+            if string_length(of.unit_family) > 0 && !of.is_bare_ok && !of.is_epistemic && fv.is_lit && !fv.has_explicit_unit && fv.lit_val != 0 {
+                let um3 = "QI4901: missing unit for output field '" + fnm + "' at line " + int_to_string(toks[aps].ln) + ": non-zero literal " + int_to_string(fv.lit_val) + " requires unit compatible with '" + of.unit_name + "'"
+                vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: toks[aps].ln, law_line: 0, message: um3))
+                return Q4TokRes(ok: false, err: um3, toks: List<Tok>(), vortices: vs)
+            }
+            let val_toks = fv.toks
+            if string_length(of.unit_family) > 0 && string_length(fv.family) > 0 && of.unit_scale != fv.scale {
+                if fv.is_lit && fv.scale >= of.unit_scale && (fv.scale % of.unit_scale) == 0 {
+                    let sv = fv.lit_val * (fv.scale / of.unit_scale)
+                    val_toks = List<Tok>()
+                    if sv < 0 {
+                        val_toks = list_append(val_toks, mk_tok(38, "-", 0, toks[aps].ln))
+                        val_toks = list_append(val_toks, mk_tok(2, "", 0 - sv, toks[aps].ln))
+                    } else {
+                        val_toks = list_append(val_toks, mk_tok(2, "", sv, toks[aps].ln))
+                    }
+                } else if fv.is_lit && of.unit_scale > fv.scale && ((fv.lit_val * fv.scale) % of.unit_scale) == 0 {
+                    let sv2 = (fv.lit_val * fv.scale) / of.unit_scale
+                    val_toks = List<Tok>()
+                    if sv2 < 0 {
+                        val_toks = list_append(val_toks, mk_tok(38, "-", 0, toks[aps].ln))
+                        val_toks = list_append(val_toks, mk_tok(2, "", 0 - sv2, toks[aps].ln))
+                    } else {
+                        val_toks = list_append(val_toks, mk_tok(2, "", sv2, toks[aps].ln))
+                    }
+                } else {
+                    let um4 = "QI4901: fixed-point scale conversion error on output field '" + fnm + "' at line " + int_to_string(toks[aps].ln) + " ('" + fv.unit_name + "' -> '" + of.unit_name + "')"
+                    vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: toks[aps].ln, law_line: 0, message: um4))
+                    return Q4TokRes(ok: false, err: um4, toks: List<Tok>(), vortices: vs)
+                }
+            }
+            if f_out_cnt > 0 { out = list_append(out, mk_tok(26, ",", 0, toks[aps].ln)) }
+            out = list_append(out, mk_tok(1, fnm, 0, toks[aps].ln))
+            out = list_append(out, mk_tok(27, ":", 0, toks[aps].ln))
+            out = append_toks(out, val_toks)
+            f_out_cnt = f_out_cnt + 1
+        }
+        if is_sep { aps = ap + 1 }
+        ap = ap + 1
+    }
+    out = list_append(out, mk_tok(21, ")", 0, ln))
+    return Q4TokRes(ok: true, err: "", toks: out, vortices: vs)
+}
+
+// =============================================================================
+// 4. STATIC GREEN CURL PROVER (QI4902 / QI4903)
+//    - Exact single-predicate negation propagation across priority arms
+//    - Sound unit resolution on earlier multi-predicate arms
+//    - Zero-bitmask union (`@mask:x:m1==0` + `@mask:x:m2==0` => `@mask:x:(m1|m2)==0`)
+//    - Cross-boundary field-to-field conservation (`out_f <= in_f` / symbolic & interval)
+// =============================================================================
+
+fun q4_negate_bound(b: PolBound) -> List<PolBound> {
+    let res = List<PolBound>()
+    if pol_starts_with(b.v, "@ne:") && b.has_lo && b.has_hi && b.lo == b.hi {
+        let base = pol_ne_base_name(b.v)
+        if string_length(base) > 0 {
+            res = list_append(res, PolBound(v: base, has_lo: true, lo: b.lo, has_hi: true, hi: b.lo))
+        }
+        return res
+    }
+    if pol_starts_with(b.v, "@maskne:") && b.has_lo && b.has_hi && b.lo == b.hi {
+        let pm = pol_split_virt_var(b.v, 8)
+        if pm.ok {
+            let k = "@mask:" + pm.name + ":" + int_to_string(pm.next_pos)
+            res = list_append(res, PolBound(v: k, has_lo: true, lo: b.lo, has_hi: true, hi: b.lo))
+        }
+        return res
+    }
+    if pol_starts_with(b.v, "@mask:") && b.has_lo && b.has_hi && b.lo == b.hi {
+        let pm2 = pol_split_virt_var(b.v, 6)
+        if pm2.ok {
+            let k2 = "@maskne:" + pm2.name + ":" + int_to_string(pm2.next_pos)
+            res = list_append(res, PolBound(v: k2, has_lo: true, lo: b.lo, has_hi: true, hi: b.lo))
+        }
+        return res
+    }
+    if pol_starts_with(b.v, "@") { return res }
+    if b.has_lo && b.has_hi && b.lo == b.hi {
+        let kne = "@ne:" + b.v + ":" + int_to_string(b.lo)
+        res = list_append(res, PolBound(v: kne, has_lo: true, lo: b.lo, has_hi: true, hi: b.lo))
+        return res
+    }
+    if b.has_lo && !b.has_hi && b.lo > -9223372036854775807 {
+        res = list_append(res, PolBound(v: b.v, has_lo: false, lo: 0, has_hi: true, hi: b.lo - 1))
+        return res
+    }
+    if !b.has_lo && b.has_hi && b.hi < 9223372036854775807 {
+        res = list_append(res, PolBound(v: b.v, has_lo: true, lo: b.hi + 1, has_hi: false, hi: 0))
+        return res
+    }
+    return res
+}
+
+// Merge bound `b` into `bs`, plus combine `@mask:x:m1==0` + `@mask:x:m2==0` -> `@mask:x:(m1|m2)==0`!
+fun q4_add_bound(bs_in: List<PolBound>, b: PolBound) -> List<PolBound> {
+    let bs = pol_merge_bound(bs_in, b.v, b.has_lo, b.lo, b.has_hi, b.hi)
+    if pol_starts_with(b.v, "@mask:") && b.has_lo && b.has_hi && b.lo == 0 && b.hi == 0 {
+        let pm = pol_split_virt_var(b.v, 6)
+        if pm.ok && pm.next_pos > 0 {
+            let combined = pm.next_pos
+            let i = 0
+            let n = list_length(bs)
+            while i < n {
+                let bi = bs[i]
+                if pol_starts_with(bi.v, "@mask:") && bi.has_lo && bi.has_hi && bi.lo == 0 && bi.hi == 0 {
+                    let p2 = pol_split_virt_var(bi.v, 6)
+                    if p2.ok && p2.name == pm.name && p2.next_pos > 0 {
+                        combined = combined | p2.next_pos
+                    }
+                }
+                i = i + 1
+            }
+            if combined != pm.next_pos {
+                let ck = "@mask:" + pm.name + ":" + int_to_string(combined)
+                bs = pol_merge_bound(bs, ck, true, 0, true, 0)
+            }
+        }
+    }
+    return bs
+}
+
+fun q4_merge_bounds_list(dst_in: List<PolBound>, src: List<PolBound>) -> List<PolBound> {
+    let dst = dst_in
+    let i = 0
+    let n = list_length(src)
+    while i < n {
+        dst = q4_add_bound(dst, src[i])
+        i = i + 1
+    }
+    return dst
+}
+
+fun q4_bounds_imply_single(domain: List<PolBound>, target: PolBound) -> Bool {
+    let i = 0
+    let n = list_length(domain)
+    while i < n {
+        if pol_bound_subsumes(target, domain[i]) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fun q4_bounds_imply_all(domain: List<PolBound>, targets: List<PolBound>) -> Bool {
+    let i = 0
+    let n = list_length(targets)
+    while i < n {
+        if !q4_bounds_imply_single(domain, targets[i]) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Sound satisfiability check for a conjunction of PolBounds (returns false iff provably UNSAT)
+fun q4_bounds_sat(bs: List<PolBound>) -> Bool {
+    let n = list_length(bs)
+    let i = 0
+    while i < n {
+        let b1 = bs[i]
+        if b1.has_lo && b1.has_hi && b1.lo > b1.hi { return false }
+        let j = i + 1
+        while j < n {
+            let b2 = bs[j]
+            if b1.v == b2.v {
+                if b1.has_hi && b2.has_lo && b1.hi < b2.lo { return false }
+                if b2.has_hi && b1.has_lo && b2.hi < b1.lo { return false }
+            } else {
+                let ne1 = pol_starts_with(b1.v, "@ne:")
+                let ne2 = pol_starts_with(b2.v, "@ne:")
+                if ne1 && !pol_starts_with(b2.v, "@") && b1.has_lo && b1.has_hi && b1.lo == b1.hi {
+                    if pol_ne_base_name(b1.v) == b2.v && b2.has_lo && b2.has_hi && b2.lo == b2.hi && b2.lo == b1.lo {
+                        return false
+                    }
+                }
+                if ne2 && !pol_starts_with(b1.v, "@") && b2.has_lo && b2.has_hi && b2.lo == b2.hi {
+                    if pol_ne_base_name(b2.v) == b1.v && b1.has_lo && b1.has_hi && b1.lo == b1.hi && b1.lo == b2.lo {
+                        return false
+                    }
+                }
+                if pol_pair_disjoint_mask(b1, b2) { return false }
+                if pol_pair_disjoint_mod(b1, b2) { return false }
+                // Cross-check `@mask:` / `@maskne:` vs concrete value
+                let eq1 = pol_starts_with(b1.v, "@mask:")
+                let mn1 = pol_starts_with(b1.v, "@maskne:")
+                let eq2 = pol_starts_with(b2.v, "@mask:")
+                let mn2 = pol_starts_with(b2.v, "@maskne:")
+                if (eq1 || mn1) && !pol_starts_with(b2.v, "@") && b2.has_lo && b2.has_hi && b2.lo == b2.hi {
+                    let pm1 = pol_split_virt_var(b1.v, if eq1 { 6 } else { 8 })
+                    if pm1.ok && pm1.name == b2.v {
+                        let mv = b2.lo & pm1.next_pos
+                        if eq1 && mv != b1.lo { return false }
+                        if mn1 && mv == b1.lo { return false }
+                    }
+                }
+                if (eq2 || mn2) && !pol_starts_with(b1.v, "@") && b1.has_lo && b1.has_hi && b1.lo == b1.hi {
+                    let pm2 = pol_split_virt_var(b2.v, if eq2 { 6 } else { 8 })
+                    if pm2.ok && pm2.name == b1.v {
+                        let mv2 = b1.lo & pm2.next_pos
+                        if eq2 && mv2 != b2.lo { return false }
+                        if mn2 && mv2 == b2.lo { return false }
+                    }
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fun q4_lookup_bound(name: String, bounds: List<PolBound>) -> Q4BoundOpt {
+    let i = 0
+    let n = list_length(bounds)
+    while i < n {
+        if bounds[i].v == name {
+            return Q4BoundOpt(has_lo: bounds[i].has_lo, lo: bounds[i].lo, has_hi: bounds[i].has_hi, hi: bounds[i].hi)
+        }
+        i = i + 1
+    }
+    return Q4BoundOpt(has_lo: false, lo: 0, has_hi: false, hi: 0)
+}
+
+// Extracts the token range assigned to `out_fname` inside arm's lowered output expression
+fun q4_extract_out_field_toks(out_toks: List<Tok>, out_is_struct: Bool, out_fname: String) -> List<Tok> {
+    if !out_is_struct { return out_toks }
+    let n = list_length(out_toks)
+    if n < 4 || out_toks[1].k != 20 || out_toks[n - 1].k != 21 { return List<Tok>() }
+    let ap = 2
+    let aps = 2
+    let ad = 0
+    while ap <= n - 1 {
+        let is_sep = (ap == n - 1) || (ad == 0 && out_toks[ap].k == 26)
+        if ap < n - 1 {
+            let ak = out_toks[ap].k
+            if ak == 20 || ak == 24 || ak == 22 { ad = ad + 1 }
+            else if ak == 21 || ak == 25 || ak == 23 { ad = ad - 1 }
+        }
+        if is_sep && ap > aps {
+            if ap - aps >= 3 && out_toks[aps].k == 1 && out_toks[aps + 1].k == 27 && out_toks[aps].s == out_fname {
+                return q4_slice_toks(out_toks, aps + 2, ap)
+            }
+        }
+        if is_sep { aps = ap + 1 }
+        ap = ap + 1
+    }
+    return List<Tok>()
+}
+
+// Evaluates one atomic output constraint `<out_f> <op> <const | in_var>` on a single arm.
+// Returns 1 = ALWAYS_TRUE, 0 = ALWAYS_FALSE, -1 = UNKNOWN.
+fun q4_eval_out_atom(
+    atom: List<Tok>, s_in: Int, e_in: Int,
+    arm_out_toks: List<Tok>, out_is_struct: Bool,
+    in_is_struct: Bool, in_param: String,
+    reach: List<PolBound>
+) -> Int {
+    let s = s_in
+    let e = e_in
+    while s < e && atom[s].k == 20 && atom[e - 1].k == 21 {
+        let cp = find_matching_tok(atom, s, 20, 21)
+        if cp == e - 1 { s = s + 1; e = e - 1 } else { break }
+    }
+    if e - s < 3 { return -1 }
+    let cmp_pos = -1
+    let d = 0
+    let k = s
+    while k < e {
+        let tk = atom[k].k
+        if tk == 20 || tk == 24 { d = d + 1 }
+        else if tk == 21 || tk == 25 { d = d - 1 }
+        else if d == 0 && tk >= 31 && tk <= 36 {
+            cmp_pos = k
+            break
+        }
+        k = k + 1
+    }
+    if cmp_pos != s + 1 || atom[s].k != 1 { return -1 }
+    let ofname = atom[s].s
+    let opk = atom[cmp_pos].k
+    let ftoks = q4_extract_out_field_toks(arm_out_toks, out_is_struct, ofname)
+    let fn_len = list_length(ftoks)
+    if fn_len == 0 { return -1 }
+
+    // Evaluate RHS of the law atom: constant integer OR input variable `__qi_in.<field>`!
+    let rhs_c = pol_parse_int_lit(atom, cmp_pos + 1, e)
+    if rhs_c.ok {
+        let cv = rhs_c.v
+        let rng = pol_eval_range_expr(ftoks, 0, fn_len, reach, 0)
+        // Also support one-sided bound when `ftoks` is directly an input path `__qi_in.foo`
+        let o_hlo = rng.ok
+        let o_lo = rng.lo
+        let o_hhi = rng.ok
+        let o_hi = rng.hi
+        if !rng.ok {
+            let lp_f = pol_parse_lhs_path(ftoks, 0, fn_len)
+            if lp_f.ok && lp_f.next_pos == fn_len {
+                let bo = q4_lookup_bound(lp_f.name, reach)
+                o_hlo = bo.has_lo
+                o_lo = bo.lo
+                o_hhi = bo.has_hi
+                o_hi = bo.hi
+            }
+        }
+        if opk == 31 {
+            if o_hlo && o_hhi && o_lo == cv && o_hi == cv { return 1 }
+            if (o_hhi && o_hi < cv) || (o_hlo && o_lo > cv) { return 0 }
+            return -1
+        }
+        if opk == 32 {
+            if (o_hhi && o_hi < cv) || (o_hlo && o_lo > cv) { return 1 }
+            if o_hlo && o_hhi && o_lo == cv && o_hi == cv { return 0 }
+            return -1
+        }
+        if opk == 34 {
+            if o_hhi && o_hi <= cv { return 1 }
+            if o_hlo && o_lo > cv { return 0 }
+            return -1
+        }
+        if opk == 33 {
+            if o_hhi && o_hi < cv { return 1 }
+            if o_hlo && o_lo >= cv { return 0 }
+            return -1
+        }
+        if opk == 36 {
+            if o_hlo && o_lo >= cv { return 1 }
+            if o_hhi && o_hi < cv { return 0 }
+            return -1
+        }
+        if opk == 35 {
+            if o_hlo && o_lo > cv { return 1 }
+            if o_hhi && o_hi <= cv { return 0 }
+            return -1
+        }
+        return -1
+    }
+
+    // Cross-boundary conservation: `<out_field> <op> <in_field>`!
+    let rlp = pol_parse_lhs_path(atom, cmp_pos + 1, e)
+    if rlp.ok && rlp.next_pos == e {
+        let in_path = rlp.name
+        if in_is_struct && !pol_starts_with(in_path, in_param + ".") {
+            in_path = in_param + "." + in_path
+        }
+        // Symbolic check 1: `ftoks` is exact same variable `in_path`
+        let flp = pol_parse_lhs_path(ftoks, 0, fn_len)
+        if flp.ok && flp.next_pos == fn_len && flp.name == in_path {
+            if opk == 31 || opk == 34 || opk == 36 { return 1 }
+            return 0
+        }
+        // Symbolic check 2: `ftoks` is `in_path - k` or `in_path + k`
+        if flp.ok && flp.name == in_path && flp.next_pos + 1 < fn_len {
+            let aop = ftoks[flp.next_pos].k
+            let delta = pol_parse_int_lit(ftoks, flp.next_pos + 1, fn_len)
+            if delta.ok && (aop == 37 || aop == 38) {
+                let d_eff = if aop == 37 { delta.v } else { 0 - delta.v }
+                if opk == 34 && d_eff <= 0 { return 1 }
+                if opk == 33 && d_eff < 0 { return 1 }
+                if opk == 36 && d_eff >= 0 { return 1 }
+                if opk == 35 && d_eff > 0 { return 1 }
+                if opk == 31 && d_eff == 0 { return 1 }
+                if opk == 32 && d_eff != 0 { return 1 }
+                if opk == 34 && d_eff > 0 { return 0 }
+                if opk == 36 && d_eff < 0 { return 0 }
+            }
+        }
+        // Interval check: compare `out_rng` against `in_bound`
+        let orng = pol_eval_range_expr(ftoks, 0, fn_len, reach, 0)
+        let ibo = q4_lookup_bound(in_path, reach)
+        if orng.ok {
+            if opk == 34 {
+                if ibo.has_lo && orng.hi <= ibo.lo { return 1 }
+                if ibo.has_hi && orng.lo > ibo.hi { return 0 }
+            } else if opk == 33 {
+                if ibo.has_lo && orng.hi < ibo.lo { return 1 }
+                if ibo.has_hi && orng.lo >= ibo.hi { return 0 }
+            } else if opk == 36 {
+                if ibo.has_hi && orng.lo >= ibo.hi { return 1 }
+                if ibo.has_lo && orng.hi < ibo.lo { return 0 }
+            } else if opk == 35 {
+                if ibo.has_hi && orng.lo > ibo.hi { return 1 }
+                if ibo.has_lo && orng.hi <= ibo.lo { return 0 }
+            } else if opk == 31 {
+                if ibo.has_lo && ibo.has_hi && ibo.lo == ibo.hi && orng.lo == orng.hi && orng.lo == ibo.lo { return 1 }
+                if (ibo.has_hi && orng.lo > ibo.hi) || (ibo.has_lo && orng.hi < ibo.lo) { return 0 }
+            } else if opk == 32 {
+                if (ibo.has_hi && orng.lo > ibo.hi) || (ibo.has_lo && orng.hi < ibo.lo) { return 1 }
+            }
+        }
+    }
+    return -1
+}
+
+// Evaluates boolean formula (disjunction of conjunctions) of output atoms using 3-valued logic.
+fun q4_eval_out_formula(
+    ftoks: List<Tok>, s: Int, e: Int,
+    arm_out_toks: List<Tok>, out_is_struct: Bool,
+    in_is_struct: Bool, in_param: String,
+    reach: List<PolBound>
+) -> Int {
+    // Split on top-level `||` (48) first
+    let has_or = false
+    let d = 0
+    let i = s
+    while i < e {
+        if ftoks[i].k == 20 { d = d + 1 }
+        else if ftoks[i].k == 21 { d = d - 1 }
+        else if d == 0 && ftoks[i].k == 48 { has_or = true; break }
+        i = i + 1
+    }
+    if has_or {
+        let acc = 0
+        let cur = s
+        let ps = s
+        d = 0
+        while cur <= e {
+            let sep = (cur == e) || (d == 0 && ftoks[cur].k == 48)
+            if cur < e {
+                if ftoks[cur].k == 20 { d = d + 1 }
+                else if ftoks[cur].k == 21 { d = d - 1 }
+            }
+            if sep {
+                let v = q4_eval_out_formula(ftoks, ps, cur, arm_out_toks, out_is_struct, in_is_struct, in_param, reach)
+                if v == 1 { return 1 }
+                if v == -1 { acc = -1 }
+                ps = cur + 1
+            }
+            cur = cur + 1
+        }
+        return acc
+    }
+    // Split on top-level `&&` (47)
+    let has_and = false
+    d = 0
+    i = s
+    while i < e {
+        if ftoks[i].k == 20 { d = d + 1 }
+        else if ftoks[i].k == 21 { d = d - 1 }
+        else if d == 0 && ftoks[i].k == 47 { has_and = true; break }
+        i = i + 1
+    }
+    if has_and {
+        let acc = 1
+        let cur = s
+        let ps = s
+        d = 0
+        while cur <= e {
+            let sep = (cur == e) || (d == 0 && ftoks[cur].k == 47)
+            if cur < e {
+                if ftoks[cur].k == 20 { d = d + 1 }
+                else if ftoks[cur].k == 21 { d = d - 1 }
+            }
+            if sep {
+                let v = q4_eval_out_atom(ftoks, ps, cur, arm_out_toks, out_is_struct, in_is_struct, in_param, reach)
+                if v == 0 { return 0 }
+                if v == -1 { acc = -1 }
+                ps = cur + 1
+            }
+            cur = cur + 1
+        }
+        return acc
+    }
+    return q4_eval_out_atom(ftoks, s, e, arm_out_toks, out_is_struct, in_is_struct, in_param, reach)
+}
+
+// Prove ALL Green laws on ALL lowered conjunctive arms of an intent!
+fun q4_prove_green_laws(
+    intent_name: String,
+    in_is_struct: Bool, in_param: String,
+    out_is_struct: Bool,
+    laws: List<Q4GreenLaw>,
+    arms: List<Q4Arm>
+) -> List<Q4Vortex> {
+    let vs = List<Q4Vortex>()
+    let n_laws = list_length(laws)
+    let n_arms = list_length(arms)
+    if n_laws == 0 || n_arms == 0 { return vs }
+
+    // Pre-extract own conjunctive bounds for each arm & compute exact reachable domain
+    // using single-pred negation + unit resolution across all earlier exact arms!
+    let all_own = List<PolBound>()
+    let own_s = List<Int>()
+    let own_c = List<Int>()
+    let own_exact = List<Int>()
+    let all_reach = List<PolBound>()
+    let reach_s = List<Int>()
+    let reach_c = List<Int>()
+
+    let prev_neg = List<PolBound>()
+    let ai = 0
+    while ai < n_arms {
+        let arm = arms[ai]
+        let cur_own = List<PolBound>()
+        let is_ex = 1
+        if !arm.is_default {
+            let br = pol_extract_conj_bounds(arm.cond_toks, 0, list_length(arm.cond_toks), arm.ln)
+            cur_own = br.bounds
+            is_ex = if br.ok && br.exact { 1 } else { 0 }
+        }
+        let os = list_length(all_own)
+        let oc = list_length(cur_own)
+        let oi = 0
+        while oi < oc {
+            all_own = list_append(all_own, cur_own[oi])
+            oi = oi + 1
+        }
+        own_s = list_append(own_s, os)
+        own_c = list_append(own_c, oc)
+        own_exact = list_append(own_exact, is_ex)
+
+        // Start reachable domain with prev_neg + current arm's own guards
+        let rdom = q4_merge_bounds_list(prev_neg, cur_own)
+        // Unit resolution over earlier exact multi-predicate arms:
+        // If all bounds of earlier arm j except 1 are implied by rdom, deduce !rem_bound!
+        let pass_ur = 0
+        while pass_ur < 2 {
+            let ej = 0
+            while ej < ai {
+                if own_exact[ej] == 1 && own_c[ej] >= 2 {
+                    let uncov_cnt = 0
+                    let uncov_idx = -1
+                    let bk = 0
+                    while bk < own_c[ej] {
+                        let eb = all_own[own_s[ej] + bk]
+                        if !q4_bounds_imply_single(rdom, eb) {
+                            uncov_cnt = uncov_cnt + 1
+                            uncov_idx = own_s[ej] + bk
+                        }
+                        bk = bk + 1
+                    }
+                    if uncov_cnt == 1 && uncov_idx >= 0 {
+                        let negs = q4_negate_bound(all_own[uncov_idx])
+                        rdom = q4_merge_bounds_list(rdom, negs)
+                    }
+                }
+                ej = ej + 1
+            }
+            pass_ur = pass_ur + 1
+        }
+
+        let rs = list_length(all_reach)
+        let rc = list_length(rdom)
+        let ri = 0
+        while ri < rc {
+            all_reach = list_append(all_reach, rdom[ri])
+            ri = ri + 1
+        }
+        reach_s = list_append(reach_s, rs)
+        reach_c = list_append(reach_c, rc)
+
+        // Accumulate negation of single-predicate exact arm for subsequent arms
+        if !arm.is_default && is_ex == 1 && oc == 1 {
+            let negs1 = q4_negate_bound(cur_own[0])
+            prev_neg = q4_merge_bounds_list(prev_neg, negs1)
+        }
+        ai = ai + 1
+    }
+
+    // Check every Green law against every arm!
+    let li = 0
+    while li < n_laws {
+        let law = laws[li]
+        let code = if law.is_epistemic { "QI4902" } else { "QI4903" }
+        let p_bounds = List<PolBound>()
+        if law.kind == 1 || law.kind == 2 {
+            let pbr = pol_extract_conj_bounds(law.prem_toks, 0, list_length(law.prem_toks), law.ln)
+            p_bounds = pbr.bounds
+        }
+        let ki = 0
+        while ki < n_arms {
+            let arm = arms[ki]
+            let rdom = List<PolBound>()
+            let rj = 0
+            while rj < reach_c[ki] {
+                rdom = list_append(rdom, all_reach[reach_s[ki] + rj])
+                rj = rj + 1
+            }
+            if !q4_bounds_sat(rdom) {
+                // Unreachable arm
+                ki = ki + 1
+                continue
+            }
+            if law.kind == 1 {
+                // `irrotational P => Q`: whenever `rdom ∩ P` is SAT, Q MUST hold on arm output!
+                let comb = q4_merge_bounds_list(rdom, p_bounds)
+                if q4_bounds_sat(comb) {
+                    let qv = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, comb)
+                    if qv != 1 {
+                        let zh_k = if law.is_epistemic { "认知态泄漏旋涡" } else { "格林无旋违例" }
+                        let msg = code + ": Green irrotational vortex in intent '" + intent_name + "' at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + zh_k + "：第" + int_to_string(arm.ln) + "行分支破坏第" + int_to_string(law.ln) + "行无旋律)"
+                        vs = list_append(vs, Q4Vortex(code: code, intent_name: intent_name, line: arm.ln, law_line: law.ln, message: msg))
+                    }
+                }
+            } else if law.kind == 2 {
+                // `conserve Q only_if P`: whenever arm output can satisfy Q (qv != 0), rdom MUST imply P!
+                let qv2 = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, rdom)
+                if qv2 != 0 {
+                    if list_length(p_bounds) == 0 || !q4_bounds_imply_all(rdom, p_bounds) {
+                        let zh_k2 = if law.is_epistemic { "认知态泄漏旋涡" } else { "格林守恒前提违例" }
+                        let msg2 = code + ": Green conservation vortex in intent '" + intent_name + "' at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + zh_k2 + "：第" + int_to_string(arm.ln) + "行分支未满足守恒前提)"
+                        vs = list_append(vs, Q4Vortex(code: code, intent_name: intent_name, line: arm.ln, law_line: law.ln, message: msg2))
+                    }
+                }
+            } else if law.kind == 3 {
+                // `conserve Q`: Q MUST hold unconditionally on every reachable arm!
+                let qv3 = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, rdom)
+                if qv3 != 1 {
+                    let zh_k3 = if law.is_epistemic { "认知态守恒旋涡" } else { "格林边界守恒违例" }
+                    let msg3 = code + ": Green conservation vortex in intent '" + intent_name + "' at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + zh_k3 + "：第" + int_to_string(arm.ln) + "行分支输出违反守恒律)"
+                    vs = list_append(vs, Q4Vortex(code: code, intent_name: intent_name, line: arm.ln, law_line: law.ln, message: msg3))
+                }
+            }
+            ki = ki + 1
+        }
+        li = li + 1
+    }
+    return vs
+}
+
+// =============================================================================
+// 5. MAIN PASS 0: PARSE `量纲`/`相位`/`意图`, PROVE GREEN CURL, LOWER TO POD + POLICY TABLE
+// =============================================================================
+
+fun q4_contains_method_call(toks: List<Tok>, s: Int, e: Int) -> Bool {
+    let i = s
+    while i + 2 < e {
+        if toks[i].k == 28 && toks[i + 1].k == 1 && (toks[i + 1].s == "contains" || toks[i + 1].s == "contains_ascii_ci") {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fun q4_emit_struct_decl(dst_in: List<Tok>, sname: String, fields: List<Q4Field>, ln: Int) -> List<Tok> {
+    let out = dst_in
+    let fc = list_length(fields)
+    let all_pod = fc > 0
+    let fi = 0
+    while fi < fc {
+        let qt = fields[fi].qi_type
+        if qt != "Int" && qt != "Bool" && qt != "Float" { all_pod = false }
+        fi = fi + 1
+    }
+    if all_pod {
+        out = list_append(out, mk_tok(50, "@", 0, ln))
+        out = list_append(out, mk_tok(1, "layout", 0, ln))
+        out = list_append(out, mk_tok(20, "(", 0, ln))
+        out = list_append(out, mk_tok(1, "c", 0, ln))
+        out = list_append(out, mk_tok(26, ",", 0, ln))
+        out = list_append(out, mk_tok(1, "size", 0, ln))
+        out = list_append(out, mk_tok(30, "=", 0, ln))
+        out = list_append(out, mk_tok(2, "", fc * 8, ln))
+        out = list_append(out, mk_tok(21, ")", 0, ln))
+    }
+    out = list_append(out, mk_tok(14, "pub", 0, ln))
+    out = list_append(out, mk_tok(5, "struct", 0, ln))
+    out = list_append(out, mk_tok(1, sname, 0, ln))
+    out = list_append(out, mk_tok(22, "{", 0, ln))
+    fi = 0
+    while fi < fc {
+        let f = fields[fi]
+        if f.has_range {
+            out = list_append(out, mk_tok(50, "@", 0, ln))
+            out = list_append(out, mk_tok(1, "range", 0, ln))
+            out = list_append(out, mk_tok(20, "(", 0, ln))
+            if f.lo < 0 {
+                out = list_append(out, mk_tok(38, "-", 0, ln))
+                out = list_append(out, mk_tok(2, "", 0 - f.lo, ln))
+            } else {
+                out = list_append(out, mk_tok(2, "", f.lo, ln))
+            }
+            out = list_append(out, mk_tok(56, "..=", 0, ln))
+            if f.hi < 0 {
+                out = list_append(out, mk_tok(38, "-", 0, ln))
+                out = list_append(out, mk_tok(2, "", 0 - f.hi, ln))
+            } else {
+                out = list_append(out, mk_tok(2, "", f.hi, ln))
+            }
+            out = list_append(out, mk_tok(21, ")", 0, ln))
+        }
+        out = list_append(out, mk_tok(1, f.name, 0, ln))
+        out = list_append(out, mk_tok(27, ":", 0, ln))
+        out = list_append(out, mk_tok(1, f.qi_type, 0, ln))
+        fi = fi + 1
+    }
+    out = list_append(out, mk_tok(23, "}", 0, ln))
+    return out
+}
+
+fun q4_emit_const_decl(dst_in: List<Tok>, name: String, val: Int, ln: Int) -> List<Tok> {
+    let out = dst_in
+    out = list_append(out, mk_tok(14, "pub", 0, ln))
+    out = list_append(out, mk_tok(16, "const", 0, ln))
+    out = list_append(out, mk_tok(1, name, 0, ln))
+    out = list_append(out, mk_tok(27, ":", 0, ln))
+    out = list_append(out, mk_tok(1, "Int", 0, ln))
+    out = list_append(out, mk_tok(30, "=", 0, ln))
+    if val < 0 {
+        out = list_append(out, mk_tok(38, "-", 0, ln))
+        out = list_append(out, mk_tok(2, "", 0 - val, ln))
+    } else {
+        out = list_append(out, mk_tok(2, "", val, ln))
+    }
+    return out
+}
+
+fun q4_collect_existing_consts(toks: List<Tok>) -> List<String> {
+    let res = List<String>()
+    let n = list_length(toks)
+    let i = 0
+    while i + 1 < n {
+        if toks[i].k == 16 && toks[i + 1].k == 1 {
+            res = list_append(res, toks[i + 1].s)
+        }
+        i = i + 1
+    }
+    return res
+}
+
+fun q4_law_mentions_epistemic(toks: List<Tok>, in_fields: List<Q4Field>, out_fields: List<Q4Field>, consts: List<Q4Const>) -> Bool {
+    let n = list_length(toks)
+    let i = 0
+    while i < n {
+        if toks[i].k == 1 {
+            let s = toks[i].s
+            let fi = q4_find_field(in_fields, s)
+            if fi >= 0 && in_fields[fi].is_epistemic { return true }
+            let oi = q4_find_field(out_fields, s)
+            if oi >= 0 && out_fields[oi].is_epistemic { return true }
+            let ci = q4_find_const(consts, s)
+            if ci >= 0 && consts[ci].is_epistemic { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Main Qi v4.0 desugar + Green Curl verification pass.
+// `fail_on_vortex`: true during `compile`/`check`, false during `policy-report` so all vortices are reported!
+fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
+    let empty_intents = List<Q4IntentMeta>()
+    let empty_v = List<Q4Vortex>()
+    if !q4_has_v4_constructs(toks) {
+        return Q4PassOut(ok: true, err: "", toks: toks, intents: empty_intents, laws_checked: 0, vortices: empty_v)
+    }
+    let n = list_length(toks)
+    let units = q4_builtin_units()
+    let consts = q4_builtin_consts()
+    let phase_names = List<String>()
+    let phase_maxs = List<Int>()
+    let emitted_consts = q4_collect_existing_consts(toks)
+    let intents = List<Q4IntentMeta>()
+    let vortices = List<Q4Vortex>()
+    let laws_checked = 0
+    let out = List<Tok>()
+
+    // Inject built-in Epistemic (`五态`) constants once at top (skipping any already declared)
+    let bi = 0
+    while bi < list_length(consts) {
+        let bc = consts[bi]
+        if list_str_index(emitted_consts, bc.name) < 0 {
+            out = q4_emit_const_decl(out, bc.name, bc.val, 1)
+            emitted_consts = list_append(emitted_consts, bc.name)
+        }
+        bi = bi + 1
+    }
+
+    let i = 0
+    let brace_depth = 0
+    while i < n {
+        let t = toks[i]
+        if t.k == 22 { brace_depth = brace_depth + 1; out = list_append(out, t); i = i + 1; continue }
+        if t.k == 23 {
+            if brace_depth > 0 { brace_depth = brace_depth - 1 }
+            out = list_append(out, t); i = i + 1; continue
+        }
+
+        // Top-level `量纲` / `unit` declaration
+        if brace_depth == 0 && t.k == 1 && q4_is_unit_kw(t.s) && i + 1 < n && toks[i + 1].k == 1 {
+            let uln = t.ln
+            let uname = toks[i + 1].s
+            let p = i + 2
+            if p < n && toks[p].k == 30 && toks[p].ln == uln {
+                p = p + 1
+                // Form A: `量纲 千步 = 1000 步`
+                if p + 1 < n && toks[p].k == 2 && toks[p + 1].k == 1 && toks[p + 1].ln == uln {
+                    let mul = toks[p].v
+                    let base_i = q4_find_unit(units, toks[p + 1].s)
+                    if base_i < 0 || mul <= 0 {
+                        let em = "QI4901: invalid scaled unit definition for '" + uname + "' at line " + int_to_string(uln)
+                        if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        vortices = list_append(vortices, Q4Vortex(code: "QI4901", intent_name: "<unit>", line: uln, law_line: 0, message: em))
+                    } else {
+                        let bu = units[base_i]
+                        units = list_append(units, Q4Unit(name: uname, family: bu.family, scale: bu.scale * mul, is_bare_ok: false, is_epistemic: false))
+                    }
+                    p = p + 2
+                } else if p + 2 < n && toks[p].k == 1 && (toks[p + 1].k == 40 || toks[p + 1].k == 39) && toks[p + 2].k == 1 && toks[p + 2].ln == uln {
+                    // Form B: Compound unit `量纲 速率 = 字节 / 秒` or `A * B`
+                    let ia = q4_find_unit(units, toks[p].s)
+                    let ib = q4_find_unit(units, toks[p + 2].s)
+                    let fa = if ia >= 0 { units[ia].family } else { toks[p].s }
+                    let fb = if ib >= 0 { units[ib].family } else { toks[p + 2].s }
+                    let cop = if toks[p + 1].k == 40 { "/" } else { "*" }
+                    units = list_append(units, Q4Unit(name: uname, family: "compound:" + fa + cop + fb, scale: 1, is_bare_ok: false, is_epistemic: false))
+                    p = p + 3
+                } else if p < n && toks[p].k == 1 && toks[p].ln == uln {
+                    // Form C: Alias `量纲 精度 = 万分比`
+                    let base_i2 = q4_find_unit(units, toks[p].s)
+                    if base_i2 >= 0 {
+                        let bu2 = units[base_i2]
+                        units = list_append(units, Q4Unit(name: uname, family: bu2.family, scale: bu2.scale, is_bare_ok: bu2.is_bare_ok, is_epistemic: bu2.is_epistemic))
+                    } else {
+                        units = list_append(units, Q4Unit(name: uname, family: "custom:" + uname, scale: 1, is_bare_ok: false, is_epistemic: false))
+                    }
+                    p = p + 1
+                }
+            } else {
+                // Form D: Opaque custom unit `量纲 风险分`
+                units = list_append(units, Q4Unit(name: uname, family: "custom:" + uname, scale: 1, is_bare_ok: false, is_epistemic: false))
+            }
+            if p < n && toks[p].k == 58 { p = p + 1 }
+            i = p
+            continue
+        }
+
+        // Top-level `相位` / `phase` declaration: `相位 Name = A | B | C`
+        if brace_depth == 0 && t.k == 1 && q4_is_phase_kw(t.s) && i + 2 < n && toks[i + 1].k == 1 && toks[i + 2].k == 30 {
+            let pln = t.ln
+            let pname = toks[i + 1].s
+            let p = i + 3
+            let vnames = List<String>()
+            let all_epi = true
+            while p < n && toks[p].k == 1 {
+                let vn = toks[p].s
+                vnames = list_append(vnames, vn)
+                let eci = q4_find_const(consts, vn)
+                if eci < 0 || !consts[eci].is_epistemic { all_epi = false }
+                p = p + 1
+                if p < n && toks[p].k == 43 { p = p + 1 } else { break }
+            }
+            let vc = list_length(vnames)
+            if vc > 0 {
+                let pfam = if all_epi && vc == 5 { "epistemic" } else { "phase:" + pname }
+                phase_names = list_append(phase_names, pname)
+                phase_maxs = list_append(phase_maxs, vc - 1)
+                units = list_append(units, Q4Unit(name: pname, family: pfam, scale: 1, is_bare_ok: false, is_epistemic: all_epi && vc == 5))
+                if !(all_epi && vc == 5) {
+                    let vi = 0
+                    while vi < vc {
+                        let vn2 = vnames[vi]
+                        consts = list_append(consts, Q4Const(name: vn2, family: pfam, val: vi, is_epistemic: false))
+                        if list_str_index(emitted_consts, vn2) < 0 {
+                            out = q4_emit_const_decl(out, vn2, vi, pln)
+                            emitted_consts = list_append(emitted_consts, vn2)
+                        }
+                        vi = vi + 1
+                    }
+                }
+            }
+            if p < n && toks[p].k == 58 { p = p + 1 }
+            i = p
+            continue
+        }
+
+        // Top-level `[pub|公开] 意图/intent <Name> ... 结束/end`
+        let is_pub_intent = (brace_depth == 0 && t.k == 14 && i + 2 < n && toks[i + 1].k == 1 && q4_is_intent_kw(toks[i + 1].s) && toks[i + 2].k == 1)
+        let is_bare_intent = (brace_depth == 0 && t.k == 1 && q4_is_intent_kw(t.s) && i + 1 < n && toks[i + 1].k == 1)
+        if is_pub_intent || is_bare_intent {
+            let iln = t.ln
+            let p = if is_pub_intent { i + 2 } else { i + 1 }
+            let iname = toks[p].s
+            p = p + 1
+            // Find matching `结束`/`end` at brace depth 0
+            let iend = p
+            let d_in = 0
+            while iend < n {
+                if toks[iend].k == 22 { d_in = d_in + 1 }
+                else if toks[iend].k == 23 && d_in > 0 { d_in = d_in - 1 }
+                else if d_in == 0 && q4_is_end_tok(toks[iend]) { break }
+                else if toks[iend].k == 99 { break }
+                iend = iend + 1
+            }
+            if iend >= n || !q4_is_end_tok(toks[iend]) {
+                let em = "QI4901: unterminated intent '" + iname + "' starting at line " + int_to_string(iln) + " (意图块缺少「结束」/ 'end')"
+                return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+            }
+
+            let in_is_struct = true
+            let in_struct_name = ""
+            let in_param = "__qi_in"
+            let in_fields = List<Q4Field>()
+            let out_is_struct = true
+            let out_struct_name = ""
+            let out_fields = List<Q4Field>()
+            let budget_us = 0
+            let caps_list = List<String>()
+            let caps_mask = 0
+            let raw_laws = List<Q4GreenLaw>()
+            let arms = List<Q4Arm>()
+            let has_default = false
+
+            while p < iend {
+                let ct = toks[p]
+                // 1. `升维` / `lift`
+                if ct.k == 1 && q4_is_lift_kw(ct.s) {
+                    p = p + 1
+                    if p + 1 < iend && toks[p].k == 1 && toks[p + 1].k == 22 {
+                        in_is_struct = true
+                        in_struct_name = toks[p].s
+                        in_param = "__qi_in"
+                        let bend = find_matching_tok(toks, p + 1, 22, 23)
+                        if bend < 0 || bend > iend {
+                            return Q4PassOut(ok: false, err: "QI4901: unterminated lift/升维 block in intent '" + iname + "'", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+                        }
+                        let fp = p + 2
+                        while fp < bend {
+                            if toks[fp].k == 26 || toks[fp].k == 58 { fp = fp + 1; continue }
+                            if toks[fp].k == 1 && fp + 1 < bend && toks[fp + 1].k == 27 {
+                                let fnm = toks[fp].s
+                                let pf = q4_parse_field_spec(toks, fp + 2, bend, fnm, units, phase_names, phase_maxs)
+                                if !pf.ok {
+                                    if fail_on_vortex { return Q4PassOut(ok: false, err: pf.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                    vortices = list_append(vortices, Q4Vortex(code: "QI4901", intent_name: iname, line: toks[fp].ln, law_line: 0, message: pf.err))
+                                    fp = pf.next_pos
+                                } else {
+                                    in_fields = list_append(in_fields, pf.field)
+                                    fp = pf.next_pos
+                                }
+                            } else {
+                                fp = fp + 1
+                            }
+                        }
+                        p = bend + 1
+                        continue
+                    } else if p + 1 < iend && toks[p].k == 1 && toks[p + 1].k == 27 {
+                        // Direct scalar/view param: `升维 内容: 字节视图`
+                        in_is_struct = false
+                        in_param = toks[p].s
+                        in_struct_name = in_param
+                        let pf2 = q4_parse_field_spec(toks, p + 2, iend, in_param, units, phase_names, phase_maxs)
+                        if !pf2.ok { return Q4PassOut(ok: false, err: pf2.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        in_fields = list_append(in_fields, pf2.field)
+                        p = pf2.next_pos
+                        continue
+                    }
+                }
+                // 2. `降维` / `lower`
+                if ct.k == 1 && q4_is_lower_kw(ct.s) {
+                    p = p + 1
+                    if p + 1 < iend && toks[p].k == 1 && toks[p + 1].k == 22 {
+                        out_is_struct = true
+                        out_struct_name = toks[p].s
+                        let bend2 = find_matching_tok(toks, p + 1, 22, 23)
+                        if bend2 < 0 || bend2 > iend {
+                            return Q4PassOut(ok: false, err: "QI4901: unterminated lower/降维 block in intent '" + iname + "'", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+                        }
+                        let fp2 = p + 2
+                        while fp2 < bend2 {
+                            if toks[fp2].k == 26 || toks[fp2].k == 58 { fp2 = fp2 + 1; continue }
+                            if toks[fp2].k == 1 && fp2 + 1 < bend2 && toks[fp2 + 1].k == 27 {
+                                let fnm2 = toks[fp2].s
+                                let pf3 = q4_parse_field_spec(toks, fp2 + 2, bend2, fnm2, units, phase_names, phase_maxs)
+                                if !pf3.ok {
+                                    if fail_on_vortex { return Q4PassOut(ok: false, err: pf3.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                    vortices = list_append(vortices, Q4Vortex(code: "QI4901", intent_name: iname, line: toks[fp2].ln, law_line: 0, message: pf3.err))
+                                    fp2 = pf3.next_pos
+                                } else {
+                                    out_fields = list_append(out_fields, pf3.field)
+                                    fp2 = pf3.next_pos
+                                }
+                            } else {
+                                fp2 = fp2 + 1
+                            }
+                        }
+                        p = bend2 + 1
+                        continue
+                    } else {
+                        // Direct scalar return: `降维 整数` / `降维 五态` / `降维 0..=100 万分比`
+                        out_is_struct = false
+                        out_struct_name = ""
+                        let pf4 = q4_parse_field_spec(toks, p, iend, "result", units, phase_names, phase_maxs)
+                        if !pf4.ok { return Q4PassOut(ok: false, err: pf4.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        out_fields = list_append(out_fields, pf4.field)
+                        p = pf4.next_pos
+                        continue
+                    }
+                }
+                // 3. `格林 { ... }` / `green { ... }`
+                if ct.k == 1 && q4_is_green_kw(ct.s) && p + 1 < iend && toks[p + 1].k == 22 {
+                    let gend = find_matching_tok(toks, p + 1, 22, 23)
+                    if gend < 0 || gend > iend {
+                        return Q4PassOut(ok: false, err: "QI4903: unterminated green/格林 block in intent '" + iname + "'", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+                    }
+                    let gp = p + 2
+                    while gp < gend {
+                        if toks[gp].k == 58 || toks[gp].k == 26 { gp = gp + 1; continue }
+                        if toks[gp].k == 1 && (q4_is_irrot_kw(toks[gp].s) || q4_is_conserve_kw(toks[gp].s)) {
+                            let is_ir = q4_is_irrot_kw(toks[gp].s)
+                            let lln = toks[gp].ln
+                            let cs = gp + 1
+                            let ce = cs
+                            while ce < gend {
+                                if toks[ce].k == 58 { break }
+                                if toks[ce].k == 1 && (q4_is_irrot_kw(toks[ce].s) || q4_is_conserve_kw(toks[ce].s)) { break }
+                                ce = ce + 1
+                            }
+                            let raw_txt = q4_toks_preview(toks, gp, ce)
+                            let raw_slice = q4_slice_toks(toks, cs, ce)
+                            let law_epi = q4_law_mentions_epistemic(raw_slice, in_fields, out_fields, consts)
+                            if is_ir {
+                                // `无旋 P => Q`
+                                let ar = cs
+                                while ar < ce && toks[ar].k != 52 { ar = ar + 1 }
+                                if ar <= cs || ar + 1 >= ce {
+                                    let em = "QI4903: invalid irrotational/无旋 clause at line " + int_to_string(lln) + " (应写作: 无旋 <前提> => <输出约束>)"
+                                    if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                    vortices = list_append(vortices, Q4Vortex(code: "QI4903", intent_name: iname, line: lln, law_line: lln, message: em))
+                                } else {
+                                    let pr = q4_rewrite_bool_expr(toks, cs, ar, iname, in_is_struct, in_struct_name, in_param, in_fields, units, consts, false)
+                                    let both_ir = List<Q4Field>()
+                                    let bfi_i = 0
+                                    while bfi_i < list_length(out_fields) { both_ir = list_append(both_ir, out_fields[bfi_i]); bfi_i = bfi_i + 1 }
+                                    bfi_i = 0
+                                    while bfi_i < list_length(in_fields) {
+                                        if q4_find_field(both_ir, in_fields[bfi_i].name) < 0 {
+                                            both_ir = list_append(both_ir, in_fields[bfi_i])
+                                        }
+                                        bfi_i = bfi_i + 1
+                                    }
+                                    let qr = q4_rewrite_bool_expr(toks, ar + 1, ce, iname, in_is_struct, out_struct_name, in_param, both_ir, units, consts, true)
+                                    if !pr.ok {
+                                        if fail_on_vortex { return Q4PassOut(ok: false, err: pr.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                        vortices = list_append(vortices, pr.vortices[0])
+                                    } else if !qr.ok {
+                                        if fail_on_vortex { return Q4PassOut(ok: false, err: qr.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                        vortices = list_append(vortices, qr.vortices[0])
+                                    } else {
+                                        raw_laws = list_append(raw_laws, Q4GreenLaw(kind: 1, ln: lln, is_epistemic: law_epi, prem_toks: pr.toks, out_toks: qr.toks, raw_text: raw_txt))
+                                    }
+                                }
+                            } else {
+                                // `守恒 Q 仅当 P` OR `守恒 out_f <= in_f/const`
+                                let oi_pos = -1
+                                let ok_i = cs
+                                while ok_i < ce {
+                                    if toks[ok_i].k == 1 && q4_is_only_if_kw(toks[ok_i].s) { oi_pos = ok_i; break }
+                                    ok_i = ok_i + 1
+                                }
+                                if oi_pos > cs && oi_pos + 1 < ce {
+                                    // `守恒 Q 仅当 P`
+                                    let qr2 = q4_rewrite_bool_expr(toks, cs, oi_pos, iname, in_is_struct, out_struct_name, in_param, out_fields, units, consts, true)
+                                    let pr2 = q4_rewrite_bool_expr(toks, oi_pos + 1, ce, iname, in_is_struct, in_struct_name, in_param, in_fields, units, consts, false)
+                                    if !qr2.ok {
+                                        if fail_on_vortex { return Q4PassOut(ok: false, err: qr2.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                        vortices = list_append(vortices, qr2.vortices[0])
+                                    } else if !pr2.ok {
+                                        if fail_on_vortex { return Q4PassOut(ok: false, err: pr2.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                        vortices = list_append(vortices, pr2.vortices[0])
+                                    } else {
+                                        raw_laws = list_append(raw_laws, Q4GreenLaw(kind: 2, ln: lln, is_epistemic: law_epi, prem_toks: pr2.toks, out_toks: qr2.toks, raw_text: raw_txt))
+                                    }
+                                } else {
+                                    // `守恒 out_f <op> in_f_or_const`: check unit compatibility across boundary!
+                                    let both_fields = List<Q4Field>()
+                                    let bfi = 0
+                                    while bfi < list_length(out_fields) { both_fields = list_append(both_fields, out_fields[bfi]); bfi = bfi + 1 }
+                                    bfi = 0
+                                    while bfi < list_length(in_fields) {
+                                        if q4_find_field(both_fields, in_fields[bfi].name) < 0 {
+                                            both_fields = list_append(both_fields, in_fields[bfi])
+                                        }
+                                        bfi = bfi + 1
+                                    }
+                                    let qr3 = q4_rewrite_bool_expr(toks, cs, ce, iname, in_is_struct, out_struct_name, in_param, both_fields, units, consts, true)
+                                    if !qr3.ok {
+                                        if fail_on_vortex { return Q4PassOut(ok: false, err: qr3.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                        vortices = list_append(vortices, qr3.vortices[0])
+                                    } else {
+                                        raw_laws = list_append(raw_laws, Q4GreenLaw(kind: 3, ln: lln, is_epistemic: law_epi, prem_toks: List<Tok>(), out_toks: qr3.toks, raw_text: raw_txt))
+                                    }
+                                }
+                            }
+                            gp = ce
+                        } else {
+                            gp = gp + 1
+                        }
+                    }
+                    p = gend + 1
+                    continue
+                }
+                // 4. `预算` / `budget`
+                if ct.k == 1 && q4_is_budget_kw(ct.s) && p + 1 < iend && toks[p + 1].k == 2 {
+                    let bval = toks[p + 1].v
+                    let bln = ct.ln
+                    p = p + 2
+                    if p < iend && toks[p].k == 1 && toks[p].ln == bln && !q4_is_caps_kw(toks[p].s) {
+                        let bui = q4_find_unit(units, toks[p].s)
+                        if bui < 0 || units[bui].family != "time" {
+                            let em = "QI4901: budget/预算 at line " + int_to_string(bln) + " requires a time unit (微秒/us, 毫秒/ms, 秒/s), got '" + toks[p].s + "'"
+                            if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                            vortices = list_append(vortices, Q4Vortex(code: "QI4901", intent_name: iname, line: bln, law_line: 0, message: em))
+                        } else {
+                            budget_us = bval * units[bui].scale
+                        }
+                        p = p + 1
+                    } else {
+                        budget_us = bval
+                    }
+                    if p < iend && toks[p].k == 26 { p = p + 1 }
+                    continue
+                }
+                // 5. `权限` / `caps`
+                if ct.k == 1 && q4_is_caps_kw(ct.s) {
+                    let cln = ct.ln
+                    p = p + 1
+                    while p < iend && toks[p].ln == cln {
+                        if toks[p].k == 26 { p = p + 1; continue }
+                        if toks[p].k == 1 {
+                            if q4_is_budget_kw(toks[p].s) || q4_is_when_tok(toks[p]) || q4_is_default_tok(toks[p]) { break }
+                            let cb = q4_cap_bit(toks[p].s)
+                            if cb < 0 {
+                                let em = "QI4901: unknown capability '" + toks[p].s + "' at line " + int_to_string(cln) + " (支持: 纯计算/只读/可写/网络/执行/显卡/音频/模型 或 pure/read/write/net/exec/gpu/audio/model)"
+                                if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                vortices = list_append(vortices, Q4Vortex(code: "QI4901", intent_name: iname, line: cln, law_line: 0, message: em))
+                            } else {
+                                caps_mask = caps_mask | cb
+                                let cc = q4_cap_canon(toks[p].s)
+                                if string_length(cc) > 0 && cc != "pure" && list_str_index(caps_list, cc) < 0 {
+                                    caps_list = list_append(caps_list, cc)
+                                }
+                            }
+                            p = p + 1
+                        } else {
+                            break
+                        }
+                    }
+                    continue
+                }
+                // 6. Decision arms: `若`/`when` ... `=>` ...
+                if q4_is_when_tok(ct) {
+                    let wln = ct.ln
+                    let cs = p + 1
+                    let ar = cs
+                    let ad = 0
+                    while ar < iend && !(toks[ar].k == 52 && ad == 0) {
+                        if toks[ar].k == 20 || toks[ar].k == 24 || toks[ar].k == 22 { ad = ad + 1 }
+                        else if toks[ar].k == 21 || toks[ar].k == 25 || toks[ar].k == 23 { ad = ad - 1 }
+                        ar = ar + 1
+                    }
+                    if ar >= iend {
+                        return Q4PassOut(ok: false, err: "QI4802: expected '=>' in intent '" + iname + "' arm at line " + int_to_string(wln), toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+                    }
+                    let es = ar + 1
+                    let ee = es
+                    let ed = 0
+                    while ee < iend && !(ed == 0 && (q4_is_when_tok(toks[ee]) || (q4_is_default_tok(toks[ee]) && ee + 1 < iend && toks[ee + 1].k == 52))) {
+                        if toks[ee].k == 20 || toks[ee].k == 24 || toks[ee].k == 22 { ed = ed + 1 }
+                        else if toks[ee].k == 21 || toks[ee].k == 25 || toks[ee].k == 23 { ed = ed - 1 }
+                        ee = ee + 1
+                    }
+                    let rw_c = q4_rewrite_bool_expr(toks, cs, ar, iname, in_is_struct, in_struct_name, in_param, in_fields, units, consts, false)
+                    if !rw_c.ok {
+                        if fail_on_vortex { return Q4PassOut(ok: false, err: rw_c.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        if list_length(rw_c.vortices) > 0 { vortices = list_append(vortices, rw_c.vortices[0]) }
+                        p = ee
+                        continue
+                    }
+                    let rw_o = q4_rewrite_output_expr(toks, es, ee, iname, in_is_struct, in_struct_name, in_param, in_fields, out_is_struct, out_struct_name, out_fields, units, consts)
+                    if !rw_o.ok {
+                        if fail_on_vortex { return Q4PassOut(ok: false, err: rw_o.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        if list_length(rw_o.vortices) > 0 { vortices = list_append(vortices, rw_o.vortices[0]) }
+                        p = ee
+                        continue
+                    }
+                    // Split top-level `||` (`或`) into pure conjunctive arms UNLESS Auto-AC `.contains`/`.contains_ascii_ci`!
+                    let clen = list_length(rw_c.toks)
+                    let is_ac_chain = q4_contains_method_call(rw_c.toks, 0, clen)
+                    let has_top_or = false
+                    if !is_ac_chain {
+                        let od = 0
+                        let oi = 0
+                        while oi < clen {
+                            if rw_c.toks[oi].k == 20 || rw_c.toks[oi].k == 24 { od = od + 1 }
+                            else if rw_c.toks[oi].k == 21 || rw_c.toks[oi].k == 25 { od = od - 1 }
+                            else if od == 0 && rw_c.toks[oi].k == 48 { has_top_or = true; break }
+                            oi = oi + 1
+                        }
+                    }
+                    if has_top_or {
+                        let cur_o = 0
+                        let ps_o = 0
+                        let od2 = 0
+                        while cur_o <= clen {
+                            let sep_o = (cur_o == clen) || (od2 == 0 && rw_c.toks[cur_o].k == 48)
+                            if cur_o < clen {
+                                if rw_c.toks[cur_o].k == 20 || rw_c.toks[cur_o].k == 24 { od2 = od2 + 1 }
+                                else if rw_c.toks[cur_o].k == 21 || rw_c.toks[cur_o].k == 25 { od2 = od2 - 1 }
+                            }
+                            if sep_o && cur_o > ps_o {
+                                arms = list_append(arms, Q4Arm(ln: wln, is_default: false, cond_toks: q4_slice_toks(rw_c.toks, ps_o, cur_o), out_toks: rw_o.toks))
+                            }
+                            if sep_o { ps_o = cur_o + 1 }
+                            cur_o = cur_o + 1
+                        }
+                    } else {
+                        arms = list_append(arms, Q4Arm(ln: wln, is_default: false, cond_toks: rw_c.toks, out_toks: rw_o.toks))
+                    }
+                    p = ee
+                    continue
+                }
+                // 7. Fallback arm: `其余`/`default`/`else` `=>` ...
+                if q4_is_default_tok(ct) && p + 1 < iend && toks[p + 1].k == 52 {
+                    let dln = ct.ln
+                    has_default = true
+                    let rw_do = q4_rewrite_output_expr(toks, p + 2, iend, iname, in_is_struct, in_struct_name, in_param, in_fields, out_is_struct, out_struct_name, out_fields, units, consts)
+                    if !rw_do.ok {
+                        if fail_on_vortex { return Q4PassOut(ok: false, err: rw_do.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        if list_length(rw_do.vortices) > 0 { vortices = list_append(vortices, rw_do.vortices[0]) }
+                    } else {
+                        arms = list_append(arms, Q4Arm(ln: dln, is_default: true, cond_toks: List<Tok>(), out_toks: rw_do.toks))
+                    }
+                    p = iend
+                    continue
+                }
+                p = p + 1
+            }
+
+            if !has_default {
+                let em_d = "QI4801: intent '" + iname + "' at line " + int_to_string(iln) + " requires fallback arm '其余 => ...' / 'else => ...' (意图块缺少兜底分支「其余 => ...」)"
+                if fail_on_vortex { return Q4PassOut(ok: false, err: em_d, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                vortices = list_append(vortices, Q4Vortex(code: "QI4801", intent_name: iname, line: iln, law_line: 0, message: em_d))
+            }
+
+            // Prove ALL Green Curl laws statically!
+            laws_checked = laws_checked + list_length(raw_laws)
+            let lv = q4_prove_green_laws(iname, in_is_struct, in_param, out_is_struct, raw_laws, arms)
+            let vi_l = 0
+            while vi_l < list_length(lv) {
+                vortices = list_append(vortices, lv[vi_l])
+                vi_l = vi_l + 1
+            }
+            if fail_on_vortex && list_length(lv) > 0 {
+                return Q4PassOut(ok: false, err: lv[0].message, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+            }
+
+            // Collect 5D intent metadata for `qi.manifest/1` & `.qicart v4`!
+            let caps_csv = ""
+            let ci_c = 0
+            while ci_c < list_length(caps_list) {
+                if ci_c > 0 { caps_csv = caps_csv + "," }
+                caps_csv = caps_csv + caps_list[ci_c]
+                ci_c = ci_c + 1
+            }
+            let epi_csv = ""
+            let fu_json = "["
+            let fu_first = true
+            let fi_m = 0
+            while fi_m < list_length(in_fields) {
+                let fm = in_fields[fi_m]
+                if fm.is_epistemic {
+                    if string_length(epi_csv) > 0 { epi_csv = epi_csv + "," }
+                    epi_csv = epi_csv + fm.name
+                }
+                if string_length(fm.unit_family) > 0 {
+                    if !fu_first { fu_json = fu_json + "," }
+                    fu_first = false
+                    fu_json = fu_json + "{\"role\":\"lift\",\"struct\":" + pol_report_json_str(in_struct_name) + ",\"field\":" + pol_report_json_str(fm.name) + ",\"unit\":" + pol_report_json_str(fm.unit_name) + ",\"family\":" + pol_report_json_str(fm.unit_family) + ",\"scale\":" + int_to_string(fm.unit_scale) + "}"
+                }
+                fi_m = fi_m + 1
+            }
+            fi_m = 0
+            while fi_m < list_length(out_fields) {
+                let fm2 = out_fields[fi_m]
+                if fm2.is_epistemic {
+                    if string_length(epi_csv) > 0 { epi_csv = epi_csv + "," }
+                    epi_csv = epi_csv + fm2.name
+                }
+                if string_length(fm2.unit_family) > 0 {
+                    if !fu_first { fu_json = fu_json + "," }
+                    fu_first = false
+                    fu_json = fu_json + "{\"role\":\"lower\",\"struct\":" + pol_report_json_str(out_struct_name) + ",\"field\":" + pol_report_json_str(fm2.name) + ",\"unit\":" + pol_report_json_str(fm2.unit_name) + ",\"family\":" + pol_report_json_str(fm2.unit_family) + ",\"scale\":" + int_to_string(fm2.unit_scale) + "}"
+                }
+                fi_m = fi_m + 1
+            }
+            fu_json = fu_json + "]"
+            intents = list_append(intents, Q4IntentMeta(
+                name: iname,
+                in_struct: in_struct_name,
+                out_struct: out_struct_name,
+                budget_us: budget_us,
+                caps_csv: caps_csv,
+                caps_mask: caps_mask,
+                green_laws: list_length(raw_laws),
+                epistemic_fields_csv: epi_csv,
+                field_units_json: fu_json
+            ))
+
+            // Emit lowered `@layout(c)` structs + `pub policy table`!
+            if in_is_struct && list_length(in_fields) > 0 {
+                out = q4_emit_struct_decl(out, in_struct_name, in_fields, iln)
+            }
+            if out_is_struct && list_length(out_fields) > 0 {
+                out = q4_emit_struct_decl(out, out_struct_name, out_fields, iln)
+            }
+            // If non-struct return has a declared range, attach `@invariant(output_range = lo..=hi)`!
+            if !out_is_struct && list_length(out_fields) > 0 && out_fields[0].has_range {
+                let rf = out_fields[0]
+                out = list_append(out, mk_tok(50, "@", 0, iln))
+                out = list_append(out, mk_tok(1, "invariant", 0, iln))
+                out = list_append(out, mk_tok(20, "(", 0, iln))
+                out = list_append(out, mk_tok(1, "output_range", 0, iln))
+                out = list_append(out, mk_tok(30, "=", 0, iln))
+                if rf.lo < 0 {
+                    out = list_append(out, mk_tok(38, "-", 0, iln))
+                    out = list_append(out, mk_tok(2, "", 0 - rf.lo, iln))
+                } else {
+                    out = list_append(out, mk_tok(2, "", rf.lo, iln))
+                }
+                out = list_append(out, mk_tok(56, "..=", 0, iln))
+                if rf.hi < 0 {
+                    out = list_append(out, mk_tok(38, "-", 0, iln))
+                    out = list_append(out, mk_tok(2, "", 0 - rf.hi, iln))
+                } else {
+                    out = list_append(out, mk_tok(2, "", rf.hi, iln))
+                }
+                out = list_append(out, mk_tok(21, ")", 0, iln))
+            }
+            out = list_append(out, mk_tok(14, "pub", 0, iln))
+            out = list_append(out, mk_tok(1, "policy", 0, iln))
+            out = list_append(out, mk_tok(1, "table", 0, iln))
+            out = list_append(out, mk_tok(1, iname, 0, iln))
+            out = list_append(out, mk_tok(20, "(", 0, iln))
+            out = list_append(out, mk_tok(1, in_param, 0, iln))
+            out = list_append(out, mk_tok(27, ":", 0, iln))
+            if in_is_struct {
+                out = list_append(out, mk_tok(1, in_struct_name, 0, iln))
+            } else {
+                out = list_append(out, mk_tok(1, if list_length(in_fields) > 0 { in_fields[0].qi_type } else { "Int" }, 0, iln))
+            }
+            out = list_append(out, mk_tok(21, ")", 0, iln))
+            out = list_append(out, mk_tok(29, "->", 0, iln))
+            if out_is_struct {
+                out = list_append(out, mk_tok(1, out_struct_name, 0, iln))
+            } else {
+                out = list_append(out, mk_tok(1, if list_length(out_fields) > 0 { out_fields[0].qi_type } else { "Int" }, 0, iln))
+            }
+            out = list_append(out, mk_tok(22, "{", 0, iln))
+            let ak = 0
+            while ak < list_length(arms) {
+                let ar_m = arms[ak]
+                if ar_m.is_default {
+                    out = list_append(out, mk_tok(1, "default", 0, ar_m.ln))
+                    out = list_append(out, mk_tok(52, "=>", 0, ar_m.ln))
+                    out = append_toks(out, ar_m.out_toks)
+                } else {
+                    out = list_append(out, mk_tok(1, "when", 0, ar_m.ln))
+                    out = append_toks(out, ar_m.cond_toks)
+                    out = list_append(out, mk_tok(52, "=>", 0, ar_m.ln))
+                    out = append_toks(out, ar_m.out_toks)
+                }
+                ak = ak + 1
+            }
+            out = list_append(out, mk_tok(23, "}", 0, toks[iend].ln))
+            i = iend + 1
+            continue
+        }
+
+        // Replace standalone `五态` / `Epistemic` type annotation outside `意图` with `Int`
+        if t.k == 1 && q4_is_epistemic_type(t.s) {
+            out = list_append(out, mk_tok(1, "Int", 0, t.ln))
+            i = i + 1
+            continue
+        }
+
+        out = list_append(out, t)
+        i = i + 1
+    }
+    return Q4PassOut(ok: true, err: "", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+}
+
+fun desugar_qi_v4_pass(toks: List<Tok>) -> LexOut {
+    let r = q4_desugar_and_verify(toks, true)
+    if !r.ok {
+        return LexOut(ok: false, err: r.err, toks: List<Tok>())
+    }
+    return LexOut(ok: true, err: "", toks: r.toks)
+}
+
+fun q4_intents_to_json(intents: List<Q4IntentMeta>) -> String {
+    let n = list_length(intents)
+    let out = List<String>()
+    out = list_append(out, "[")
+    let i = 0
+    while i < n {
+        if i > 0 { out = list_append(out, ",") }
+        let m = intents[i]
+        out = list_append(out, "{\"name\":" + pol_report_json_str(m.name))
+        out = list_append(out, ",\"in_struct\":" + pol_report_json_str(m.in_struct))
+        out = list_append(out, ",\"out_struct\":" + pol_report_json_str(m.out_struct))
+        out = list_append(out, ",\"budget_us\":" + int_to_string(m.budget_us))
+        out = list_append(out, ",\"cap_mask\":" + int_to_string(m.caps_mask))
+        out = list_append(out, ",\"caps\":[")
+        let cn = string_length(m.caps_csv)
+        let cp = 0
+        let cf = true
+        while cp < cn {
+            let cm = string_index_of(m.caps_csv, ",", cp)
+            let ce = if cm >= 0 { cm } else { cn }
+            if ce > cp {
+                if !cf { out = list_append(out, ",") }
+                cf = false
+                out = list_append(out, pol_report_json_str(string_slice_chars(m.caps_csv, cp, ce)))
+            }
+            cp = if cm >= 0 { cm + 1 } else { cn }
+        }
+        out = list_append(out, "],\"green_laws\":" + int_to_string(m.green_laws))
+        out = list_append(out, ",\"epistemic_fields\":[")
+        let en = string_length(m.epistemic_fields_csv)
+        let ep = 0
+        let ef = true
+        while ep < en {
+            let em = string_index_of(m.epistemic_fields_csv, ",", ep)
+            let ee = if em >= 0 { em } else { en }
+            if ee > ep {
+                if !ef { out = list_append(out, ",") }
+                ef = false
+                out = list_append(out, pol_report_json_str(string_slice_chars(m.epistemic_fields_csv, ep, ee)))
+            }
+            ep = if em >= 0 { em + 1 } else { en }
+        }
+        out = list_append(out, "],\"field_units\":" + m.field_units_json + "}")
+        i = i + 1
+    }
+    out = list_append(out, "]")
+    return join_str_chunks(out)
+}
+
+fun q4_green_curl_json(q4: Q4PassOut) -> String {
+    let out = List<String>()
+    let vc = list_length(q4.vortices)
+    out = list_append(out, "{\"intents_count\":" + int_to_string(list_length(q4.intents)))
+    out = list_append(out, ",\"laws_checked\":" + int_to_string(q4.laws_checked))
+    out = list_append(out, ",\"curl_vortices\":" + int_to_string(vc))
+    out = list_append(out, ",\"irrotational\":" + (if vc == 0 { "true" } else { "false" }))
+    out = list_append(out, ",\"vortices\":[")
+    let i = 0
+    while i < vc {
+        if i > 0 { out = list_append(out, ",") }
+        let v = q4.vortices[i]
+        out = list_append(out, "{\"code\":" + pol_report_json_str(v.code) + ",\"intent\":" + pol_report_json_str(v.intent_name) + ",\"line\":" + int_to_string(v.line) + ",\"law_line\":" + int_to_string(v.law_line) + ",\"message\":" + pol_report_json_str(v.message) + "}")
+        i = i + 1
+    }
+    out = list_append(out, "]}")
+    return join_str_chunks(out)
 }
 
 // =============================================================================
@@ -14375,7 +16818,7 @@ fun bindgen_type_name(st: Comp, ty: Int) -> String {
     return "Any"
 }
 
-fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, caps_csv: String, caps_mask: Int, sig_status: String, key_id: String) -> String {
+fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, caps_csv: String, caps_mask: Int, sig_status: String, key_id: String, intents_json: String) -> String {
     let out = List<String>()
     out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.4.0-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
     out = list_append(out, escape_qi_str(art_sha))
@@ -14386,11 +16829,13 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
     let cn = string_length(caps_csv)
     let c_pos = 0
     let c_first = true
+    let c_seen = List<String>()
     while c_pos < cn {
         let comma = string_index_of(caps_csv, ",", c_pos)
         let c_end = if comma >= 0 { comma } else { cn }
         let tok_c = if c_end > c_pos { string_slice_chars(caps_csv, c_pos, c_end) } else { "" }
-        if string_length(tok_c) > 0 && tok_c != "none" {
+        if string_length(tok_c) > 0 && tok_c != "none" && list_str_index(c_seen, tok_c) < 0 {
+            c_seen = list_append(c_seen, tok_c)
             if !c_first { out = list_append(out, ",") }
             c_first = false
             out = list_append(out, escape_qi_str(tok_c))
@@ -14537,7 +16982,7 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
         }
         fi = fi + 1
     }
-    out = list_append(out, "]}\n")
+    out = list_append(out, "],\"intents_5d\":" + intents_json + "}\n")
     return join_str_chunks(out)
 }
 
@@ -14602,8 +17047,52 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
             let lx_r = lex_entry(entry_r)
             if !lx_r.ok { return "ERR:lex:" + lx_r.err }
             return analyze_policy_tables_report(lx_r.toks, hdr_l == "report-json")
+        } else if hdr_l == "intent-v4-meta" {
+            let body_v = if nl >= 0 { string_slice_chars(src, nl + 1, string_length(src)) } else { "" }
+            let m_tag_v = "//@@" + "MODULE:__entry__\n"
+            let m_pos_v = find_marker_at_bol(body_v, m_tag_v, 0)
+            let entry_v = if m_pos_v >= 0 { string_slice_chars(body_v, m_pos_v + string_length(m_tag_v), string_length(body_v)) } else { body_v }
+            let lx_v = lex_entry(entry_v)
+            if !lx_v.ok { return "ERR:lex:" + lx_v.err }
+            let q4v = q4_desugar_and_verify(lx_v.toks, false)
+            let cm_u = 0
+            let max_us = 0
+            let first_nm = ""
+            let qi = 0
+            while qi < list_length(q4v.intents) {
+                let im = q4v.intents[qi]
+                if qi == 0 { first_nm = im.name }
+                cm_u = cm_u | im.caps_mask
+                if im.budget_us > max_us { max_us = im.budget_us }
+                qi = qi + 1
+            }
+            let tms = if max_us > 0 { (max_us + 999) / 1000 } else { 0 }
+            return "OK:" + int_to_string(cm_u) + "|" + int_to_string(tms) + "|" + first_nm
         }
         if nl >= 0 { src = string_slice_chars(src, nl + 1, string_length(src)) }
+    }
+    let intents_json = "[]"
+    if emit_manifest {
+        let m_tag_m = "//@@" + "MODULE:__entry__\n"
+        let m_pos_m = find_marker_at_bol(src, m_tag_m, 0)
+        let entry_m = if m_pos_m >= 0 { string_slice_chars(src, m_pos_m + string_length(m_tag_m), string_length(src)) } else { src }
+        let lx_m = lex_entry(entry_m)
+        if lx_m.ok && q4_has_v4_constructs(lx_m.toks) {
+            let q4m = q4_desugar_and_verify(lx_m.toks, false)
+            intents_json = q4_intents_to_json(q4m.intents)
+            if string_length(caps_csv) == 0 && caps_mask == 0 {
+                let qi2 = 0
+                while qi2 < list_length(q4m.intents) {
+                    let im2 = q4m.intents[qi2]
+                    caps_mask = caps_mask | im2.caps_mask
+                    if string_length(im2.caps_csv) > 0 {
+                        if string_length(caps_csv) > 0 { caps_csv = caps_csv + "," }
+                        caps_csv = caps_csv + im2.caps_csv
+                    }
+                    qi2 = qi2 + 1
+                }
+            }
+        }
     }
     let pp = link_and_preprocess(src)
     if !pp.ok { return "ERR:bindgen:" + pp.err }
@@ -14611,7 +17100,7 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     st = prescan_decls(st)
     if !st.ok { return "ERR:bindgen:" + st.err }
     if emit_manifest {
-        return bindgen_emit_manifest_json(st, art_sha, policy_ver, caps_csv, caps_mask, sig_status, key_id)
+        return bindgen_emit_manifest_json(st, art_sha, policy_ver, caps_csv, caps_mask, sig_status, key_id, intents_json)
     }
 
     let sn = list_length(st.st_names)
@@ -15073,6 +17562,9 @@ fun diag_native_hint(msg: String) -> String {
     if string_contains(msg, "情况」必须放在") { return "将该分支移动到「匹配 表达式：... 结束」语句块内部" }
     if string_contains(msg, "默认：」只能放在") { return "将该分支移动到「匹配 表达式：... 结束」语句块内部" }
     if string_contains(msg, "枚举模式「") { return "使用已声明的枚举名与状态名，格式为「枚举名.状态名」" }
+    if string_contains(msg, "QI4901") { return "检查参与比较/运算的量纲单位是否同族，非零字面量需显式标注兼容单位（如 500 万分比、50 微秒）" }
+    if string_contains(msg, "QI4902") { return "五态认知字段仅允许使用 实证/直觉/假说/模糊/未知（Known/Intuition/Hypothesis/Ambiguous/Unknown），且须满足格林无旋/守恒前提" }
+    if string_contains(msg, "QI4903") { return "核对格林块中的无旋/守恒律与各分支顺序，补齐前置拦截分支或修正越界输出字段" }
     return ""
 }
 

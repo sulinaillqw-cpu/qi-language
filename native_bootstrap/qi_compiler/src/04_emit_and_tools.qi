@@ -900,7 +900,7 @@ fun bindgen_type_name(st: Comp, ty: Int) -> String {
     return "Any"
 }
 
-fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, caps_csv: String, caps_mask: Int, sig_status: String, key_id: String) -> String {
+fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, caps_csv: String, caps_mask: Int, sig_status: String, key_id: String, intents_json: String) -> String {
     let out = List<String>()
     out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.4.0-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
     out = list_append(out, escape_qi_str(art_sha))
@@ -911,11 +911,13 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
     let cn = string_length(caps_csv)
     let c_pos = 0
     let c_first = true
+    let c_seen = List<String>()
     while c_pos < cn {
         let comma = string_index_of(caps_csv, ",", c_pos)
         let c_end = if comma >= 0 { comma } else { cn }
         let tok_c = if c_end > c_pos { string_slice_chars(caps_csv, c_pos, c_end) } else { "" }
-        if string_length(tok_c) > 0 && tok_c != "none" {
+        if string_length(tok_c) > 0 && tok_c != "none" && list_str_index(c_seen, tok_c) < 0 {
+            c_seen = list_append(c_seen, tok_c)
             if !c_first { out = list_append(out, ",") }
             c_first = false
             out = list_append(out, escape_qi_str(tok_c))
@@ -1062,7 +1064,7 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
         }
         fi = fi + 1
     }
-    out = list_append(out, "]}\n")
+    out = list_append(out, "],\"intents_5d\":" + intents_json + "}\n")
     return join_str_chunks(out)
 }
 
@@ -1127,8 +1129,52 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
             let lx_r = lex_entry(entry_r)
             if !lx_r.ok { return "ERR:lex:" + lx_r.err }
             return analyze_policy_tables_report(lx_r.toks, hdr_l == "report-json")
+        } else if hdr_l == "intent-v4-meta" {
+            let body_v = if nl >= 0 { string_slice_chars(src, nl + 1, string_length(src)) } else { "" }
+            let m_tag_v = "//@@" + "MODULE:__entry__\n"
+            let m_pos_v = find_marker_at_bol(body_v, m_tag_v, 0)
+            let entry_v = if m_pos_v >= 0 { string_slice_chars(body_v, m_pos_v + string_length(m_tag_v), string_length(body_v)) } else { body_v }
+            let lx_v = lex_entry(entry_v)
+            if !lx_v.ok { return "ERR:lex:" + lx_v.err }
+            let q4v = q4_desugar_and_verify(lx_v.toks, false)
+            let cm_u = 0
+            let max_us = 0
+            let first_nm = ""
+            let qi = 0
+            while qi < list_length(q4v.intents) {
+                let im = q4v.intents[qi]
+                if qi == 0 { first_nm = im.name }
+                cm_u = cm_u | im.caps_mask
+                if im.budget_us > max_us { max_us = im.budget_us }
+                qi = qi + 1
+            }
+            let tms = if max_us > 0 { (max_us + 999) / 1000 } else { 0 }
+            return "OK:" + int_to_string(cm_u) + "|" + int_to_string(tms) + "|" + first_nm
         }
         if nl >= 0 { src = string_slice_chars(src, nl + 1, string_length(src)) }
+    }
+    let intents_json = "[]"
+    if emit_manifest {
+        let m_tag_m = "//@@" + "MODULE:__entry__\n"
+        let m_pos_m = find_marker_at_bol(src, m_tag_m, 0)
+        let entry_m = if m_pos_m >= 0 { string_slice_chars(src, m_pos_m + string_length(m_tag_m), string_length(src)) } else { src }
+        let lx_m = lex_entry(entry_m)
+        if lx_m.ok && q4_has_v4_constructs(lx_m.toks) {
+            let q4m = q4_desugar_and_verify(lx_m.toks, false)
+            intents_json = q4_intents_to_json(q4m.intents)
+            if string_length(caps_csv) == 0 && caps_mask == 0 {
+                let qi2 = 0
+                while qi2 < list_length(q4m.intents) {
+                    let im2 = q4m.intents[qi2]
+                    caps_mask = caps_mask | im2.caps_mask
+                    if string_length(im2.caps_csv) > 0 {
+                        if string_length(caps_csv) > 0 { caps_csv = caps_csv + "," }
+                        caps_csv = caps_csv + im2.caps_csv
+                    }
+                    qi2 = qi2 + 1
+                }
+            }
+        }
     }
     let pp = link_and_preprocess(src)
     if !pp.ok { return "ERR:bindgen:" + pp.err }
@@ -1136,7 +1182,7 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     st = prescan_decls(st)
     if !st.ok { return "ERR:bindgen:" + st.err }
     if emit_manifest {
-        return bindgen_emit_manifest_json(st, art_sha, policy_ver, caps_csv, caps_mask, sig_status, key_id)
+        return bindgen_emit_manifest_json(st, art_sha, policy_ver, caps_csv, caps_mask, sig_status, key_id, intents_json)
     }
 
     let sn = list_length(st.st_names)
@@ -1598,6 +1644,9 @@ fun diag_native_hint(msg: String) -> String {
     if string_contains(msg, "情况」必须放在") { return "将该分支移动到「匹配 表达式：... 结束」语句块内部" }
     if string_contains(msg, "默认：」只能放在") { return "将该分支移动到「匹配 表达式：... 结束」语句块内部" }
     if string_contains(msg, "枚举模式「") { return "使用已声明的枚举名与状态名，格式为「枚举名.状态名」" }
+    if string_contains(msg, "QI4901") { return "检查参与比较/运算的量纲单位是否同族，非零字面量需显式标注兼容单位（如 500 万分比、50 微秒）" }
+    if string_contains(msg, "QI4902") { return "五态认知字段仅允许使用 实证/直觉/假说/模糊/未知（Known/Intuition/Hypothesis/Ambiguous/Unknown），且须满足格林无旋/守恒前提" }
+    if string_contains(msg, "QI4903") { return "核对格林块中的无旋/守恒律与各分支顺序，补齐前置拦截分支或修正越界输出字段" }
     return ""
 }
 

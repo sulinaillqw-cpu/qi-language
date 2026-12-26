@@ -208,6 +208,20 @@ echo "LINUX_JQC1_TAMPER=OK"
 /tmp/qi-native-linux pcc-bench libraries/qi_ext/rel_query_guard/src/lib.qi --fn 裁决关系查询意图 --items 2048 --out-pcc /tmp/qi_lin.jinpcc
 test -s /tmp/qi_lin.jinpcc
 echo "LINUX_JINPCC_BYTES=`$(wc -c < /tmp/qi_lin.jinpcc)"
+/tmp/qi-native-linux run --no-cache examples/intent_5d_crucible_v4.qi
+/tmp/qi-native-linux run --no-cache examples/intent_5d_en_v4.qi
+/tmp/qi-native-linux policy-report examples/intent_5d_rel_query_v4.qi --json --strict | grep -q '"curl_vortices":0'
+/tmp/qi-native-linux replay --source examples/intent_5d_rel_query_v4.qi --dataset libraries/qi_ext/rel_query_guard/golden_rel_query_guard.jsonl --json | grep -q '"passed":30'
+/tmp/qi-native-linux pcc-bench examples/intent_5d_rel_query_v4.qi --fn 裁决关系查询意图 --items 2048 | grep -q 'DLUT1_PCC_OK.*avx512=1 code_bytes=1326'
+/tmp/qi-native-linux cartridge keygen --private /tmp/qi_v40.priv --public /tmp/qi_v40.pub --force >/dev/null
+/tmp/qi-native-linux cartridge pack --format v4 --id lin-v40 --version 1.0.0 --source examples/intent_5d_en_v4.qi --entry QuotaDispatch --sign-key /tmp/qi_v40.priv --out /tmp/qi_v40.qicart --force --json | grep -q '"timeout_ms":3,"cap_mask":33'
+sed 's/若 新颖度 < 1200 万分比/若 新颖度 < 1200 步/' examples/intent_5d_crucible_v4.qi > /tmp/qi_v40_neg1.qi
+(/tmp/qi-native-linux check --json /tmp/qi_v40_neg1.qi || true) | grep -q '"code":"QI4901"'
+sed 's/晋升态: 实证/晋升态: 0/' examples/intent_5d_crucible_v4.qi > /tmp/qi_v40_neg2.qi
+(/tmp/qi-native-linux check --json /tmp/qi_v40_neg2.qi || true) | grep -q '"code":"QI4902"'
+sed 's/granted: remaining - 50 yuan/granted: 200 yuan/' examples/intent_5d_en_v4.qi > /tmp/qi_v40_neg3.qi
+(/tmp/qi-native-linux check --json /tmp/qi_v40_neg3.qi || true) | grep -q '"code":"QI4903"'
+echo "LINUX_V40_PHASE41=OK"
 "@ -replace "`r`n", "`n"
     [IO.File]::WriteAllText($BashFile, $BashTxt, [Text.UTF8Encoding]::new($false))
     $wSh = ConvertTo-WslPath $BashFile
@@ -216,7 +230,7 @@ echo "LINUX_JINPCC_BYTES=`$(wc -c < /tmp/qi_lin.jinpcc)"
     $rc = $LASTEXITCODE
     $out = ($lines | Out-String).Trim()
     Write-Host $out
-    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch 'R3_CONCURRENCY_OK.*vault_hits=1000009.*live_handles=0' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_QICART_V4=OK' -or $out -notmatch 'LINUX_MEDIA_CLI=OK' -or $out -notmatch 'LINUX_V34_TRACK_A=OK' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]') {
+    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch 'R3_CONCURRENCY_OK.*vault_hits=1000009.*live_handles=0' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_QICART_V4=OK' -or $out -notmatch 'LINUX_MEDIA_CLI=OK' -or $out -notmatch 'LINUX_V34_TRACK_A=OK' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]' -or $out -notmatch 'LINUX_V40_PHASE41=OK') {
         throw "WSL2 Linux verification failed (rc=$rc)"
     }
     Write-Host "`nWSL2_LINUX_VERIFY_OK (bare-metal non-WSL Linux & ARM64 Linux remain unverified)"
