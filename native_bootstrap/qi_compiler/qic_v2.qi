@@ -4409,13 +4409,22 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
         merged = list_append(merged, mk_tok(99, "", 0, 1))
     }
 
-    // Pass 0 (Qi v4.0): 5D Intent, Open Units, Native Epistemic (`五态`), Phase, & Static Green Curl Prover!
+    // Pass 0 (Qi v4.0 Phase 4.1): 5D Intent, Open Units, Native Epistemic (`五态`), Phase, & Static Green Curl Prover!
     if q4_has_v4_constructs(merged) {
         let q4p = desugar_qi_v4_pass(merged)
         if !q4p.ok {
             return q4p
         }
         merged = q4p.toks
+    }
+
+    // Pass 0.5 (Qi v4.0 Phase 4.2): 4D Bounded Flow Pipes, Declarative Streaming Cursor (`游标`), & 4D Parallel Collapse (`平行试探`)!
+    if q42_has_flow_constructs(merged) {
+        let q42p = desugar_qi_v42_flow(merged)
+        if !q42p.ok {
+            return q42p
+        }
+        merged = q42p.toks
     }
 
     // Fast 1-pass feature scan so we skip unnecessary token-stream copies!
@@ -6791,7 +6800,7 @@ fun lex_entry(src: String) -> LexOut {
         } else { break }
     }
     if i < n && string_char_at(src,i) >= 128 {
-        if zh_at(src,i,"策略表") || zh_at(src,i,"异步") || zh_at(src,i,"意图") || zh_at(src,i,"量纲") || zh_at(src,i,"相位") {
+        if zh_at(src,i,"策略表") || zh_at(src,i,"异步") || zh_at(src,i,"意图") || zh_at(src,i,"量纲") || zh_at(src,i,"相位") || zh_at(src,i,"游标") {
             return lex_source(src)
         }
         if zh_at(src,i,"枚举") || zh_at(src,i,"匹配") {
@@ -9242,6 +9251,1760 @@ fun q4_green_curl_json(q4: Q4PassOut) -> String {
     }
     out = list_append(out, "]}")
     return join_str_chunks(out)
+}
+
+// =============================================================================
+// 02e_flow_4d_cursor_collapse.qi — Qi v4.0 Phase 4.2:
+//   4D Bounded Flow Pipes (`| 筛 | 映 | 归约` / `| filter | map | fold`),
+//   O(1) Declarative Streaming Cursor (`游标` / `cursor`, mandatory `上限 N 步`),
+//   and 4D Parallel Branch Collapse (`平行试探 ... 坍缩` / `explore ... collapse_by`)
+// =============================================================================
+// Strictly written in Qi-SelfCore (0% Rust, 0% Python, C2 == C3 self-hostable).
+// Enforces `QI4904` (4D Unbounded Flow / Collapse Safety Vortex) at compile time!
+
+struct Q42Param {
+    name: String
+    ty_toks: List<Tok>
+}
+
+struct Q42StateField {
+    name: String
+    ty_toks: List<Tok>
+    init_toks: List<Tok>
+}
+
+struct Q42PipeStage {
+    kind: Int      // 1=filter, 2=map, 3=fold, 4=take, 5=count, 6=any, 7=all
+    ln: Int
+    var1: String
+    var2: String
+    init_toks: List<Tok>
+    body_toks: List<Tok>
+}
+
+struct Q42PipeParse {
+    ok: Bool
+    err: String
+    end_pos: Int
+    stages: List<Q42PipeStage>
+}
+
+struct Q42Branch {
+    name: String
+    ln: Int
+    expr_toks: List<Tok>
+}
+
+struct Q42ScanRes {
+    ok: Bool
+    err: String
+    next_pos: Int
+    toks: List<Tok>
+}
+
+// =============================================================================
+// 1. BILINGUAL KEYWORD RECOGNIZERS & FAST 1-PASS DETECTOR
+// =============================================================================
+
+fun q42_is_cursor_kw(s: String) -> Bool {
+    return s == "游标" || s == "cursor"
+}
+
+fun q42_is_state_kw(s: String) -> Bool {
+    return s == "状态" || s == "state"
+}
+
+fun q42_is_verdict_kw(s: String) -> Bool {
+    return s == "裁决" || s == "verdict"
+}
+
+fun q42_is_stop_when_kw(s: String) -> Bool {
+    return s == "停止条件" || s == "stop_when"
+}
+
+fun q42_is_init_verdict_kw(s: String) -> Bool {
+    return s == "初始裁决" || s == "init_verdict"
+}
+
+fun q42_is_max_steps_kw(s: String) -> Bool {
+    return s == "上限" || s == "max_steps"
+}
+
+fun q42_is_step_kw(s: String) -> Bool {
+    return s == "步进" || s == "step"
+}
+
+fun q42_is_explore_kw(s: String) -> Bool {
+    return s == "平行试探" || s == "explore"
+}
+
+fun q42_is_branch_kw(s: String) -> Bool {
+    return s == "路径" || s == "branch"
+}
+
+fun q42_is_where_kw(s: String) -> Bool {
+    return s == "仅取" || s == "where"
+}
+
+fun q42_is_collapse_by_kw(s: String) -> Bool {
+    return s == "按" || s == "collapse_by"
+}
+
+fun q42_is_min_kw(s: String) -> Bool {
+    return s == "最小" || s == "min"
+}
+
+fun q42_is_max_kw(s: String) -> Bool {
+    return s == "最大" || s == "max"
+}
+
+fun q42_is_collapse_tail_kw(s: String) -> Bool {
+    return s == "坍缩"
+}
+
+fun q42_is_fallback_kw(s: String) -> Bool {
+    return s == "兜底" || s == "fallback"
+}
+
+fun q42_pipe_stage_kind(s: String) -> Int {
+    if s == "筛" || s == "filter" { return 1 }
+    if s == "映" || s == "map" { return 2 }
+    if s == "归约" || s == "fold" { return 3 }
+    if s == "取前" || s == "take" { return 4 }
+    if s == "计数" || s == "count" { return 5 }
+    if s == "任一" || s == "any" { return 6 }
+    if s == "全部" || s == "all" { return 7 }
+    return 0
+}
+
+fun q42_is_pipe_at(toks: List<Tok>, pos: Int, lim: Int) -> Bool {
+    if pos + 1 >= lim || toks[pos].k != 43 || toks[pos + 1].k != 1 { return false }
+    let sk = q42_pipe_stage_kind(toks[pos + 1].s)
+    if sk == 0 { return false }
+    if sk == 5 { return true }
+    return pos + 2 < lim && toks[pos + 2].k == 20
+}
+
+fun q42_has_flow_constructs(toks: List<Tok>) -> Bool {
+    let n = list_length(toks)
+    let i = 0
+    let bd = 0
+    while i < n {
+        let tk = toks[i].k
+        if tk == 22 { bd = bd + 1 }
+        else if tk == 23 && bd > 0 { bd = bd - 1 }
+        else if tk == 1 {
+            let s = toks[i].s
+            if bd == 0 && q42_is_cursor_kw(s) && i + 1 < n && toks[i + 1].k == 1 {
+                return true
+            }
+            if q42_is_explore_kw(s) && i + 1 < n && toks[i + 1].k == 22 {
+                return true
+            }
+        } else if tk == 43 && q42_is_pipe_at(toks, i, n) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Helper: alpha-rename identifier `old_nm` -> `new_nm` (skipping `.field` and `label:` positions)
+fun q42_rename_ident(toks: List<Tok>, old_nm: String, new_nm: String) -> List<Tok> {
+    let n = list_length(toks)
+    let out = List<Tok>()
+    let i = 0
+    while i < n {
+        let t = toks[i]
+        if t.k == 1 && t.s == old_nm {
+            let pk = if i > 0 { toks[i - 1].k } else { 0 }
+            let nk = if i + 1 < n { toks[i + 1].k } else { 0 }
+            let is_fld_acc = pk == 28
+            let is_lbl = nk == 27 && (pk == 20 || pk == 26)
+            if !is_fld_acc && !is_lbl {
+                out = list_append(out, mk_tok(1, new_nm, 0, t.ln))
+            } else {
+                out = list_append(out, t)
+            }
+        } else {
+            out = list_append(out, t)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Helper: rewrite bare names in `names` -> `prefix.<name>` (skipping `.field` and `label:`)
+fun q42_prefix_idents(toks: List<Tok>, names: List<String>, pfx: String) -> List<Tok> {
+    let n = list_length(toks)
+    let out = List<Tok>()
+    let i = 0
+    while i < n {
+        let t = toks[i]
+        if t.k == 1 && list_str_index(names, t.s) >= 0 {
+            let pk = if i > 0 { toks[i - 1].k } else { 0 }
+            let nk = if i + 1 < n { toks[i + 1].k } else { 0 }
+            let is_fld_acc = pk == 28
+            let is_lbl = nk == 27 && (pk == 20 || pk == 26)
+            if !is_fld_acc && !is_lbl {
+                out = list_append(out, mk_tok(1, pfx, 0, t.ln))
+                out = list_append(out, mk_tok(28, ".", 0, t.ln))
+                out = list_append(out, mk_tok(1, t.s, 0, t.ln))
+            } else {
+                out = list_append(out, t)
+            }
+        } else {
+            out = list_append(out, t)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Helper: parse a type expression (e.g. `Int`, `List<String>`, `Map<String, Int>`)
+fun q42_parse_type_end(toks: List<Tok>, pos_in: Int, lim: Int) -> Int {
+    if pos_in >= lim { return pos_in }
+    let p = pos_in + 1
+    if p < lim && toks[p].k == 33 {
+        let ad = 1
+        p = p + 1
+        while p < lim && ad > 0 {
+            if toks[p].k == 33 { ad = ad + 1 }
+            else if toks[p].k == 35 { ad = ad - 1 }
+            p = p + 1
+        }
+    }
+    return p
+}
+
+fun q42_is_string_type(ty_toks: List<Tok>) -> Bool {
+    return list_length(ty_toks) == 1 && ty_toks[0].k == 1 && (ty_toks[0].s == "String" || ty_toks[0].s == "文本")
+}
+
+fun q42_starts_cursor_clause(toks: List<Tok>, pos: Int, cend: Int) -> Bool {
+    if pos >= cend || toks[pos].k != 1 { return false }
+    let s = toks[pos].s
+    if q42_is_stop_when_kw(s) || q42_is_init_verdict_kw(s) { return true }
+    if q42_is_state_kw(s) && pos + 1 < cend && toks[pos + 1].k == 22 { return true }
+    if q42_is_step_kw(s) && pos + 1 < cend && toks[pos + 1].k == 20 { return true }
+    if q42_is_max_steps_kw(s) && pos + 1 < cend && (toks[pos + 1].k == 2 || toks[pos + 1].k == 38) { return true }
+    if q42_is_verdict_kw(s) && pos + 2 < cend && toks[pos + 1].k != 28 {
+        let te = q42_parse_type_end(toks, pos + 1, cend)
+        if te < cend && toks[te].k == 30 { return true }
+    }
+    return false
+}
+
+// =============================================================================
+// 2. O(1) DECLARATIVE STREAMING `游标` / `cursor` LOWERING
+// =============================================================================
+
+fun q42_emit_cursor_ctor_args(dst_in: List<Tok>, params: List<Q42Param>, fields: List<Q42StateField>, stopped_toks: List<Tok>, verdict_toks: List<Tok>, steps_toks: List<Tok>, use_cur_pfx: Bool, cur_nm: String, ln: Int) -> List<Tok> {
+    let out = dst_in
+    let first = true
+    let pi = 0
+    while pi < list_length(params) {
+        if !first { out = list_append(out, mk_tok(26, ",", 0, ln)) }
+        first = false
+        out = list_append(out, mk_tok(1, params[pi].name, 0, ln))
+        out = list_append(out, mk_tok(27, ":", 0, ln))
+        if use_cur_pfx {
+            out = list_append(out, mk_tok(1, cur_nm, 0, ln))
+            out = list_append(out, mk_tok(28, ".", 0, ln))
+        }
+        out = list_append(out, mk_tok(1, params[pi].name, 0, ln))
+        pi = pi + 1
+    }
+    let fi = 0
+    while fi < list_length(fields) {
+        if !first { out = list_append(out, mk_tok(26, ",", 0, ln)) }
+        first = false
+        out = list_append(out, mk_tok(1, fields[fi].name, 0, ln))
+        out = list_append(out, mk_tok(27, ":", 0, ln))
+        if use_cur_pfx {
+            out = list_append(out, mk_tok(1, cur_nm, 0, ln))
+            out = list_append(out, mk_tok(28, ".", 0, ln))
+        }
+        out = list_append(out, mk_tok(1, fields[fi].name, 0, ln))
+        fi = fi + 1
+    }
+    if !first { out = list_append(out, mk_tok(26, ",", 0, ln)) }
+    out = list_append(out, mk_tok(1, "__qi_stopped", 0, ln))
+    out = list_append(out, mk_tok(27, ":", 0, ln))
+    out = append_toks(out, stopped_toks)
+    out = list_append(out, mk_tok(26, ",", 0, ln))
+    out = list_append(out, mk_tok(1, "__qi_last_verdict", 0, ln))
+    out = list_append(out, mk_tok(27, ":", 0, ln))
+    out = append_toks(out, verdict_toks)
+    out = list_append(out, mk_tok(26, ",", 0, ln))
+    out = list_append(out, mk_tok(1, "__qi_steps", 0, ln))
+    out = list_append(out, mk_tok(27, ":", 0, ln))
+    out = append_toks(out, steps_toks)
+    return out
+}
+
+fun q42_lower_cursor(toks: List<Tok>, start_i: Int, is_pub: Bool) -> Q42ScanRes {
+    let n = list_length(toks)
+    let cln = toks[start_i].ln
+    let kw_pos = if is_pub { start_i + 1 } else { start_i }
+    let is_zh = toks[kw_pos].s == "游标"
+    let cname = toks[kw_pos + 1].s
+    let p = kw_pos + 2
+
+    // Parse optional constructor params `(p1: T1, ...)`
+    let params = List<Q42Param>()
+    if p < n && toks[p].k == 20 {
+        let pend = find_matching_tok(toks, p, 20, 21)
+        if pend < 0 {
+            return Q42ScanRes(ok: false, err: "QI4904: unterminated parameter list on cursor '" + cname + "' at line " + int_to_string(cln), next_pos: p, toks: List<Tok>())
+        }
+        let pp = p + 1
+        while pp < pend {
+            if toks[pp].k == 26 { pp = pp + 1; continue }
+            if toks[pp].k == 1 && pp + 2 < pend && toks[pp + 1].k == 27 {
+                let pnm = toks[pp].s
+                let te = q42_parse_type_end(toks, pp + 2, pend)
+                params = list_append(params, Q42Param(name: pnm, ty_toks: q4_slice_toks(toks, pp + 2, te)))
+                pp = te
+            } else {
+                pp = pp + 1
+            }
+        }
+        p = pend + 1
+    }
+
+    // Find matching `结束` / `end` at brace depth 0
+    let cend = p
+    let bd = 0
+    while cend < n {
+        if toks[cend].k == 22 { bd = bd + 1 }
+        else if toks[cend].k == 23 && bd > 0 { bd = bd - 1 }
+        else if bd == 0 && q4_is_end_tok(toks[cend]) { break }
+        else if toks[cend].k == 99 { break }
+        cend = cend + 1
+    }
+    if cend >= n || !q4_is_end_tok(toks[cend]) {
+        return Q42ScanRes(ok: false, err: "QI4904: unterminated cursor '" + cname + "' at line " + int_to_string(cln) + " (游标块缺少「结束」/ 'end')", next_pos: p, toks: List<Tok>())
+    }
+
+    let sfields = List<Q42StateField>()
+    let has_verdict = false
+    let verdict_ty = List<Tok>()
+    let verdict_expr = List<Tok>()
+    let has_stop = false
+    let stop_expr = List<Tok>()
+    let has_init_v = false
+    let init_v_expr = List<Tok>()
+    let max_steps = 0
+    let has_step = false
+    let step_item_name = ""
+    let step_item_ty = List<Tok>()
+    let step_body = List<Tok>()
+
+    while p < cend {
+        let ct = toks[p]
+        // 1. `状态 { field: Type = init ... }`
+        if ct.k == 1 && q42_is_state_kw(ct.s) && p + 1 < cend && toks[p + 1].k == 22 {
+            let sb_end = find_matching_tok(toks, p + 1, 22, 23)
+            if sb_end < 0 || sb_end > cend {
+                return Q42ScanRes(ok: false, err: "QI4904: unterminated state/状态 block in cursor '" + cname + "'", next_pos: cend + 1, toks: List<Tok>())
+            }
+            let fp = p + 2
+            while fp < sb_end {
+                if toks[fp].k == 26 || toks[fp].k == 58 { fp = fp + 1; continue }
+                if toks[fp].k == 1 && fp + 2 < sb_end && toks[fp + 1].k == 27 {
+                    let fnm = toks[fp].s
+                    let fln = toks[fp].ln
+                    let te = q42_parse_type_end(toks, fp + 2, sb_end)
+                    let fty = q4_slice_toks(toks, fp + 2, te)
+                    if te >= sb_end || toks[te].k != 30 {
+                        return Q42ScanRes(ok: false, err: "QI4904: cursor state field '" + fnm + "' requires '= <init>' at line " + int_to_string(fln), next_pos: cend + 1, toks: List<Tok>())
+                    }
+                    let is_s = te + 1
+                    let is_e = is_s
+                    let ed = 0
+                    while is_e < sb_end {
+                        if toks[is_e].k == 20 || toks[is_e].k == 22 || toks[is_e].k == 24 { ed = ed + 1 }
+                        else if toks[is_e].k == 21 || toks[is_e].k == 23 || toks[is_e].k == 25 { ed = ed - 1 }
+                        else if ed == 0 && (toks[is_e].k == 58 || toks[is_e].k == 26 || (toks[is_e].k == 1 && is_e + 1 < sb_end && toks[is_e + 1].k == 27 && toks[is_e].ln != toks[is_s].ln)) {
+                            break
+                        }
+                        is_e = is_e + 1
+                    }
+                    while is_e > is_s && toks[is_e - 1].k == 26 { is_e = is_e - 1 }
+                    sfields = list_append(sfields, Q42StateField(name: fnm, ty_toks: fty, init_toks: q4_slice_toks(toks, is_s, is_e)))
+                    fp = is_e
+                } else {
+                    fp = fp + 1
+                }
+            }
+            p = sb_end + 1
+            continue
+        }
+        // 2. `裁决 OutType = expr`
+        if ct.k == 1 && q42_is_verdict_kw(ct.s) && p + 2 < cend {
+            let te2 = q42_parse_type_end(toks, p + 1, cend)
+            if te2 < cend && toks[te2].k == 30 {
+                has_verdict = true
+                verdict_ty = q4_slice_toks(toks, p + 1, te2)
+                let vs = te2 + 1
+                let ve = vs
+                let vd = 0
+                while ve < cend {
+                    if toks[ve].k == 20 || toks[ve].k == 22 || toks[ve].k == 24 { vd = vd + 1 }
+                    else if toks[ve].k == 21 || toks[ve].k == 23 || toks[ve].k == 25 { vd = vd - 1 }
+                    else if vd == 0 && q42_starts_cursor_clause(toks, ve, cend) {
+                        break
+                    }
+                    ve = ve + 1
+                }
+                verdict_expr = q4_slice_toks(toks, vs, ve)
+                p = ve
+                continue
+            }
+        }
+        // 3. `停止条件 expr`
+        if ct.k == 1 && q42_is_stop_when_kw(ct.s) {
+            has_stop = true
+            let ss = p + 1
+            let se = ss
+            let sd = 0
+            while se < cend {
+                if toks[se].k == 20 || toks[se].k == 22 || toks[se].k == 24 { sd = sd + 1 }
+                else if toks[se].k == 21 || toks[se].k == 23 || toks[se].k == 25 { sd = sd - 1 }
+                else if sd == 0 && se > ss && q42_starts_cursor_clause(toks, se, cend) {
+                    break
+                }
+                se = se + 1
+            }
+            stop_expr = q4_slice_toks(toks, ss, se)
+            p = se
+            continue
+        }
+        // 4. `初始裁决 expr`
+        if ct.k == 1 && q42_is_init_verdict_kw(ct.s) {
+            has_init_v = true
+            let ivs = p + 1
+            let ive = ivs
+            let ivd = 0
+            while ive < cend {
+                if toks[ive].k == 20 || toks[ive].k == 22 || toks[ive].k == 24 { ivd = ivd + 1 }
+                else if toks[ive].k == 21 || toks[ive].k == 23 || toks[ive].k == 25 { ivd = ivd - 1 }
+                else if ivd == 0 && ive > ivs && q42_starts_cursor_clause(toks, ive, cend) {
+                    break
+                }
+                ive = ive + 1
+            }
+            init_v_expr = q4_slice_toks(toks, ivs, ive)
+            p = ive
+            continue
+        }
+        // 5. `上限 N [步]` / `max_steps N`
+        if ct.k == 1 && q42_is_max_steps_kw(ct.s) {
+            let mln = ct.ln
+            if p + 1 < cend && toks[p + 1].k == 2 {
+                max_steps = toks[p + 1].v
+                p = p + 2
+                if p < cend && toks[p].k == 1 && toks[p].ln == mln && (toks[p].s == "步" || toks[p].s == "step" || toks[p].s == "steps") {
+                    p = p + 1
+                }
+                continue
+            } else if p + 2 < cend && toks[p + 1].k == 38 && toks[p + 2].k == 2 {
+                max_steps = 0 - toks[p + 2].v
+                p = p + 3
+                continue
+            }
+        }
+        // 6. `步进(item: Type) { body }`
+        if ct.k == 1 && q42_is_step_kw(ct.s) && p + 1 < cend && toks[p + 1].k == 20 {
+            let sp_end = find_matching_tok(toks, p + 1, 20, 21)
+            if sp_end > p + 3 && sp_end + 1 < cend && toks[sp_end + 1].k == 22 {
+                let sb2_end = find_matching_tok(toks, sp_end + 1, 22, 23)
+                if sb2_end > sp_end + 1 && sb2_end <= cend {
+                    has_step = true
+                    step_item_name = toks[p + 2].s
+                    step_item_ty = q4_slice_toks(toks, p + 4, sp_end)
+                    step_body = q4_slice_toks(toks, sp_end + 2, sb2_end)
+                    p = sb2_end + 1
+                    continue
+                }
+            }
+        }
+        p = p + 1
+    }
+
+    // Static 4D boundedness & completeness enforcement (QI4904)!
+    if max_steps <= 0 {
+        return Q42ScanRes(ok: false, err: "QI4904: 4D unbounded flow vortex in cursor '" + cname + "' at line " + int_to_string(cln) + ": must declare positive '上限 N 步' / 'max_steps N' (4D 无界流演旋涡：流式游标必须声明正整数步数上限)", next_pos: cend + 1, toks: List<Tok>())
+    }
+    if !has_verdict || !has_step || list_length(sfields) == 0 {
+        return Q42ScanRes(ok: false, err: "QI4904: cursor '" + cname + "' at line " + int_to_string(cln) + " requires state/状态, verdict/裁决, and step/步进 blocks", next_pos: cend + 1, toks: List<Tok>())
+    }
+
+    // Collect all state + param names for rewriting `verdict` expression
+    let all_names = List<String>()
+    let pi = 0
+    while pi < list_length(params) { all_names = list_append(all_names, params[pi].name); pi = pi + 1 }
+    let fi = 0
+    while fi < list_length(sfields) { all_names = list_append(all_names, sfields[fi].name); fi = fi + 1 }
+
+    // Canonical names for generated types & functions
+    let st_struct = cname + (if is_zh { "状态" } else { "State" })
+    let step_struct = cname + (if is_zh { "步进" } else { "Step" })
+    let step_f_cur = if is_zh { "游标" } else { "cursor" }
+    let step_f_ver = if is_zh { "裁决" } else { "verdict" }
+    let fn_new = cname + (if is_zh { "_新建" } else { "_new" })
+    let fn_ver = cname + (if is_zh { "_裁决" } else { "_verdict" })
+    let fn_stp = cname + (if is_zh { "_已停止" } else { "_is_stopped" })
+    let fn_raw = cname + (if is_zh { "_步进原态" } else { "_raw_step" })
+    let fn_adv = cname + (if is_zh { "_推进" } else { "_step" })
+    let fn_scan_l = cname + (if is_zh { "_扫行" } else { "_scan_lines" })
+    let fn_scan_all = cname + (if is_zh { "_全扫行" } else { "_scan_all_lines" })
+    let fn_scan_lst = cname + (if is_zh { "_扫列表" } else { "_scan_list" })
+
+    let out = List<Tok>()
+
+    // 1. `pub struct <Name>状态 { params..., state_fields..., __qi_stopped: Bool, __qi_last_verdict: VerdictTy, __qi_steps: Int }`
+    out = list_append(out, mk_tok(14, "pub", 0, cln))
+    out = list_append(out, mk_tok(5, "struct", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    pi = 0
+    while pi < list_length(params) {
+        out = list_append(out, mk_tok(1, params[pi].name, 0, cln))
+        out = list_append(out, mk_tok(27, ":", 0, cln))
+        out = append_toks(out, params[pi].ty_toks)
+        pi = pi + 1
+    }
+    fi = 0
+    while fi < list_length(sfields) {
+        out = list_append(out, mk_tok(1, sfields[fi].name, 0, cln))
+        out = list_append(out, mk_tok(27, ":", 0, cln))
+        out = append_toks(out, sfields[fi].ty_toks)
+        fi = fi + 1
+    }
+    out = list_append(out, mk_tok(1, "__qi_stopped", 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, "Bool", 0, cln))
+    out = list_append(out, mk_tok(1, "__qi_last_verdict", 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = append_toks(out, verdict_ty)
+    out = list_append(out, mk_tok(1, "__qi_steps", 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, "Int", 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+
+    // 2. `pub struct <Name>步进 { 游标/cursor: <Name>状态, 裁决/verdict: VerdictTy }`
+    out = list_append(out, mk_tok(14, "pub", 0, cln))
+    out = list_append(out, mk_tok(5, "struct", 0, cln))
+    out = list_append(out, mk_tok(1, step_struct, 0, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    out = list_append(out, mk_tok(1, step_f_cur, 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(1, step_f_ver, 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = append_toks(out, verdict_ty)
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+
+    // 3. `pub fun <Name>_裁决(__cur: <Name>状态) -> VerdictTy`
+    out = list_append(out, mk_tok(14, "pub", 0, cln))
+    out = list_append(out, mk_tok(4, "fun", 0, cln))
+    out = list_append(out, mk_tok(1, fn_ver, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(29, "->", 0, cln))
+    out = append_toks(out, verdict_ty)
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = append_toks(out, q42_prefix_idents(verdict_expr, all_names, "__cur"))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+
+    // 3b. `pub fun <Name>_已停止(__cur: <Name>状态) -> Bool`
+    out = list_append(out, mk_tok(14, "pub", 0, cln))
+    out = list_append(out, mk_tok(4, "fun", 0, cln))
+    out = list_append(out, mk_tok(1, fn_stp, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(29, "->", 0, cln))
+    out = list_append(out, mk_tok(1, "Bool", 0, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(28, ".", 0, cln))
+    out = list_append(out, mk_tok(1, "__qi_stopped", 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+
+    // 4. `pub fun <Name>_新建(params...) -> <Name>状态`
+    out = list_append(out, mk_tok(14, "pub", 0, cln))
+    out = list_append(out, mk_tok(4, "fun", 0, cln))
+    out = list_append(out, mk_tok(1, fn_new, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    pi = 0
+    while pi < list_length(params) {
+        if pi > 0 { out = list_append(out, mk_tok(26, ",", 0, cln)) }
+        out = list_append(out, mk_tok(1, params[pi].name, 0, cln))
+        out = list_append(out, mk_tok(27, ":", 0, cln))
+        out = append_toks(out, params[pi].ty_toks)
+        pi = pi + 1
+    }
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(29, "->", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    // Initialize state locals so `verdict` expression can be used as fallback init_verdict if omitted!
+    fi = 0
+    while fi < list_length(sfields) {
+        out = list_append(out, mk_tok(6, "let", 0, cln))
+        out = list_append(out, mk_tok(1, sfields[fi].name, 0, cln))
+        out = list_append(out, mk_tok(27, ":", 0, cln))
+        out = append_toks(out, sfields[fi].ty_toks)
+        out = list_append(out, mk_tok(30, "=", 0, cln))
+        out = append_toks(out, sfields[fi].init_toks)
+        fi = fi + 1
+    }
+    let iv_toks = if has_init_v { init_v_expr } else { verdict_expr }
+    let t_false = List<Tok>()
+    t_false = list_append(t_false, mk_tok(12, "false", 0, cln))
+    let t_zero = List<Tok>()
+    t_zero = list_append(t_zero, mk_tok(2, "", 0, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = q42_emit_cursor_ctor_args(out, params, sfields, t_false, iv_toks, t_zero, false, "", cln)
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+
+    // 5. `pub fun <Name>_步进原态(__cur: <Name>状态, item: ItemTy) -> <Name>状态`
+    out = list_append(out, mk_tok(14, "pub", 0, cln))
+    out = list_append(out, mk_tok(4, "fun", 0, cln))
+    out = list_append(out, mk_tok(1, fn_raw, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(26, ",", 0, cln))
+    out = list_append(out, mk_tok(1, step_item_name, 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = append_toks(out, step_item_ty)
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(29, "->", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    // Enforce hard 4D step cap `max_steps`
+    out = list_append(out, mk_tok(7, "if", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(28, ".", 0, cln))
+    out = list_append(out, mk_tok(1, "__qi_steps", 0, cln))
+    out = list_append(out, mk_tok(36, ">=", 0, cln))
+    out = list_append(out, mk_tok(2, "", max_steps, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+    // Unpack params & state fields into mutable locals
+    pi = 0
+    while pi < list_length(params) {
+        out = list_append(out, mk_tok(6, "let", 0, cln))
+        out = list_append(out, mk_tok(1, params[pi].name, 0, cln))
+        out = list_append(out, mk_tok(30, "=", 0, cln))
+        out = list_append(out, mk_tok(1, "__cur", 0, cln))
+        out = list_append(out, mk_tok(28, ".", 0, cln))
+        out = list_append(out, mk_tok(1, params[pi].name, 0, cln))
+        pi = pi + 1
+    }
+    fi = 0
+    while fi < list_length(sfields) {
+        out = list_append(out, mk_tok(6, "let", 0, cln))
+        out = list_append(out, mk_tok(1, sfields[fi].name, 0, cln))
+        out = list_append(out, mk_tok(30, "=", 0, cln))
+        out = list_append(out, mk_tok(1, "__cur", 0, cln))
+        out = list_append(out, mk_tok(28, ".", 0, cln))
+        out = list_append(out, mk_tok(1, sfields[fi].name, 0, cln))
+        fi = fi + 1
+    }
+    // Emit user step body directly (all mutations hit the unpacked locals!)
+    out = append_toks(out, step_body)
+    // Auto-repack ALL fields safely (zero forgotten-field copy bugs!)
+    let t_cur_stop = List<Tok>()
+    t_cur_stop = list_append(t_cur_stop, mk_tok(1, "__cur", 0, cln))
+    t_cur_stop = list_append(t_cur_stop, mk_tok(28, ".", 0, cln))
+    t_cur_stop = list_append(t_cur_stop, mk_tok(1, "__qi_stopped", 0, cln))
+    let t_cur_lv = List<Tok>()
+    t_cur_lv = list_append(t_cur_lv, mk_tok(1, "__cur", 0, cln))
+    t_cur_lv = list_append(t_cur_lv, mk_tok(28, ".", 0, cln))
+    t_cur_lv = list_append(t_cur_lv, mk_tok(1, "__qi_last_verdict", 0, cln))
+    let t_cur_st1 = List<Tok>()
+    t_cur_st1 = list_append(t_cur_st1, mk_tok(1, "__cur", 0, cln))
+    t_cur_st1 = list_append(t_cur_st1, mk_tok(28, ".", 0, cln))
+    t_cur_st1 = list_append(t_cur_st1, mk_tok(1, "__qi_steps", 0, cln))
+    t_cur_st1 = list_append(t_cur_st1, mk_tok(37, "+", 0, cln))
+    t_cur_st1 = list_append(t_cur_st1, mk_tok(2, "", 1, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = q42_emit_cursor_ctor_args(out, params, sfields, t_cur_stop, t_cur_lv, t_cur_st1, false, "", cln)
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+
+    // 6. `pub fun <Name>_推进(__cur: <Name>状态, item: ItemTy) -> <Name>步进` (auto stop-lock!)
+    out = list_append(out, mk_tok(14, "pub", 0, cln))
+    out = list_append(out, mk_tok(4, "fun", 0, cln))
+    out = list_append(out, mk_tok(1, fn_adv, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(26, ",", 0, cln))
+    out = list_append(out, mk_tok(1, step_item_name, 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = append_toks(out, step_item_ty)
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(29, "->", 0, cln))
+    out = list_append(out, mk_tok(1, step_struct, 0, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    // Latch guard: once stopped, never mutate state or overwrite verdict!
+    out = list_append(out, mk_tok(7, "if", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(28, ".", 0, cln))
+    out = list_append(out, mk_tok(1, "__qi_stopped", 0, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = list_append(out, mk_tok(1, step_struct, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, step_f_cur, 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(26, ",", 0, cln))
+    out = list_append(out, mk_tok(1, step_f_ver, 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(28, ".", 0, cln))
+    out = list_append(out, mk_tok(1, "__qi_last_verdict", 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+    // Advance raw state & evaluate verdict
+    out = list_append(out, mk_tok(6, "let", 0, cln))
+    out = list_append(out, mk_tok(1, "__nxt", 0, cln))
+    out = list_append(out, mk_tok(30, "=", 0, cln))
+    out = list_append(out, mk_tok(1, fn_raw, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(26, ",", 0, cln))
+    out = list_append(out, mk_tok(1, step_item_name, 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(6, "let", 0, cln))
+    out = list_append(out, mk_tok(1, "__v", 0, cln))
+    out = list_append(out, mk_tok(30, "=", 0, cln))
+    out = list_append(out, mk_tok(1, fn_ver, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__nxt", 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    // Evaluate `stop_when` (or `max_steps` hit) -> auto-latch `__qi_stopped = true`!
+    let sc_toks = List<Tok>()
+    if has_stop {
+        let sc1 = q42_rename_ident(stop_expr, "裁决", "__v")
+        sc_toks = q42_rename_ident(sc1, "verdict", "__v")
+        sc_toks = q42_prefix_idents(sc_toks, all_names, "__nxt")
+    }
+    out = list_append(out, mk_tok(7, "if", 0, cln))
+    if has_stop {
+        out = list_append(out, mk_tok(20, "(", 0, cln))
+        out = append_toks(out, sc_toks)
+        out = list_append(out, mk_tok(21, ")", 0, cln))
+        out = list_append(out, mk_tok(48, "||", 0, cln))
+    }
+    out = list_append(out, mk_tok(1, "__nxt", 0, cln))
+    out = list_append(out, mk_tok(28, ".", 0, cln))
+    out = list_append(out, mk_tok(1, "__qi_steps", 0, cln))
+    out = list_append(out, mk_tok(36, ">=", 0, cln))
+    out = list_append(out, mk_tok(2, "", max_steps, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    let t_true = List<Tok>()
+    t_true = list_append(t_true, mk_tok(11, "true", 0, cln))
+    let t_v = List<Tok>()
+    t_v = list_append(t_v, mk_tok(1, "__v", 0, cln))
+    let t_nxt_st = List<Tok>()
+    t_nxt_st = list_append(t_nxt_st, mk_tok(1, "__nxt", 0, cln))
+    t_nxt_st = list_append(t_nxt_st, mk_tok(28, ".", 0, cln))
+    t_nxt_st = list_append(t_nxt_st, mk_tok(1, "__qi_steps", 0, cln))
+    out = list_append(out, mk_tok(6, "let", 0, cln))
+    out = list_append(out, mk_tok(1, "__lck", 0, cln))
+    out = list_append(out, mk_tok(30, "=", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = q42_emit_cursor_ctor_args(out, params, sfields, t_true, t_v, t_nxt_st, true, "__nxt", cln)
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = list_append(out, mk_tok(1, step_struct, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, step_f_cur, 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, "__lck", 0, cln))
+    out = list_append(out, mk_tok(26, ",", 0, cln))
+    out = list_append(out, mk_tok(1, step_f_ver, 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, "__v", 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = list_append(out, mk_tok(1, step_struct, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, step_f_cur, 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, "__nxt", 0, cln))
+    out = list_append(out, mk_tok(26, ",", 0, cln))
+    out = list_append(out, mk_tok(1, step_f_ver, 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, "__v", 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+
+    // 7. Auto-generated bounded line runners when `step` consumes `String`/`文本`!
+    if q42_is_string_type(step_item_ty) {
+        // 7a. Early-stop line scanner: `<Name>_扫行(__txt: String, params...) -> VerdictTy`
+        let mode_r = 0
+        while mode_r < 2 {
+            let fn_r = if mode_r == 0 { fn_scan_l } else { fn_scan_all }
+            out = list_append(out, mk_tok(14, "pub", 0, cln))
+            out = list_append(out, mk_tok(4, "fun", 0, cln))
+            out = list_append(out, mk_tok(1, fn_r, 0, cln))
+            out = list_append(out, mk_tok(20, "(", 0, cln))
+            out = list_append(out, mk_tok(1, "__txt", 0, cln))
+            out = list_append(out, mk_tok(27, ":", 0, cln))
+            out = list_append(out, mk_tok(1, "String", 0, cln))
+            pi = 0
+            while pi < list_length(params) {
+                out = list_append(out, mk_tok(26, ",", 0, cln))
+                out = list_append(out, mk_tok(1, params[pi].name, 0, cln))
+                out = list_append(out, mk_tok(27, ":", 0, cln))
+                out = append_toks(out, params[pi].ty_toks)
+                pi = pi + 1
+            }
+            out = list_append(out, mk_tok(21, ")", 0, cln))
+            out = list_append(out, mk_tok(29, "->", 0, cln))
+            out = append_toks(out, verdict_ty)
+            out = list_append(out, mk_tok(22, "{", 0, cln))
+            // `let __c = <fn_new>(params...)`
+            out = list_append(out, mk_tok(6, "let", 0, cln))
+            out = list_append(out, mk_tok(1, "__c", 0, cln))
+            out = list_append(out, mk_tok(30, "=", 0, cln))
+            out = list_append(out, mk_tok(1, fn_new, 0, cln))
+            out = list_append(out, mk_tok(20, "(", 0, cln))
+            pi = 0
+            while pi < list_length(params) {
+                if pi > 0 { out = list_append(out, mk_tok(26, ",", 0, cln)) }
+                out = list_append(out, mk_tok(1, params[pi].name, 0, cln))
+                pi = pi + 1
+            }
+            out = list_append(out, mk_tok(21, ")", 0, cln))
+            // `let __n = string_length(__txt); let __i = 0; let __st = 0`
+            out = list_append(out, mk_tok(6, "let", 0, cln))
+            out = list_append(out, mk_tok(1, "__n", 0, cln))
+            out = list_append(out, mk_tok(30, "=", 0, cln))
+            out = list_append(out, mk_tok(1, "string_length", 0, cln))
+            out = list_append(out, mk_tok(20, "(", 0, cln))
+            out = list_append(out, mk_tok(1, "__txt", 0, cln))
+            out = list_append(out, mk_tok(21, ")", 0, cln))
+            out = list_append(out, mk_tok(6, "let", 0, cln))
+            out = list_append(out, mk_tok(1, "__i", 0, cln))
+            out = list_append(out, mk_tok(30, "=", 0, cln))
+            out = list_append(out, mk_tok(2, "", 0, cln))
+            out = list_append(out, mk_tok(6, "let", 0, cln))
+            out = list_append(out, mk_tok(1, "__st", 0, cln))
+            out = list_append(out, mk_tok(30, "=", 0, cln))
+            out = list_append(out, mk_tok(2, "", 0, cln))
+            // `while __i < __n && __st < max_steps`
+            out = list_append(out, mk_tok(9, "while", 0, cln))
+            out = list_append(out, mk_tok(1, "__i", 0, cln))
+            out = list_append(out, mk_tok(33, "<", 0, cln))
+            out = list_append(out, mk_tok(1, "__n", 0, cln))
+            out = list_append(out, mk_tok(47, "&&", 0, cln))
+            out = list_append(out, mk_tok(1, "__st", 0, cln))
+            out = list_append(out, mk_tok(33, "<", 0, cln))
+            out = list_append(out, mk_tok(2, "", max_steps, cln))
+            out = list_append(out, mk_tok(22, "{", 0, cln))
+            out = list_append(out, mk_tok(6, "let", 0, cln))
+            out = list_append(out, mk_tok(1, "__ls", 0, cln))
+            out = list_append(out, mk_tok(30, "=", 0, cln))
+            out = list_append(out, mk_tok(1, "__i", 0, cln))
+            out = list_append(out, mk_tok(9, "while", 0, cln))
+            out = list_append(out, mk_tok(1, "__i", 0, cln))
+            out = list_append(out, mk_tok(33, "<", 0, cln))
+            out = list_append(out, mk_tok(1, "__n", 0, cln))
+            out = list_append(out, mk_tok(47, "&&", 0, cln))
+            out = list_append(out, mk_tok(1, "string_char_at", 0, cln))
+            out = list_append(out, mk_tok(20, "(", 0, cln))
+            out = list_append(out, mk_tok(1, "__txt", 0, cln))
+            out = list_append(out, mk_tok(26, ",", 0, cln))
+            out = list_append(out, mk_tok(1, "__i", 0, cln))
+            out = list_append(out, mk_tok(21, ")", 0, cln))
+            out = list_append(out, mk_tok(32, "!=", 0, cln))
+            out = list_append(out, mk_tok(2, "", 10, cln))
+            out = list_append(out, mk_tok(22, "{", 0, cln))
+            out = list_append(out, mk_tok(1, "__i", 0, cln))
+            out = list_append(out, mk_tok(30, "=", 0, cln))
+            out = list_append(out, mk_tok(1, "__i", 0, cln))
+            out = list_append(out, mk_tok(37, "+", 0, cln))
+            out = list_append(out, mk_tok(2, "", 1, cln))
+            out = list_append(out, mk_tok(23, "}", 0, cln))
+            out = list_append(out, mk_tok(6, "let", 0, cln))
+            out = list_append(out, mk_tok(1, "__ln", 0, cln))
+            out = list_append(out, mk_tok(30, "=", 0, cln))
+            out = list_append(out, mk_tok(1, "string_slice_chars", 0, cln))
+            out = list_append(out, mk_tok(20, "(", 0, cln))
+            out = list_append(out, mk_tok(1, "__txt", 0, cln))
+            out = list_append(out, mk_tok(26, ",", 0, cln))
+            out = list_append(out, mk_tok(1, "__ls", 0, cln))
+            out = list_append(out, mk_tok(26, ",", 0, cln))
+            out = list_append(out, mk_tok(1, "__i", 0, cln))
+            out = list_append(out, mk_tok(21, ")", 0, cln))
+            out = list_append(out, mk_tok(7, "if", 0, cln))
+            out = list_append(out, mk_tok(1, "__i", 0, cln))
+            out = list_append(out, mk_tok(33, "<", 0, cln))
+            out = list_append(out, mk_tok(1, "__n", 0, cln))
+            out = list_append(out, mk_tok(22, "{", 0, cln))
+            out = list_append(out, mk_tok(1, "__i", 0, cln))
+            out = list_append(out, mk_tok(30, "=", 0, cln))
+            out = list_append(out, mk_tok(1, "__i", 0, cln))
+            out = list_append(out, mk_tok(37, "+", 0, cln))
+            out = list_append(out, mk_tok(2, "", 1, cln))
+            out = list_append(out, mk_tok(23, "}", 0, cln))
+            out = list_append(out, mk_tok(1, "__st", 0, cln))
+            out = list_append(out, mk_tok(30, "=", 0, cln))
+            out = list_append(out, mk_tok(1, "__st", 0, cln))
+            out = list_append(out, mk_tok(37, "+", 0, cln))
+            out = list_append(out, mk_tok(2, "", 1, cln))
+            if mode_r == 0 {
+                out = list_append(out, mk_tok(6, "let", 0, cln))
+                out = list_append(out, mk_tok(1, "__sp", 0, cln))
+                out = list_append(out, mk_tok(30, "=", 0, cln))
+                out = list_append(out, mk_tok(1, fn_adv, 0, cln))
+                out = list_append(out, mk_tok(20, "(", 0, cln))
+                out = list_append(out, mk_tok(1, "__c", 0, cln))
+                out = list_append(out, mk_tok(26, ",", 0, cln))
+                out = list_append(out, mk_tok(1, "__ln", 0, cln))
+                out = list_append(out, mk_tok(21, ")", 0, cln))
+                out = list_append(out, mk_tok(1, "__c", 0, cln))
+                out = list_append(out, mk_tok(30, "=", 0, cln))
+                out = list_append(out, mk_tok(1, "__sp", 0, cln))
+                out = list_append(out, mk_tok(28, ".", 0, cln))
+                out = list_append(out, mk_tok(1, step_f_cur, 0, cln))
+                out = list_append(out, mk_tok(7, "if", 0, cln))
+                out = list_append(out, mk_tok(1, "__c", 0, cln))
+                out = list_append(out, mk_tok(28, ".", 0, cln))
+                out = list_append(out, mk_tok(1, "__qi_stopped", 0, cln))
+                out = list_append(out, mk_tok(22, "{", 0, cln))
+                out = list_append(out, mk_tok(10, "return", 0, cln))
+                out = list_append(out, mk_tok(1, "__sp", 0, cln))
+                out = list_append(out, mk_tok(28, ".", 0, cln))
+                out = list_append(out, mk_tok(1, step_f_ver, 0, cln))
+                out = list_append(out, mk_tok(23, "}", 0, cln))
+            } else {
+                out = list_append(out, mk_tok(1, "__c", 0, cln))
+                out = list_append(out, mk_tok(30, "=", 0, cln))
+                out = list_append(out, mk_tok(1, fn_raw, 0, cln))
+                out = list_append(out, mk_tok(20, "(", 0, cln))
+                out = list_append(out, mk_tok(1, "__c", 0, cln))
+                out = list_append(out, mk_tok(26, ",", 0, cln))
+                out = list_append(out, mk_tok(1, "__ln", 0, cln))
+                out = list_append(out, mk_tok(21, ")", 0, cln))
+            }
+            out = list_append(out, mk_tok(23, "}", 0, cln))
+            out = list_append(out, mk_tok(10, "return", 0, cln))
+            out = list_append(out, mk_tok(1, fn_ver, 0, cln))
+            out = list_append(out, mk_tok(20, "(", 0, cln))
+            out = list_append(out, mk_tok(1, "__c", 0, cln))
+            out = list_append(out, mk_tok(21, ")", 0, cln))
+            out = list_append(out, mk_tok(23, "}", 0, cln))
+            mode_r = mode_r + 1
+        }
+    }
+
+    // 8. Auto-generated bounded list runner: `<Name>_扫列表(__items: List<ItemTy>, params...) -> VerdictTy`
+    out = list_append(out, mk_tok(14, "pub", 0, cln))
+    out = list_append(out, mk_tok(4, "fun", 0, cln))
+    out = list_append(out, mk_tok(1, fn_scan_lst, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__items", 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(13, "List", 0, cln))
+    out = list_append(out, mk_tok(33, "<", 0, cln))
+    out = append_toks(out, step_item_ty)
+    out = list_append(out, mk_tok(35, ">", 0, cln))
+    pi = 0
+    while pi < list_length(params) {
+        out = list_append(out, mk_tok(26, ",", 0, cln))
+        out = list_append(out, mk_tok(1, params[pi].name, 0, cln))
+        out = list_append(out, mk_tok(27, ":", 0, cln))
+        out = append_toks(out, params[pi].ty_toks)
+        pi = pi + 1
+    }
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(29, "->", 0, cln))
+    out = append_toks(out, verdict_ty)
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    out = list_append(out, mk_tok(6, "let", 0, cln))
+    out = list_append(out, mk_tok(1, "__c", 0, cln))
+    out = list_append(out, mk_tok(30, "=", 0, cln))
+    out = list_append(out, mk_tok(1, fn_new, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    pi = 0
+    while pi < list_length(params) {
+        if pi > 0 { out = list_append(out, mk_tok(26, ",", 0, cln)) }
+        out = list_append(out, mk_tok(1, params[pi].name, 0, cln))
+        pi = pi + 1
+    }
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(6, "let", 0, cln))
+    out = list_append(out, mk_tok(1, "__n", 0, cln))
+    out = list_append(out, mk_tok(30, "=", 0, cln))
+    out = list_append(out, mk_tok(1, "list_length", 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__items", 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(6, "let", 0, cln))
+    out = list_append(out, mk_tok(1, "__i", 0, cln))
+    out = list_append(out, mk_tok(30, "=", 0, cln))
+    out = list_append(out, mk_tok(2, "", 0, cln))
+    out = list_append(out, mk_tok(9, "while", 0, cln))
+    out = list_append(out, mk_tok(1, "__i", 0, cln))
+    out = list_append(out, mk_tok(33, "<", 0, cln))
+    out = list_append(out, mk_tok(1, "__n", 0, cln))
+    out = list_append(out, mk_tok(47, "&&", 0, cln))
+    out = list_append(out, mk_tok(1, "__i", 0, cln))
+    out = list_append(out, mk_tok(33, "<", 0, cln))
+    out = list_append(out, mk_tok(2, "", max_steps, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    out = list_append(out, mk_tok(6, "let", 0, cln))
+    out = list_append(out, mk_tok(1, "__sp", 0, cln))
+    out = list_append(out, mk_tok(30, "=", 0, cln))
+    out = list_append(out, mk_tok(1, fn_adv, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__c", 0, cln))
+    out = list_append(out, mk_tok(26, ",", 0, cln))
+    out = list_append(out, mk_tok(1, "__items", 0, cln))
+    out = list_append(out, mk_tok(24, "[", 0, cln))
+    out = list_append(out, mk_tok(1, "__i", 0, cln))
+    out = list_append(out, mk_tok(25, "]", 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(1, "__c", 0, cln))
+    out = list_append(out, mk_tok(30, "=", 0, cln))
+    out = list_append(out, mk_tok(1, "__sp", 0, cln))
+    out = list_append(out, mk_tok(28, ".", 0, cln))
+    out = list_append(out, mk_tok(1, step_f_cur, 0, cln))
+    out = list_append(out, mk_tok(7, "if", 0, cln))
+    out = list_append(out, mk_tok(1, "__c", 0, cln))
+    out = list_append(out, mk_tok(28, ".", 0, cln))
+    out = list_append(out, mk_tok(1, "__qi_stopped", 0, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = list_append(out, mk_tok(1, "__sp", 0, cln))
+    out = list_append(out, mk_tok(28, ".", 0, cln))
+    out = list_append(out, mk_tok(1, step_f_ver, 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+    out = list_append(out, mk_tok(1, "__i", 0, cln))
+    out = list_append(out, mk_tok(30, "=", 0, cln))
+    out = list_append(out, mk_tok(1, "__i", 0, cln))
+    out = list_append(out, mk_tok(37, "+", 0, cln))
+    out = list_append(out, mk_tok(2, "", 1, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = list_append(out, mk_tok(1, fn_ver, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__c", 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+
+    return Q42ScanRes(ok: true, err: "", next_pos: cend + 1, toks: out)
+}
+
+// =============================================================================
+// 3. 4D BOUNDED COLLECTION PIPE (`| 筛 | 映 | 归约` / `| filter | map | fold`)
+//    Fuses ALL stages into ONE zero-intermediate-allocation bounded `while` loop!
+// =============================================================================
+
+fun q42_parse_pipe_stages(toks: List<Tok>, pipe_start: Int, lim: Int) -> Q42PipeParse {
+    let stages = List<Q42PipeStage>()
+    let p = pipe_start
+    while p < lim && q42_is_pipe_at(toks, p, lim) {
+        let ln = toks[p].ln
+        let sk = q42_pipe_stage_kind(toks[p + 1].s)
+        p = p + 2
+        if sk == 5 {
+            // `计数` / `count` (optional `()`)
+            if p + 1 < lim && toks[p].k == 20 && toks[p + 1].k == 21 { p = p + 2 }
+            stages = list_append(stages, Q42PipeStage(kind: 5, ln: ln, var1: "", var2: "", init_toks: List<Tok>(), body_toks: List<Tok>()))
+            continue
+        }
+        if p >= lim || toks[p].k != 20 {
+            return Q42PipeParse(ok: false, err: "QI4904: expected '(' after pipe stage at line " + int_to_string(ln), end_pos: p, stages: stages)
+        }
+        let cp = find_matching_tok(toks, p, 20, 21)
+        if cp < 0 || cp >= lim {
+            return Q42PipeParse(ok: false, err: "QI4904: unterminated pipe stage '(' at line " + int_to_string(ln), end_pos: p, stages: stages)
+        }
+        if sk == 4 {
+            // `取前(N)` / `take(N)`
+            stages = list_append(stages, Q42PipeStage(kind: 4, ln: ln, var1: "", var2: "", init_toks: q4_slice_toks(toks, p + 1, cp), body_toks: List<Tok>()))
+            p = cp + 1
+            continue
+        }
+        if sk == 3 {
+            // `归约(init, (acc, item) => body)` / `fold(init, (acc, item) => body)`
+            let comma = -1
+            let d = 0
+            let ci = p + 1
+            while ci < cp {
+                if toks[ci].k == 20 || toks[ci].k == 24 || toks[ci].k == 22 { d = d + 1 }
+                else if toks[ci].k == 21 || toks[ci].k == 25 || toks[ci].k == 23 { d = d - 1 }
+                else if d == 0 && toks[ci].k == 26 { comma = ci; break }
+                ci = ci + 1
+            }
+            if comma <= p + 1 || comma + 6 >= cp || toks[comma + 1].k != 20 || toks[comma + 2].k != 1 || toks[comma + 3].k != 26 || toks[comma + 4].k != 1 || toks[comma + 5].k != 21 || toks[comma + 6].k != 52 {
+                return Q42PipeParse(ok: false, err: "QI4904: invalid fold/归约 syntax at line " + int_to_string(ln) + " (应写作: 归约(初值, (累计, 项) => 表达式))", end_pos: cp + 1, stages: stages)
+            }
+            let init_t = q4_slice_toks(toks, p + 1, comma)
+            let v_acc = toks[comma + 2].s
+            let v_it = toks[comma + 4].s
+            let body_t = q4_slice_toks(toks, comma + 7, cp)
+            stages = list_append(stages, Q42PipeStage(kind: 3, ln: ln, var1: v_acc, var2: v_it, init_toks: init_t, body_toks: body_t))
+            p = cp + 1
+            continue
+        }
+        // `筛(x => pred)` / `映(x => expr)` / `任一(x => pred)` / `全部(x => pred)`
+        let vs = p + 1
+        let vnm = ""
+        let ar = -1
+        if vs + 2 < cp && toks[vs].k == 1 && toks[vs + 1].k == 52 {
+            vnm = toks[vs].s
+            ar = vs + 1
+        } else if vs + 4 < cp && toks[vs].k == 20 && toks[vs + 1].k == 1 && toks[vs + 2].k == 21 && toks[vs + 3].k == 52 {
+            vnm = toks[vs + 1].s
+            ar = vs + 3
+        }
+        if ar < 0 {
+            return Q42PipeParse(ok: false, err: "QI4904: expected 'x => expr' inside pipe stage at line " + int_to_string(ln), end_pos: cp + 1, stages: stages)
+        }
+        stages = list_append(stages, Q42PipeStage(kind: sk, ln: ln, var1: vnm, var2: "", init_toks: List<Tok>(), body_toks: q4_slice_toks(toks, ar + 1, cp)))
+        p = cp + 1
+    }
+    return Q42PipeParse(ok: true, err: "", end_pos: p, stages: stages)
+}
+
+fun q42_emit_fused_pipe(src_toks: List<Tok>, stages: List<Q42PipeStage>, explicit_ty: List<Tok>, seq: Int, ln: Int) -> List<Tok> {
+    let sx = int_to_string(seq)
+    let v_src = "__qp_src_" + sx
+    let v_i = "__qp_i_" + sx
+    let v_n = "__qp_n_" + sx
+    let v_res = "__qp_res_" + sx
+    let v_taken = "__qp_tk_" + sx
+
+    let nst = list_length(stages)
+    let last_k = stages[nst - 1].kind
+    let has_take = false
+    let si = 0
+    while si < nst {
+        if stages[si].kind == 4 { has_take = true }
+        si = si + 1
+    }
+
+    let out = List<Tok>()
+    // `let __qp_src_K = <src_toks>`
+    out = list_append(out, mk_tok(6, "let", 0, ln))
+    out = list_append(out, mk_tok(1, v_src, 0, ln))
+    out = list_append(out, mk_tok(30, "=", 0, ln))
+    out = append_toks(out, src_toks)
+
+    // Initialize accumulator `__qp_res_K`
+    out = list_append(out, mk_tok(6, "let", 0, ln))
+    out = list_append(out, mk_tok(1, v_res, 0, ln))
+    if last_k == 3 {
+        out = list_append(out, mk_tok(30, "=", 0, ln))
+        out = append_toks(out, stages[nst - 1].init_toks)
+    } else if last_k == 5 {
+        out = list_append(out, mk_tok(30, "=", 0, ln))
+        out = list_append(out, mk_tok(2, "", 0, ln))
+    } else if last_k == 6 {
+        out = list_append(out, mk_tok(30, "=", 0, ln))
+        out = list_append(out, mk_tok(12, "false", 0, ln))
+    } else if last_k == 7 {
+        out = list_append(out, mk_tok(30, "=", 0, ln))
+        out = list_append(out, mk_tok(11, "true", 0, ln))
+    } else {
+        // Collecting list: use explicit `: List<T>` if present, else `List<Int>()`
+        if list_length(explicit_ty) > 0 {
+            out = list_append(out, mk_tok(27, ":", 0, ln))
+            out = append_toks(out, explicit_ty)
+            out = list_append(out, mk_tok(30, "=", 0, ln))
+            out = list_append(out, mk_tok(24, "[", 0, ln))
+            out = list_append(out, mk_tok(25, "]", 0, ln))
+        } else {
+            out = list_append(out, mk_tok(30, "=", 0, ln))
+            out = list_append(out, mk_tok(13, "List", 0, ln))
+            out = list_append(out, mk_tok(33, "<", 0, ln))
+            out = list_append(out, mk_tok(1, "Int", 0, ln))
+            out = list_append(out, mk_tok(35, ">", 0, ln))
+            out = list_append(out, mk_tok(20, "(", 0, ln))
+            out = list_append(out, mk_tok(21, ")", 0, ln))
+        }
+    }
+
+    if has_take {
+        out = list_append(out, mk_tok(6, "let", 0, ln))
+        out = list_append(out, mk_tok(1, v_taken, 0, ln))
+        out = list_append(out, mk_tok(30, "=", 0, ln))
+        out = list_append(out, mk_tok(2, "", 0, ln))
+    }
+
+    // `let __qp_n_K = list_length(__qp_src_K); let __qp_i_K = 0`
+    out = list_append(out, mk_tok(6, "let", 0, ln))
+    out = list_append(out, mk_tok(1, v_n, 0, ln))
+    out = list_append(out, mk_tok(30, "=", 0, ln))
+    out = list_append(out, mk_tok(1, "list_length", 0, ln))
+    out = list_append(out, mk_tok(20, "(", 0, ln))
+    out = list_append(out, mk_tok(1, v_src, 0, ln))
+    out = list_append(out, mk_tok(21, ")", 0, ln))
+    out = list_append(out, mk_tok(6, "let", 0, ln))
+    out = list_append(out, mk_tok(1, v_i, 0, ln))
+    out = list_append(out, mk_tok(30, "=", 0, ln))
+    out = list_append(out, mk_tok(2, "", 0, ln))
+
+    // `while __qp_i_K < __qp_n_K { let __qp_v_K_0 = __qp_src_K[__qp_i_K]; __qp_i_K = __qp_i_K + 1; ... }`
+    out = list_append(out, mk_tok(9, "while", 0, ln))
+    out = list_append(out, mk_tok(1, v_i, 0, ln))
+    out = list_append(out, mk_tok(33, "<", 0, ln))
+    out = list_append(out, mk_tok(1, v_n, 0, ln))
+    out = list_append(out, mk_tok(22, "{", 0, ln))
+
+    let cur_var = "__qp_v_" + sx + "_0"
+    let var_seq = 0
+    out = list_append(out, mk_tok(6, "let", 0, ln))
+    out = list_append(out, mk_tok(1, cur_var, 0, ln))
+    out = list_append(out, mk_tok(30, "=", 0, ln))
+    out = list_append(out, mk_tok(1, v_src, 0, ln))
+    out = list_append(out, mk_tok(24, "[", 0, ln))
+    out = list_append(out, mk_tok(1, v_i, 0, ln))
+    out = list_append(out, mk_tok(25, "]", 0, ln))
+    out = list_append(out, mk_tok(1, v_i, 0, ln))
+    out = list_append(out, mk_tok(30, "=", 0, ln))
+    out = list_append(out, mk_tok(1, v_i, 0, ln))
+    out = list_append(out, mk_tok(37, "+", 0, ln))
+    out = list_append(out, mk_tok(2, "", 1, ln))
+
+    si = 0
+    while si < nst {
+        let st = stages[si]
+        if st.kind == 1 {
+            // `filter`: `if !(pred) { continue }`
+            let pb = q42_rename_ident(st.body_toks, st.var1, cur_var)
+            out = list_append(out, mk_tok(7, "if", 0, st.ln))
+            out = list_append(out, mk_tok(49, "!", 0, st.ln))
+            out = list_append(out, mk_tok(20, "(", 0, st.ln))
+            out = append_toks(out, pb)
+            out = list_append(out, mk_tok(21, ")", 0, st.ln))
+            out = list_append(out, mk_tok(22, "{", 0, st.ln))
+            out = list_append(out, mk_tok(66, "continue", 0, st.ln))
+            out = list_append(out, mk_tok(23, "}", 0, st.ln))
+        } else if st.kind == 2 {
+            // `map`: `let next_var = body(cur_var)`
+            var_seq = var_seq + 1
+            let nxt_var = "__qp_v_" + sx + "_" + int_to_string(var_seq)
+            let mb = q42_rename_ident(st.body_toks, st.var1, cur_var)
+            out = list_append(out, mk_tok(6, "let", 0, st.ln))
+            out = list_append(out, mk_tok(1, nxt_var, 0, st.ln))
+            out = list_append(out, mk_tok(30, "=", 0, st.ln))
+            out = append_toks(out, mb)
+            cur_var = nxt_var
+        } else if st.kind == 4 {
+            // `take(N)`: `if __qp_tk_K >= (N) { break } __qp_tk_K = __qp_tk_K + 1`
+            out = list_append(out, mk_tok(7, "if", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_taken, 0, st.ln))
+            out = list_append(out, mk_tok(36, ">=", 0, st.ln))
+            out = list_append(out, mk_tok(20, "(", 0, st.ln))
+            out = append_toks(out, st.init_toks)
+            out = list_append(out, mk_tok(21, ")", 0, st.ln))
+            out = list_append(out, mk_tok(22, "{", 0, st.ln))
+            out = list_append(out, mk_tok(65, "break", 0, st.ln))
+            out = list_append(out, mk_tok(23, "}", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_taken, 0, st.ln))
+            out = list_append(out, mk_tok(30, "=", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_taken, 0, st.ln))
+            out = list_append(out, mk_tok(37, "+", 0, st.ln))
+            out = list_append(out, mk_tok(2, "", 1, st.ln))
+        } else if st.kind == 3 {
+            // `fold`: `__qp_res_K = body(__qp_res_K, cur_var)`
+            let fb1 = q42_rename_ident(st.body_toks, st.var1, v_res)
+            let fb2 = q42_rename_ident(fb1, st.var2, cur_var)
+            out = list_append(out, mk_tok(1, v_res, 0, st.ln))
+            out = list_append(out, mk_tok(30, "=", 0, st.ln))
+            out = append_toks(out, fb2)
+        } else if st.kind == 5 {
+            // `count`: `__qp_res_K = __qp_res_K + 1`
+            out = list_append(out, mk_tok(1, v_res, 0, st.ln))
+            out = list_append(out, mk_tok(30, "=", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_res, 0, st.ln))
+            out = list_append(out, mk_tok(37, "+", 0, st.ln))
+            out = list_append(out, mk_tok(2, "", 1, st.ln))
+        } else if st.kind == 6 {
+            // `any`: `if pred(cur_var) { __qp_res_K = true; break }`
+            let ab = q42_rename_ident(st.body_toks, st.var1, cur_var)
+            out = list_append(out, mk_tok(7, "if", 0, st.ln))
+            out = list_append(out, mk_tok(20, "(", 0, st.ln))
+            out = append_toks(out, ab)
+            out = list_append(out, mk_tok(21, ")", 0, st.ln))
+            out = list_append(out, mk_tok(22, "{", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_res, 0, st.ln))
+            out = list_append(out, mk_tok(30, "=", 0, st.ln))
+            out = list_append(out, mk_tok(11, "true", 0, st.ln))
+            out = list_append(out, mk_tok(65, "break", 0, st.ln))
+            out = list_append(out, mk_tok(23, "}", 0, st.ln))
+        } else if st.kind == 7 {
+            // `all`: `if !(pred(cur_var)) { __qp_res_K = false; break }`
+            let lb = q42_rename_ident(st.body_toks, st.var1, cur_var)
+            out = list_append(out, mk_tok(7, "if", 0, st.ln))
+            out = list_append(out, mk_tok(49, "!", 0, st.ln))
+            out = list_append(out, mk_tok(20, "(", 0, st.ln))
+            out = append_toks(out, lb)
+            out = list_append(out, mk_tok(21, ")", 0, st.ln))
+            out = list_append(out, mk_tok(22, "{", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_res, 0, st.ln))
+            out = list_append(out, mk_tok(30, "=", 0, st.ln))
+            out = list_append(out, mk_tok(12, "false", 0, st.ln))
+            out = list_append(out, mk_tok(65, "break", 0, st.ln))
+            out = list_append(out, mk_tok(23, "}", 0, st.ln))
+        }
+        si = si + 1
+    }
+
+    // If last stage is non-terminal (`filter` / `map` / `take`), append `cur_var` to output list!
+    if last_k == 1 || last_k == 2 || last_k == 4 {
+        out = list_append(out, mk_tok(1, v_res, 0, ln))
+        out = list_append(out, mk_tok(30, "=", 0, ln))
+        out = list_append(out, mk_tok(1, "list_append", 0, ln))
+        out = list_append(out, mk_tok(20, "(", 0, ln))
+        out = list_append(out, mk_tok(1, v_res, 0, ln))
+        out = list_append(out, mk_tok(26, ",", 0, ln))
+        out = list_append(out, mk_tok(1, cur_var, 0, ln))
+        out = list_append(out, mk_tok(21, ")", 0, ln))
+    }
+
+    out = list_append(out, mk_tok(23, "}", 0, ln))
+    return out
+}
+
+// =============================================================================
+// 4. 4D PARALLEL BRANCH SUPERPOSITION & DETERMINISTIC COLLAPSE
+//    `平行试探 { 路径 A => eA; 路径 B => eB } [仅取(x => p)] 按 最小|最大(x => s) [坍缩] [兜底 f]`
+//    `explore { branch A => eA; branch B => eB } [where(x => p)] collapse_by min|max(x => s) [fallback f]`
+// =============================================================================
+
+fun q42_lower_explore(toks: List<Tok>, exp_pos: Int, lim: Int, seq: Int) -> Q42ScanRes {
+    let eln = toks[exp_pos].ln
+    if exp_pos + 1 >= lim || toks[exp_pos + 1].k != 22 {
+        return Q42ScanRes(ok: false, err: "QI4904: expected '{' after 平行试探 / explore at line " + int_to_string(eln), next_pos: exp_pos + 1, toks: List<Tok>())
+    }
+    let bend = find_matching_tok(toks, exp_pos + 1, 22, 23)
+    if bend < 0 || bend >= lim {
+        return Q42ScanRes(ok: false, err: "QI4904: unterminated 平行试探 / explore block at line " + int_to_string(eln), next_pos: exp_pos + 1, toks: List<Tok>())
+    }
+
+    // Parse candidate branches `路径 <name> => <expr>` / `branch <name> => <expr>`
+    let branches = List<Q42Branch>()
+    let bp = exp_pos + 2
+    while bp < bend {
+        if toks[bp].k == 58 || toks[bp].k == 26 { bp = bp + 1; continue }
+        if toks[bp].k == 1 && q42_is_branch_kw(toks[bp].s) && bp + 2 < bend && toks[bp + 1].k == 1 && toks[bp + 2].k == 52 {
+            let bnm = toks[bp + 1].s
+            let bln = toks[bp].ln
+            let es = bp + 3
+            let ee = es
+            let ed = 0
+            while ee < bend {
+                if toks[ee].k == 20 || toks[ee].k == 22 || toks[ee].k == 24 { ed = ed + 1 }
+                else if toks[ee].k == 21 || toks[ee].k == 23 || toks[ee].k == 25 { ed = ed - 1 }
+                else if ed == 0 && (toks[ee].k == 58 || (toks[ee].k == 1 && q42_is_branch_kw(toks[ee].s))) { break }
+                ee = ee + 1
+            }
+            while ee > es && toks[ee - 1].k == 26 { ee = ee - 1 }
+            branches = list_append(branches, Q42Branch(name: bnm, ln: bln, expr_toks: q4_slice_toks(toks, es, ee)))
+            bp = ee
+        } else {
+            bp = bp + 1
+        }
+    }
+    let n_br = list_length(branches)
+    if n_br < 2 {
+        return Q42ScanRes(ok: false, err: "QI4904: 4D explore/平行试探 at line " + int_to_string(eln) + " requires at least 2 candidate branches (4D 平行试探至少需要 2 条候选路径)", next_pos: bend + 1, toks: List<Tok>())
+    }
+
+    let p = bend + 1
+    // Optional `仅取(x => pred)` / `where(x => pred)`
+    let has_where = false
+    let w_var = ""
+    let w_body = List<Tok>()
+    if p < lim && toks[p].k == 1 && q42_is_where_kw(toks[p].s) && p + 1 < lim && toks[p + 1].k == 20 {
+        let wcp = find_matching_tok(toks, p + 1, 20, 21)
+        if wcp < 0 || wcp >= lim {
+            return Q42ScanRes(ok: false, err: "QI4904: unterminated where/仅取(...) at line " + int_to_string(toks[p].ln), next_pos: p + 1, toks: List<Tok>())
+        }
+        let ws = p + 2
+        if ws + 2 < wcp && toks[ws].k == 1 && toks[ws + 1].k == 52 {
+            has_where = true
+            w_var = toks[ws].s
+            w_body = q4_slice_toks(toks, ws + 2, wcp)
+        } else {
+            return Q42ScanRes(ok: false, err: "QI4904: invalid where/仅取 syntax at line " + int_to_string(toks[p].ln) + " (应写作: 仅取(解 => 条件))", next_pos: wcp + 1, toks: List<Tok>())
+        }
+        p = wcp + 1
+    }
+
+    // Mandatory `按 最小|最大(x => score)` / `collapse_by min|max(x => score)`
+    if p >= lim || toks[p].k != 1 || !q42_is_collapse_by_kw(toks[p].s) {
+        return Q42ScanRes(ok: false, err: "QI4904: expected '按 最小|最大(...)' / 'collapse_by min|max(...)' after explore block at line " + int_to_string(eln), next_pos: p, toks: List<Tok>())
+    }
+    p = p + 1
+    if p + 1 >= lim || toks[p].k != 1 || (!q42_is_min_kw(toks[p].s) && !q42_is_max_kw(toks[p].s)) || toks[p + 1].k != 20 {
+        return Q42ScanRes(ok: false, err: "QI4904: expected 最小/min or 最大/max after 按/collapse_by at line " + int_to_string(eln), next_pos: p, toks: List<Tok>())
+    }
+    let is_min = q42_is_min_kw(toks[p].s)
+    let scp = find_matching_tok(toks, p + 1, 20, 21)
+    if scp < 0 || scp >= lim {
+        return Q42ScanRes(ok: false, err: "QI4904: unterminated min/max(...) at line " + int_to_string(toks[p].ln), next_pos: p + 1, toks: List<Tok>())
+    }
+    let ss = p + 2
+    if ss + 2 >= scp || toks[ss].k != 1 || toks[ss + 1].k != 52 {
+        return Q42ScanRes(ok: false, err: "QI4904: expected 'x => score' inside min/max(...) at line " + int_to_string(toks[p].ln), next_pos: scp + 1, toks: List<Tok>())
+    }
+    let s_var = toks[ss].s
+    let s_body = q4_slice_toks(toks, ss + 2, scp)
+    p = scp + 1
+
+    // Optional `坍缩` keyword in CN
+    if p < lim && toks[p].k == 1 && q42_is_collapse_tail_kw(toks[p].s) {
+        p = p + 1
+    }
+
+    // Optional (but MANDATORY when `where`/`仅取` is present!) `兜底 <expr>` / `fallback <expr>`
+    let has_fb = false
+    let fb_toks = List<Tok>()
+    if p < lim && toks[p].k == 1 && q42_is_fallback_kw(toks[p].s) {
+        let fln = toks[p].ln
+        let fs = p + 1
+        let fe = fs
+        let fd = 0
+        while fe < lim {
+            let fk = toks[fe].k
+            if fk == 20 || fk == 22 || fk == 24 { fd = fd + 1 }
+            else if fk == 21 || fk == 23 || fk == 25 {
+                if fd == 0 { break }
+                fd = fd - 1
+            } else if fd == 0 {
+                if fk == 58 || fk == 99 { break }
+                if fe > fs && toks[fe].ln != toks[fe - 1].ln { break }
+            }
+            fe = fe + 1
+        }
+        has_fb = true
+        fb_toks = q4_slice_toks(toks, fs, fe)
+        p = fe
+    }
+    if has_where && (!has_fb || list_length(fb_toks) == 0) {
+        return Q42ScanRes(ok: false, err: "QI4904: 4D explore/平行试探 with where/仅取 at line " + int_to_string(eln) + " requires fail-closed fallback/兜底 expression (带「仅取」过滤的平行试探必须提供「兜底」表达式)", next_pos: p, toks: List<Tok>())
+    }
+
+    // Emit deterministic zero-allocation collapse statements into `__qe_best_K`!
+    let sx = int_to_string(seq)
+    let v_has = "__qe_has_" + sx
+    let v_best = "__qe_best_" + sx
+    let v_sc = "__qe_sc_" + sx
+    let cmp_k = if is_min { 33 } else { 35 }
+    let cmp_s = if is_min { "<" } else { ">" }
+
+    let out = List<Tok>()
+    if has_where {
+        out = list_append(out, mk_tok(6, "let", 0, eln))
+        out = list_append(out, mk_tok(1, v_has, 0, eln))
+        out = list_append(out, mk_tok(30, "=", 0, eln))
+        out = list_append(out, mk_tok(12, "false", 0, eln))
+        out = list_append(out, mk_tok(6, "let", 0, eln))
+        out = list_append(out, mk_tok(1, v_best, 0, eln))
+        out = list_append(out, mk_tok(30, "=", 0, eln))
+        out = append_toks(out, fb_toks)
+        out = list_append(out, mk_tok(6, "let", 0, eln))
+        out = list_append(out, mk_tok(1, v_sc, 0, eln))
+        out = list_append(out, mk_tok(30, "=", 0, eln))
+        out = list_append(out, mk_tok(2, "", 0, eln))
+        let bi = 0
+        while bi < n_br {
+            let br = branches[bi]
+            let vc = "__qe_c_" + sx + "_" + int_to_string(bi)
+            let vs2 = "__qe_s_" + sx + "_" + int_to_string(bi)
+            out = list_append(out, mk_tok(6, "let", 0, br.ln))
+            out = list_append(out, mk_tok(1, vc, 0, br.ln))
+            out = list_append(out, mk_tok(30, "=", 0, br.ln))
+            out = append_toks(out, br.expr_toks)
+            out = list_append(out, mk_tok(7, "if", 0, br.ln))
+            out = list_append(out, mk_tok(20, "(", 0, br.ln))
+            out = append_toks(out, q42_rename_ident(w_body, w_var, vc))
+            out = list_append(out, mk_tok(21, ")", 0, br.ln))
+            out = list_append(out, mk_tok(22, "{", 0, br.ln))
+            out = list_append(out, mk_tok(6, "let", 0, br.ln))
+            out = list_append(out, mk_tok(1, vs2, 0, br.ln))
+            out = list_append(out, mk_tok(30, "=", 0, br.ln))
+            out = append_toks(out, q42_rename_ident(s_body, s_var, vc))
+            out = list_append(out, mk_tok(7, "if", 0, br.ln))
+            out = list_append(out, mk_tok(49, "!", 0, br.ln))
+            out = list_append(out, mk_tok(1, v_has, 0, br.ln))
+            out = list_append(out, mk_tok(48, "||", 0, br.ln))
+            out = list_append(out, mk_tok(1, vs2, 0, br.ln))
+            out = list_append(out, mk_tok(cmp_k, cmp_s, 0, br.ln))
+            out = list_append(out, mk_tok(1, v_sc, 0, br.ln))
+            out = list_append(out, mk_tok(22, "{", 0, br.ln))
+            out = list_append(out, mk_tok(1, v_has, 0, br.ln))
+            out = list_append(out, mk_tok(30, "=", 0, br.ln))
+            out = list_append(out, mk_tok(11, "true", 0, br.ln))
+            out = list_append(out, mk_tok(1, v_best, 0, br.ln))
+            out = list_append(out, mk_tok(30, "=", 0, br.ln))
+            out = list_append(out, mk_tok(1, vc, 0, br.ln))
+            out = list_append(out, mk_tok(1, v_sc, 0, br.ln))
+            out = list_append(out, mk_tok(30, "=", 0, br.ln))
+            out = list_append(out, mk_tok(1, vs2, 0, br.ln))
+            out = list_append(out, mk_tok(23, "}", 0, br.ln))
+            out = list_append(out, mk_tok(23, "}", 0, br.ln))
+            bi = bi + 1
+        }
+    } else {
+        // No `where` filter: branch 0 seeds best, branches 1..n-1 compete deterministically!
+        let b0 = branches[0]
+        out = list_append(out, mk_tok(6, "let", 0, b0.ln))
+        out = list_append(out, mk_tok(1, v_best, 0, b0.ln))
+        out = list_append(out, mk_tok(30, "=", 0, b0.ln))
+        out = append_toks(out, b0.expr_toks)
+        out = list_append(out, mk_tok(6, "let", 0, b0.ln))
+        out = list_append(out, mk_tok(1, v_sc, 0, b0.ln))
+        out = list_append(out, mk_tok(30, "=", 0, b0.ln))
+        out = append_toks(out, q42_rename_ident(s_body, s_var, v_best))
+        let bi2 = 1
+        while bi2 < n_br {
+            let br2 = branches[bi2]
+            let vc2 = "__qe_c_" + sx + "_" + int_to_string(bi2)
+            let vs3 = "__qe_s_" + sx + "_" + int_to_string(bi2)
+            out = list_append(out, mk_tok(6, "let", 0, br2.ln))
+            out = list_append(out, mk_tok(1, vc2, 0, br2.ln))
+            out = list_append(out, mk_tok(30, "=", 0, br2.ln))
+            out = append_toks(out, br2.expr_toks)
+            out = list_append(out, mk_tok(6, "let", 0, br2.ln))
+            out = list_append(out, mk_tok(1, vs3, 0, br2.ln))
+            out = list_append(out, mk_tok(30, "=", 0, br2.ln))
+            out = append_toks(out, q42_rename_ident(s_body, s_var, vc2))
+            out = list_append(out, mk_tok(7, "if", 0, br2.ln))
+            out = list_append(out, mk_tok(1, vs3, 0, br2.ln))
+            out = list_append(out, mk_tok(cmp_k, cmp_s, 0, br2.ln))
+            out = list_append(out, mk_tok(1, v_sc, 0, br2.ln))
+            out = list_append(out, mk_tok(22, "{", 0, br2.ln))
+            out = list_append(out, mk_tok(1, v_best, 0, br2.ln))
+            out = list_append(out, mk_tok(30, "=", 0, br2.ln))
+            out = list_append(out, mk_tok(1, vc2, 0, br2.ln))
+            out = list_append(out, mk_tok(1, v_sc, 0, br2.ln))
+            out = list_append(out, mk_tok(30, "=", 0, br2.ln))
+            out = list_append(out, mk_tok(1, vs3, 0, br2.ln))
+            out = list_append(out, mk_tok(23, "}", 0, br2.ln))
+            bi2 = bi2 + 1
+        }
+    }
+    return Q42ScanRes(ok: true, err: "", next_pos: p, toks: out)
+}
+
+// =============================================================================
+// 5. MAIN PASS 0.5 DRIVER (`desugar_qi_v42_flow`)
+//    1) Lowers top-level `游标` / `cursor` blocks
+//    2) Lowers statement-level `let`/`return`/`assign` 4D `平行试探`/`explore` & bounded pipes
+// =============================================================================
+
+// Find the first `| <stage_kw>` at depth 0 on the RHS of a statement (without crossing into the next stmt!)
+fun q42_find_rhs_pipe(toks: List<Tok>, rhs_s: Int, n: Int) -> Int {
+    if rhs_s >= n { return -1 }
+    let ln0 = toks[rhs_s].ln
+    let p = rhs_s
+    let d = 0
+    while p < n {
+        let tk = toks[p].k
+        if tk == 20 || tk == 22 || tk == 24 { d = d + 1 }
+        else if tk == 21 || tk == 23 || tk == 25 {
+            if d == 0 { return -1 }
+            d = d - 1
+        } else if d == 0 {
+            if tk == 43 && q42_is_pipe_at(toks, p, n) {
+                return p
+            }
+            if tk == 58 || tk == 99 { return -1 }
+            if p > rhs_s && toks[p].ln != toks[p - 1].ln {
+                // Allow multi-line pipe ONLY if this new line starts with `| <stage>`!
+                return -1
+            }
+        }
+        p = p + 1
+    }
+    return -1
+}
+
+fun desugar_qi_v42_flow(toks: List<Tok>) -> LexOut {
+    if !q42_has_flow_constructs(toks) {
+        return LexOut(ok: true, err: "", toks: toks)
+    }
+    // Pass 0.5a: Lower all top-level `游标` / `cursor` blocks first (so pipes/explores inside step bodies also lower!)
+    let n0 = list_length(toks)
+    let mid = List<Tok>()
+    let i = 0
+    let bd = 0
+    while i < n0 {
+        let t = toks[i]
+        if t.k == 22 { bd = bd + 1; mid = list_append(mid, t); i = i + 1; continue }
+        if t.k == 23 {
+            if bd > 0 { bd = bd - 1 }
+            mid = list_append(mid, t); i = i + 1; continue
+        }
+        let is_pub_cur = (bd == 0 && t.k == 14 && i + 2 < n0 && toks[i + 1].k == 1 && q42_is_cursor_kw(toks[i + 1].s) && toks[i + 2].k == 1)
+        let is_bare_cur = (bd == 0 && t.k == 1 && q42_is_cursor_kw(t.s) && i + 1 < n0 && toks[i + 1].k == 1)
+        if is_pub_cur || is_bare_cur {
+            let cr = q42_lower_cursor(toks, i, is_pub_cur)
+            if !cr.ok { return LexOut(ok: false, err: cr.err, toks: List<Tok>()) }
+            mid = append_toks(mid, cr.toks)
+            i = cr.next_pos
+            continue
+        }
+        mid = list_append(mid, t)
+        i = i + 1
+    }
+
+    // Pass 0.5b: Lower 4D `平行试探`/`explore` & bounded pipes (`| 筛 | 映 | 归约`) in `let` / `return` / `assign`!
+    let n = list_length(mid)
+    let out = List<Tok>()
+    let seq = 0
+    i = 0
+    while i < n {
+        let t = mid[i]
+        // Case A: `let name [: Type] = <explore | pipe>`
+        if t.k == 6 && i + 2 < n && mid[i + 1].k == 1 {
+            let vname = mid[i + 1].s
+            let eq_p = i + 2
+            let exp_ty = List<Tok>()
+            if eq_p < n && mid[eq_p].k == 27 {
+                let te = q42_parse_type_end(mid, eq_p + 1, n)
+                exp_ty = q4_slice_toks(mid, eq_p + 1, te)
+                eq_p = te
+            }
+            if eq_p < n && mid[eq_p].k == 30 && eq_p + 1 < n {
+                let rhs = eq_p + 1
+                // A1: `let name = 平行试探 { ... } ...`
+                if mid[rhs].k == 1 && q42_is_explore_kw(mid[rhs].s) && rhs + 1 < n && mid[rhs + 1].k == 22 {
+                    seq = seq + 1
+                    let er = q42_lower_explore(mid, rhs, n, seq)
+                    if !er.ok { return LexOut(ok: false, err: er.err, toks: List<Tok>()) }
+                    out = append_toks(out, er.toks)
+                    out = list_append(out, mk_tok(6, "let", 0, t.ln))
+                    out = list_append(out, mk_tok(1, vname, 0, t.ln))
+                    if list_length(exp_ty) > 0 {
+                        out = list_append(out, mk_tok(27, ":", 0, t.ln))
+                        out = append_toks(out, exp_ty)
+                    }
+                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
+                    out = list_append(out, mk_tok(1, "__qe_best_" + int_to_string(seq), 0, t.ln))
+                    i = er.next_pos
+                    continue
+                }
+                // A2: `let name = <src> | 筛(...) | ...`
+                let pp = q42_find_rhs_pipe(mid, rhs, n)
+                if pp > rhs {
+                    seq = seq + 1
+                    let pr = q42_parse_pipe_stages(mid, pp, n)
+                    if !pr.ok { return LexOut(ok: false, err: pr.err, toks: List<Tok>()) }
+                    let src_t = q4_slice_toks(mid, rhs, pp)
+                    let fused = q42_emit_fused_pipe(src_t, pr.stages, exp_ty, seq, t.ln)
+                    out = append_toks(out, fused)
+                    out = list_append(out, mk_tok(6, "let", 0, t.ln))
+                    out = list_append(out, mk_tok(1, vname, 0, t.ln))
+                    if list_length(exp_ty) > 0 {
+                        out = list_append(out, mk_tok(27, ":", 0, t.ln))
+                        out = append_toks(out, exp_ty)
+                    }
+                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
+                    out = list_append(out, mk_tok(1, "__qp_res_" + int_to_string(seq), 0, t.ln))
+                    i = pr.end_pos
+                    continue
+                }
+            }
+        }
+        // Case B: `return <explore | pipe>`
+        if t.k == 10 && i + 1 < n {
+            let rhs2 = i + 1
+            if mid[rhs2].k == 1 && q42_is_explore_kw(mid[rhs2].s) && rhs2 + 1 < n && mid[rhs2 + 1].k == 22 {
+                seq = seq + 1
+                let er2 = q42_lower_explore(mid, rhs2, n, seq)
+                if !er2.ok { return LexOut(ok: false, err: er2.err, toks: List<Tok>()) }
+                out = append_toks(out, er2.toks)
+                out = list_append(out, mk_tok(10, "return", 0, t.ln))
+                out = list_append(out, mk_tok(1, "__qe_best_" + int_to_string(seq), 0, t.ln))
+                i = er2.next_pos
+                continue
+            }
+            let pp2 = q42_find_rhs_pipe(mid, rhs2, n)
+            if pp2 > rhs2 {
+                seq = seq + 1
+                let pr2 = q42_parse_pipe_stages(mid, pp2, n)
+                if !pr2.ok { return LexOut(ok: false, err: pr2.err, toks: List<Tok>()) }
+                let src_t2 = q4_slice_toks(mid, rhs2, pp2)
+                let fused2 = q42_emit_fused_pipe(src_t2, pr2.stages, List<Tok>(), seq, t.ln)
+                out = append_toks(out, fused2)
+                out = list_append(out, mk_tok(10, "return", 0, t.ln))
+                out = list_append(out, mk_tok(1, "__qp_res_" + int_to_string(seq), 0, t.ln))
+                i = pr2.end_pos
+                continue
+            }
+        }
+        // Case C: `name = <explore | pipe>` (reassignment)
+        if t.k == 1 && i + 2 < n && mid[i + 1].k == 30 {
+            let pk_a = if i > 0 { mid[i - 1].k } else { 0 }
+            if pk_a != 6 && pk_a != 16 && pk_a != 20 && pk_a != 26 {
+                let rhs3 = i + 2
+                if mid[rhs3].k == 1 && q42_is_explore_kw(mid[rhs3].s) && rhs3 + 1 < n && mid[rhs3 + 1].k == 22 {
+                    seq = seq + 1
+                    let er3 = q42_lower_explore(mid, rhs3, n, seq)
+                    if !er3.ok { return LexOut(ok: false, err: er3.err, toks: List<Tok>()) }
+                    out = append_toks(out, er3.toks)
+                    out = list_append(out, mk_tok(1, t.s, 0, t.ln))
+                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
+                    out = list_append(out, mk_tok(1, "__qe_best_" + int_to_string(seq), 0, t.ln))
+                    i = er3.next_pos
+                    continue
+                }
+                let pp3 = q42_find_rhs_pipe(mid, rhs3, n)
+                if pp3 > rhs3 {
+                    seq = seq + 1
+                    let pr3 = q42_parse_pipe_stages(mid, pp3, n)
+                    if !pr3.ok { return LexOut(ok: false, err: pr3.err, toks: List<Tok>()) }
+                    let src_t3 = q4_slice_toks(mid, rhs3, pp3)
+                    let fused3 = q42_emit_fused_pipe(src_t3, pr3.stages, List<Tok>(), seq, t.ln)
+                    out = append_toks(out, fused3)
+                    out = list_append(out, mk_tok(1, t.s, 0, t.ln))
+                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
+                    out = list_append(out, mk_tok(1, "__qp_res_" + int_to_string(seq), 0, t.ln))
+                    i = pr3.end_pos
+                    continue
+                }
+            }
+        }
+        out = list_append(out, t)
+        i = i + 1
+    }
+    return LexOut(ok: true, err: "", toks: out)
 }
 
 // =============================================================================
@@ -17565,6 +19328,7 @@ fun diag_native_hint(msg: String) -> String {
     if string_contains(msg, "QI4901") { return "检查参与比较/运算的量纲单位是否同族，非零字面量需显式标注兼容单位（如 500 万分比、50 微秒）" }
     if string_contains(msg, "QI4902") { return "五态认知字段仅允许使用 实证/直觉/假说/模糊/未知（Known/Intuition/Hypothesis/Ambiguous/Unknown），且须满足格林无旋/守恒前提" }
     if string_contains(msg, "QI4903") { return "核对格林块中的无旋/守恒律与各分支顺序，补齐前置拦截分支或修正越界输出字段" }
+    if string_contains(msg, "QI4904") { return "流式游标必须声明正整数「上限 N 步」/「max_steps N」；4D 平行试探至少需要 2 条候选路径，且带「仅取」/「where」过滤时必须提供「兜底」/「fallback」表达式" }
     return ""
 }
 

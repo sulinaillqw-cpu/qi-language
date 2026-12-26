@@ -1647,6 +1647,7 @@ fun diag_native_hint(msg: String) -> String {
     if string_contains(msg, "QI4901") { return "检查参与比较/运算的量纲单位是否同族，非零字面量需显式标注兼容单位（如 500 万分比、50 微秒）" }
     if string_contains(msg, "QI4902") { return "五态认知字段仅允许使用 实证/直觉/假说/模糊/未知（Known/Intuition/Hypothesis/Ambiguous/Unknown），且须满足格林无旋/守恒前提" }
     if string_contains(msg, "QI4903") { return "核对格林块中的无旋/守恒律与各分支顺序，补齐前置拦截分支或修正越界输出字段" }
+    if string_contains(msg, "QI4904") { return "流式游标必须声明正整数「上限 N 步」/「max_steps N」；4D 平行试探至少需要 2 条候选路径，且带「仅取」/「where」过滤时必须提供「兜底」/「fallback」表达式" }
     return ""
 }
 

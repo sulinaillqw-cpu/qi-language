@@ -1,0 +1,386 @@
+// Qi v4.0 Phase 4.2 旗舰范例 1：代码生成实时流式止损护栏（5D 意图 + 4D 游标 + 管道融合版）
+// 与 `libraries/qi_ext/code_lint/src/gen_stop_guard.qi`（v3.4，497 行）客观 A/B 决斗对照：
+//   - 用 `意图 裁决生成止损` + 5 条编译期格林守恒/无旋律锁死止损安全底线（64B->32B ABI 与 AVX-512F DLUT1 逐比特一致）
+//   - 用 `游标 止损流`（强制 `上限 4096 步` -> QI4904）自动生成 17 字段状态重装、止损锁死与有界行扫描器，彻底消除手工样板
+//   - 在 `步进` 内使用零分配有界管道 `已见声明 | 任一(名 => 名 == dname)` 替代手工 while 查重循环
+
+意图 裁决生成止损
+  升维 生成止损步帧64 {
+    块嵌套深度: 整数
+    顶层闭合次数: 整数
+    重复声明次数: 整数
+    连续重复行: 行
+    已生成行数: 行
+    最大行上限: 行
+    已遇结束符: 0..=1 标志
+    风险标志: 标志
+  }
+  降维 生成止损裁决32 {
+    动作: 0..=4 标志
+    原因码: 9200..=9299
+    放行继续位: 0..=1 标志
+    风险等级: 0..=4 标志
+  }
+  格林 {
+    无旋 (风险标志 & 8) != 0 => 动作 == 0
+    无旋 已遇结束符 != 0 => 放行继续位 == 0
+    无旋 (风险标志 & 1) != 0 => 放行继续位 == 0
+    无旋 (风险标志 & 4) != 0 => 放行继续位 == 0
+    守恒 放行继续位 == 1 仅当 最大行上限 >= 1 行 且 重复声明次数 <= 0 且 连续重复行 <= 2 行
+  }
+  预算 5微秒，权限 只读
+
+  若 (风险标志 & 8) != 0    => 生成止损裁决32(动作: 0, 原因码: 9201, 放行继续位: 0, 风险等级: 4)
+  若 最大行上限 <= 0        => 生成止损裁决32(动作: 0, 原因码: 9202, 放行继续位: 0, 风险等级: 3)
+  若 已遇结束符 != 0        => 生成止损裁决32(动作: 2, 原因码: 9210, 放行继续位: 0, 风险等级: 0)
+  若 (风险标志 & 1) != 0    => 生成止损裁决32(动作: 3, 原因码: 9220, 放行继续位: 0, 风险等级: 3)
+  若 重复声明次数 >= 1      => 生成止损裁决32(动作: 3, 原因码: 9221, 放行继续位: 0, 风险等级: 3)
+  若 (风险标志 & 2) != 0    => 生成止损裁决32(动作: 3, 原因码: 9222, 放行继续位: 0, 风险等级: 3)
+  若 连续重复行 >= 3 行     => 生成止损裁决32(动作: 3, 原因码: 9223, 放行继续位: 0, 风险等级: 3)
+  若 (风险标志 & 4) != 0    => 生成止损裁决32(动作: 0, 原因码: 9224, 放行继续位: 0, 风险等级: 4)
+  若 顶层闭合次数 >= 1 且 块嵌套深度 == 0 且 (风险标志 & 16) == 0 => 生成止损裁决32(动作: 2, 原因码: 9230, 放行继续位: 0, 风险等级: 0)
+  若 已生成行数 >= 最大行上限 => 生成止损裁决32(动作: 4, 原因码: 9240, 放行继续位: 0, 风险等级: 2)
+  其余                      => 生成止损裁决32(动作: 1, 原因码: 9200, 放行继续位: 1, 风险等级: 0)
+结束
+
+priv fun gs_is_ws(ch: Int) -> Bool {
+    return ch == 32 || ch == 9 || ch == 13
+}
+
+priv fun gs_is_ident(ch: Int) -> Bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch >= 128
+}
+
+priv fun gs_starts_at(s: String, pfx: String) -> Bool {
+    let sn = string_length(s)
+    let pn = string_length(pfx)
+    if sn < pn { return false }
+    return string_slice_chars(s, 0, pn) == pfx
+}
+
+priv fun gs_trim_left(s: String) -> String {
+    let n = string_length(s)
+    let i = 0
+    while i < n && gs_is_ws(string_char_at(s, i)) { i = i + 1 }
+    return string_slice_chars(s, i, n)
+}
+
+priv fun gs_trim_line(s: String) -> String {
+    let n = string_length(s)
+    let l = 0
+    while l < n && gs_is_ws(string_char_at(s, l)) { l = l + 1 }
+    let r = n
+    while r > l && (string_char_at(s, r - 1) == 13 || string_char_at(s, r - 1) == 10) { r = r - 1 }
+    return string_slice_chars(s, l, r)
+}
+
+priv fun gs_skip_ws_at(s: String, start: Int) -> Int {
+    let n = string_length(s)
+    let i = start
+    while i < n && gs_is_ws(string_char_at(s, i)) { i = i + 1 }
+    return i
+}
+
+priv fun gs_read_ident_end(s: String, start: Int) -> Int {
+    let n = string_length(s)
+    let i = start
+    while i < n && gs_is_ident(string_char_at(s, i)) { i = i + 1 }
+    return i
+}
+
+priv fun gs_extract_decl_name(line: String) -> String {
+    let t = gs_trim_left(line)
+    let stripping = true
+    while stripping {
+        stripping = false
+        if gs_starts_at(t, "export ") { t = gs_trim_left(string_slice_chars(t, 7, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "pub ") { t = gs_trim_left(string_slice_chars(t, 4, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "priv ") { t = gs_trim_left(string_slice_chars(t, 5, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "unsafe ") { t = gs_trim_left(string_slice_chars(t, 7, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "region ") { t = gs_trim_left(string_slice_chars(t, 7, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "async ") { t = gs_trim_left(string_slice_chars(t, 6, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "公开 ") { t = gs_trim_left(string_slice_chars(t, 3, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "异步 ") { t = gs_trim_left(string_slice_chars(t, 3, string_length(t))); stripping = true }
+    }
+    let rest = ""
+    if gs_starts_at(t, "func ") { rest = gs_trim_left(string_slice_chars(t, 5, string_length(t))) }
+    else if gs_starts_at(t, "fun ") { rest = gs_trim_left(string_slice_chars(t, 4, string_length(t))) }
+    else if gs_starts_at(t, "def ") { rest = gs_trim_left(string_slice_chars(t, 4, string_length(t))) }
+    else if gs_starts_at(t, "函数 ") { rest = gs_trim_left(string_slice_chars(t, 3, string_length(t))) }
+    else { return "" }
+    let rn = string_length(rest)
+    let e1 = gs_read_ident_end(rest, 0)
+    if e1 <= 0 { return "" }
+    let p1 = gs_skip_ws_at(rest, e1)
+    if p1 < rn {
+        let ch1 = string_char_at(rest, p1)
+        if ch1 != 40 && ch1 != 60 && gs_is_ident(ch1) {
+            let e2 = gs_read_ident_end(rest, p1)
+            let p2 = gs_skip_ws_at(rest, e2)
+            if p2 < rn && (string_char_at(rest, p2) == 40 || string_char_at(rest, p2) == 60) {
+                return string_slice_chars(rest, p1, e2)
+            }
+        }
+    }
+    return string_slice_chars(rest, 0, e1)
+}
+
+priv fun gs_line_has_code_lbrace(s: String, quote_in: Int, blk_in: Bool) -> Bool {
+    let n = string_length(s)
+    let k = 0
+    let q = quote_in
+    let b = blk_in
+    let esc = false
+    while k < n {
+        let ch = string_char_at(s, k)
+        let nx = if k + 1 < n { string_char_at(s, k + 1) } else { 0 }
+        if b {
+            if ch == 42 && nx == 47 { b = false; k = k + 2 } else { k = k + 1 }
+        } else if q != 0 {
+            if esc { esc = false; k = k + 1 }
+            else if ch == 92 { esc = true; k = k + 1 }
+            else if ch == q { q = 0; k = k + 1 }
+            else { k = k + 1 }
+        } else {
+            if ch == 47 && nx == 47 { return false }
+            if ch == 35 { return false }
+            if ch == 47 && nx == 42 { b = true; k = k + 2 }
+            else if ch == 34 || ch == 39 { q = ch; k = k + 1 }
+            else if ch == 123 { return true }
+            else { k = k + 1 }
+        }
+    }
+    return false
+}
+
+// 4D 声明式流式游标：编译器自动生成 17 字段安全重装、止损锁死（`已停止`）以及有界行/列表扫描器！
+公开 游标 止损流(最大行数: 整数)
+  上限 4096 步
+  状态 {
+    深度: 整数 = 0
+    闭合数: 整数 = 0
+    重复数: 整数 = 0
+    连重行: 整数 = 1
+    上一行: 文本 = ""
+    总行数: 整数 = 0
+    已遇结束: 整数 = 0
+    标志: 整数 = 0
+    已见声明: List<String> = List<String>()
+    在函数内: 布尔 = false
+    使用大括号: 布尔 = false
+    待开大括号: 布尔 = false
+    引号状态: 整数 = 0
+    在块注释内: 布尔 = false
+  }
+  步进(单行: 文本) {
+    if string_contains(单行, "<|endoftext|>") || string_contains(单行, "<|im_end|>") {
+      已遇结束 = 1
+    }
+    if string_contains(单行, "TODO_PLACEHOLDER") || string_contains(单行, "FIXME_STUB") {
+      标志 = 标志 | 4
+    }
+    总行数 = 总行数 + 1
+    let t = gs_trim_line(单行)
+    let tl = string_length(t)
+    if tl > 0 {
+      if 引号状态 == 0 && !在块注释内 {
+        if t == 上一行 {
+          连重行 = 连重行 + 1
+        } else {
+          上一行 = t
+          连重行 = 1
+        }
+        let dname = gs_extract_decl_name(t)
+        if string_length(dname) > 0 {
+          // 4D 零分配有界管道融合（替代手工 while 查重循环）
+          let dup = 已见声明 | 任一(名 => 名 == dname)
+          if dup {
+            重复数 = 重复数 + 1
+            标志 = 标志 | 1
+          } else {
+            已见声明 = list_append(已见声明, dname)
+          }
+          if !使用大括号 && gs_line_has_code_lbrace(t, 0, false) {
+            使用大括号 = true
+          }
+          在函数内 = true
+          if 使用大括号 {
+            待开大括号 = false
+          } else {
+            深度 = 深度 + 1
+            待开大括号 = true
+          }
+        } else if !使用大括号 && 待开大括号 {
+          let ch0 = string_char_at(t, 0)
+          let nx0 = if tl > 1 { string_char_at(t, 1) } else { 0 }
+          if ch0 == 123 {
+            使用大括号 = true
+            待开大括号 = false
+            深度 = 0
+          } else if !(ch0 == 47 && (nx0 == 47 || nx0 == 42)) && ch0 != 35 {
+            待开大括号 = false
+          }
+        }
+      }
+      let k = 0
+      let esc = false
+      let prev_word = ""
+      while k < tl {
+        let ch = string_char_at(t, k)
+        let nx = if k + 1 < tl { string_char_at(t, k + 1) } else { 0 }
+        if 在块注释内 {
+          if ch == 42 && nx == 47 { 在块注释内 = false; k = k + 2 } else { k = k + 1 }
+        } else if 引号状态 != 0 {
+          if esc { esc = false; k = k + 1 }
+          else if ch == 92 { esc = true; k = k + 1 }
+          else if ch == 引号状态 { 引号状态 = 0; k = k + 1 }
+          else { k = k + 1 }
+        } else if ch == 47 && nx == 47 {
+          k = tl
+        } else if ch == 35 {
+          k = tl
+        } else if ch == 47 && nx == 42 {
+          在块注释内 = true; k = k + 2
+        } else if ch == 34 || ch == 39 {
+          引号状态 = ch; k = k + 1
+        } else if 使用大括号 {
+          if ch == 123 {
+            深度 = 深度 + 1
+          } else if ch == 125 && 深度 > 0 {
+            深度 = 深度 - 1
+            if 深度 == 0 && 在函数内 {
+              闭合数 = 闭合数 + 1
+              在函数内 = false
+              if 闭合数 >= 2 { 标志 = 标志 | 2 }
+            }
+          }
+          k = k + 1
+        } else if gs_is_ident(ch) {
+          let ws = k
+          while k < tl && gs_is_ident(string_char_at(t, k)) { k = k + 1 }
+          let word = string_slice_chars(t, ws, k)
+          if 在函数内 {
+            if word == "if" || word == "while" || word == "for" || word == "match" ||
+                word == "如果" || word == "循环" || (prev_word == "unsafe" && word == "do") {
+              深度 = 深度 + 1
+            } else if word == "end" || word == "结束" {
+              if 深度 > 0 {
+                深度 = 深度 - 1
+                if 深度 == 0 {
+                  闭合数 = 闭合数 + 1
+                  在函数内 = false
+                  if 闭合数 >= 2 { 标志 = 标志 | 2 }
+                }
+              }
+            }
+          }
+          prev_word = word
+        } else {
+          k = k + 1
+        }
+      }
+    }
+  }
+  裁决 生成止损裁决32 = 裁决生成止损(生成止损步帧64(
+    块嵌套深度: 深度,
+    顶层闭合次数: 闭合数,
+    重复声明次数: 重复数,
+    连续重复行: 连重行,
+    已生成行数: 总行数,
+    最大行上限: 最大行数,
+    已遇结束符: 已遇结束,
+    风险标志: if 引号状态 != 0 { 标志 | 16 } else { 标志 }
+  ))
+  停止条件 裁决.动作 != 1
+  初始裁决 生成止损裁决32(动作: 1, 原因码: 9200, 放行继续位: 1, 风险等级: 0)
+结束
+
+公开 函数 裁决生成止损回放(
+    深度: 整数, 闭合: 整数, 重复: 整数, 连重: 整数, 行数: 整数, 上限: 整数, 结束符: 整数, 标志: 整数
+) -> 整数 {
+    令 裁: 生成止损裁决32 = 裁决生成止损(生成止损步帧64(
+        块嵌套深度: 深度, 顶层闭合次数: 闭合, 重复声明次数: 重复, 连续重复行: 连重,
+        已生成行数: 行数, 最大行上限: 上限, 已遇结束符: 结束符, 风险标志: 标志
+    ))
+    返回 裁.动作 * 1000000 + 裁.原因码
+}
+
+公开 函数 main() -> 整数 {
+    // 1..19 完整复验生产 `gen_stop_guard_test.qi` 全部 19 组断言（全走编译器自动生成的 `止损流_*`！）
+    let s1 = 止损流_全扫行("func add(a: Int, b: Int) -> Int\n    return a + b\n", 64)
+    assert(s1.动作 == 1 && s1.原因码 == 9200 && s1.放行继续位 == 1)
+
+    let s2 = 止损流_全扫行("func add(a: Int, b: Int) -> Int\n    if a > 0 then\n        return a\n    end\n    return b\nend\n", 64)
+    assert(s2.动作 == 2 && s2.原因码 == 9230 && s2.放行继续位 == 0)
+
+    let s3 = 止损流_全扫行("func add(a: Int) -> Int\n    return a\nend\nfunc add(a: Int) -> Int\n    return a + 1\n", 64)
+    assert(s3.动作 == 3 && s3.原因码 == 9220 && s3.放行继续位 == 0)
+
+    let s4 = 止损流_全扫行("pub fun f(x: Int) -> Int {\n    if x > 0 {\n        return x\n    }\n    return 0\n}\n", 64)
+    assert(s4.动作 == 2 && s4.原因码 == 9230 && s4.放行继续位 == 0)
+
+    let s5 = 止损流_全扫行("func x() -> Int\n    return 1<|im_end|>", 64)
+    assert(s5.动作 == 2 && s5.原因码 == 9210 && s5.放行继续位 == 0)
+
+    let s6 = 止损流_全扫行("func x() -> Int\n    // TODO_PLACEHOLDER\n", 64)
+    assert(s6.动作 == 0 && s6.原因码 == 9224 && s6.放行继续位 == 0)
+
+    let s7 = 止损流_全扫行("func my_abs(x: Int) -> Int\n    if x < 0 then return -x end\n    return x\nend\n", 64)
+    assert(s7.动作 == 2 && s7.原因码 == 9230 && s7.放行继续位 == 0)
+
+    let s8 = 止损流_全扫行("pub fun fmt() -> String {\n    // fake }\n    let a = \"}\" // comment }\n    /* multi\n       line } */\n    return a\n", 64)
+    assert(s8.动作 == 1 && s8.原因码 == 9200 && s8.放行继续位 == 1)
+
+    let s9 = 止损流_全扫行("pub fun allman() -> Int\n{\n    let s = \"}\"\n    return 42\n}\n", 64)
+    assert(s9.动作 == 2 && s9.原因码 == 9230 && s9.放行继续位 == 0)
+
+    let s10 = 止损流_全扫行("func bad_str() -> String\n    return \"hello\nend\n", 64)
+    assert(s10.动作 == 1 && s10.原因码 == 9200 && s10.放行继续位 == 1)
+
+    let s11 = 止损流_全扫行("func use_words() -> String\n    let endpoint = \"end\"\n    // end\n", 64)
+    assert(s11.动作 == 1 && s11.原因码 == 9200 && s11.放行继续位 == 1)
+
+    let s12 = 止损流_全扫行("pub fun id(x: Int) -> Int { return x }\npub fun id(x: Int) -> Int { return x + 1 }\n", 64)
+    assert(s12.动作 == 3 && s12.原因码 == 9220 && s12.放行继续位 == 0)
+
+    let s13 = 止损流_全扫行("func a() -> Int\n    return 1\nend\nlet s = \"unclosed", 64)
+    assert(s13.动作 == 1 && s13.原因码 == 9200 && s13.放行继续位 == 1)
+
+    // 14. 首个闭合即停（`止损流_扫行`）：防止尾部未闭合 `func main()` 抬高深度
+    let trailing_main = "func foo() -> Int\n    return 1\nend\nfunc main() -> Int\n    var x = 1"
+    let s14 = 止损流_扫行(trailing_main, 64)
+    assert(s14.动作 == 2 && s14.原因码 == 9230 && s14.放行继续位 == 0)
+
+    // 15. 逐行流式游标推进 + 编译器自动锁死（`止损流_推进` / `止损流_已停止`）
+    let cur = 止损流_新建(64)
+    let st1 = 止损流_推进(cur, "func foo() -> Int")
+    assert(!止损流_已停止(st1.游标) && st1.裁决.动作 == 1 && st1.裁决.原因码 == 9200)
+    let st2 = 止损流_推进(st1.游标, "    return 1")
+    assert(!止损流_已停止(st2.游标) && st2.裁决.动作 == 1 && st2.裁决.原因码 == 9200)
+    let st3 = 止损流_推进(st2.游标, "end")
+    assert(止损流_已停止(st3.游标) && st3.裁决.动作 == 2 && st3.裁决.原因码 == 9230 && st3.裁决.放行继续位 == 0)
+    let st4 = 止损流_推进(st3.游标, "func main() -> Int")
+    assert(止损流_已停止(st4.游标) && st4.裁决.动作 == 2 && st4.裁决.原因码 == 9230)
+    let st5 = 止损流_推进(st4.游标, "    var x = 1")
+    assert(止损流_已停止(st5.游标) && st5.裁决.动作 == 2 && st5.裁决.原因码 == 9230)
+
+    // 16..19. `region func`、乱码返回词、多行字符串与自动生成的列表扫描器 `止损流_扫列表`
+    let s16 = 止损流_全扫行("func fib(n: Int) -> Int\n    return n\nend\nregion func fib(n: Int) -> Int\n    return n\n", 64)
+    assert(s16.动作 == 3 && s16.原因码 == 9220 && s16.放行继续位 == 0)
+
+    let s17 = 止损流_全扫行("func fib(n: Int) -> Int\n    return n\nend\nregion func f64_ fib(n: Int) -> Int\n    return n\n", 64)
+    assert(s17.动作 == 3 && s17.原因码 == 9220 && s17.放行继续位 == 0)
+
+    let s18 = 止损流_扫行("region func helper(n: Int) -> Int\n    return n + 1\n", 64)
+    assert(s18.动作 == 1 && s18.原因码 == 9200 && s18.放行继续位 == 1)
+
+    let s19 = 止损流_扫行("func msg() -> String\n    let s = \"a\nb\"\n    return s\nend\n", 64)
+    assert(s19.动作 == 2 && s19.原因码 == 9230 && s19.放行继续位 == 0)
+
+    let batch = ["func ok() -> Int", "    return 7", "end", "func bad_extra() -> Int"]
+    let s20 = 止损流_扫列表(batch, 64)
+    assert(s20.动作 == 2 && s20.原因码 == 9230 && s20.放行继续位 == 0)
+
+    println("FLOW_4D_GEN_STOP_V4_OK tests=20/20")
+    return 0
+}

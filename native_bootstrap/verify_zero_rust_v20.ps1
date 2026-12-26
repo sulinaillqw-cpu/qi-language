@@ -1949,4 +1949,63 @@ try {
     Remove-Item -Recurse -Force $TmpG33 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 33/33 ZERO-RUST ZERO-PYTHON QI V3.4+V4.0-P4.1 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [34/34] Qi v4.0 Phase 4.2 Gate (4D Bounded Flow Pipes + Streaming Cursor + Parallel Collapse + gen_stop_guard A/B Crucible + QI4904) ==="
+$TmpG34 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g34-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG34 | Out-Null
+try {
+    $exGsV4    = Join-Path $Root "examples\flow_4d_gen_stop_v4.qi"
+    $exPipesV4 = Join-Path $Root "examples\flow_4d_pipes_collapse_v4.qi"
+
+    # 34.1 Live run bilingual 4D pipes, parallel collapse, EN cursor, and 20/20 production gen_stop_guard v4.0
+    $gsRunOut = (& $QiNative run --no-cache $exGsV4 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $gsRunOut -notmatch "FLOW_4D_GEN_STOP_V4_OK tests=20/20") {
+        throw "Gate 34 flow_4d_gen_stop_v4 run failed rc=$LASTEXITCODE out=$gsRunOut"
+    }
+    $ppRunOut = (& $QiNative run --no-cache $exPipesV4 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $ppRunOut -notmatch "FLOW_4D_PIPES_COLLAPSE_V4_OK pipes=PASS explore=PASS cursor_en=PASS") {
+        throw "Gate 34 flow_4d_pipes_collapse_v4 run failed rc=$LASTEXITCODE out=$ppRunOut"
+    }
+
+    # 34.2 policy-report --json --strict green_curl + 12/12 golden replay parity + bit-exact AVX-512F DLUT1
+    $prGs4 = (& $QiNative policy-report $exGsV4 --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $prGs4.green_curl.intents_count -ne 1 -or $prGs4.green_curl.laws_checked -ne 5 -or $prGs4.green_curl.curl_vortices -ne 0 -or -not $prGs4.green_curl.irrotational) {
+        throw "Gate 34 gen_stop_v4 policy-report failed"
+    }
+    Assert-QiReplay 'examples\flow_4d_gen_stop_v4.qi' 'libraries\qi_ext\code_lint\golden_gen_stop_guard.jsonl' 12 1
+    $pccGsV4 = (& $QiNative pcc-bench $exGsV4 --fn 裁决生成止损 --items 2048 --iters 20 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $pccGsV4 -notmatch "DLUT1_PCC_OK.*code_bytes=730" -or $pccGsV4 -notmatch "tamper_3of3=PASS parity_3way=73/73 witness_arms=11/11 witness_parity=11/11") {
+        throw "Gate 34 gen_stop_v4 DLUT1/PCC failed: $pccGsV4"
+    }
+
+    # 34.3 5-bug static rejection proofs (QI4904 x4 + QI4903 x1)
+    $rawGsV4    = [System.IO.File]::ReadAllText($exGsV4)
+    $rawPipesV4 = [System.IO.File]::ReadAllText($exPipesV4)
+    $neg34 = @(
+        @{ name = "cursor_no_bound";    src = ($rawGsV4    -replace '上限 4096 步', ''); code = "QI4904" },
+        @{ name = "cursor_zero_bound";  src = ($rawGsV4    -replace '上限 4096 步', '上限 0 步'); code = "QI4904" },
+        @{ name = "explore_1_branch";   src = ($rawPipesV4 -replace 'branch right => Plan\(id: 200, latency_ms: y, risk: 0\)', ''); code = "QI4904" },
+        @{ name = "explore_no_fallback";src = ($rawPipesV4 -replace '兜底 Plan\(id: 0, latency_ms: 9999, risk: 0\)', ''); code = "QI4904" },
+        @{ name = "green_dup_deleted";  src = ($rawGsV4    -replace '若 重复声明次数 >= 1\s+=> 生成止损裁决32\(动作: 3, 原因码: 9221, 放行继续位: 0, 风险等级: 3\)', ''); code = "QI4903" }
+    )
+    foreach ($nc34 in $neg34) {
+        $nf34 = Join-Path $TmpG34 ("neg34_" + $nc34.name + ".qi")
+        [System.IO.File]::WriteAllText($nf34, $nc34.src, [System.Text.UTF8Encoding]::new($false))
+        $nr34 = (& $QiNative check --json --no-cache $nf34 2>&1 | Out-String) | ConvertFrom-Json
+        if ($nr34.ok -or $nr34.code -ne $nc34.code) {
+            throw "Gate 34 negative $($nc34.name) expected $($nc34.code), got ok=$($nr34.ok) code=$($nr34.code)"
+        }
+    }
+
+    # 34.4 explain QI4904 + spec --ai --json pillars
+    $eo34 = (& $QiNative explain QI4904 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $eo34 -notmatch "QI4904") { throw "Gate 34 explain QI4904 failed" }
+    $sp34 = (& $QiNative spec --ai --json 2>&1 | Out-String) | ConvertFrom-Json
+    if (-not ($sp34.core_pillars -contains "bounded_flow_pipes") -or -not ($sp34.core_pillars -contains "streaming_cursor_4d") -or -not ($sp34.core_pillars -contains "parallel_collapse_4d")) {
+        throw "Gate 34 spec --ai --json missing Phase 4.2 pillars"
+    }
+    Write-Host "  [V40_PHASE42_GATE_OK] gen_stop_v4=20/20 pipes+explore+cursor_en=PASS replay_12=PASS dlut1_exact=730B neg_4d_green=5/5"
+} finally {
+    Remove-Item -Recurse -Force $TmpG34 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 34/34 ZERO-RUST ZERO-PYTHON QI V3.4+V4.0-P4.2 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

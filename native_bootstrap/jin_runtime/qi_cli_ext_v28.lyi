@@ -474,6 +474,12 @@ export func cmd_explain(code: Bytes) -> Int
         out_ln("  Fix:    Reorder priority arms, add missing guard combinations, or fix the violating output expression; inspect via `qi-native policy-report <file> --json`.")
         return 0
     end
+    if eq(code, "QI4904") then
+        out_ln("[QI4904] 4D Unbounded Flow / Collapse Safety Vortex / 4D 无界流演或平行坍缩违例")
+        out_ln("  Cause:  A streaming `游标`/`cursor` omitted a positive `上限 N 步`/`max_steps N`, or `平行试探`/`explore` has <2 branches or uses `仅取`/`where` without a fail-closed `兜底`/`fallback`.")
+        out_ln("  Fix:    Declare a positive `上限 N 步`/`max_steps N` on every cursor, provide >=2 branches in `平行试探`/`explore`, and pair every `仅取`/`where` filter with `兜底`/`fallback`.")
+        return 0
+    end
     if eq(code, "QI4102") or eq(code, "-900002") or eq(code, "VM_ERR_LAYOUT_MISMATCH") or eq(code, "2") then
         out_ln("[QI4102 / -900002 / VM_ERR_LAYOUT_MISMATCH (rc=2)] Argument Type or POD Layout Mismatch / 跨语言调用参数类型或内存布局不匹配")
         out_ln("  Cause:  Host passed wrong argument count, wrong type (e.g. String passed to Int param), or wrong `@layout(c)` POD byte size.")
@@ -533,6 +539,8 @@ export func cmd_spec(as_json: Bool) -> Int
         out_ln("  * Flow:  `如果/否则如果/否则：...结束`, `重复N次：...结束`, `当条件：...结束`, `跳出`/`继续`, `增加`/`减少`, `取余`, `确认`, `输出`")
         out_ln("- 5D Intent & Static Green Curl Prover (`意图`/`升维`/`降维`/`格林`/`量纲`/`相位`/`五态`):")
         out_ln("  * Built-in + custom `量纲` units (`QI4901`), native `五态` epistemic states (`QI4902`), `无旋`/`守恒` Green laws (`QI4903`), auto-inherited `.qicart v4` `预算`/`权限`.")
+        out_ln("- 4D Bounded Flow, Streaming Cursor & Parallel Collapse (`| 筛 | 映 | 归约`, `游标`/`cursor`, `平行试探`/`explore`):")
+        out_ln("  * Single-loop zero-alloc collection pipe fusion, mandatory positive `上限 N 步`/`max_steps N` stop-locked cursors, deterministic `平行试探` collapse with fail-closed `兜底`/`fallback` (`QI4904`).")
         out_ln("- Zero-copy POD ABI: `@layout(c, size = N) pub struct ...` -> W^X x86-64 JIT & Universal AVX-512F DLUT1.")
         out_ln("- Zero-alloc text scan: `BytesView` + compile-time Auto-AC `.lybc v17` `.rodata_tbl` (AVX2 Teddy).")
         out_ln("- Policy audit & corpora: `policy-report --json --strict`, `jqc1 pack|verify`, `export-jqf1`, `pcc-bench --export-table`.")

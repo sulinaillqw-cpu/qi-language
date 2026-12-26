@@ -2998,13 +2998,22 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
         merged = list_append(merged, mk_tok(99, "", 0, 1))
     }
 
-    // Pass 0 (Qi v4.0): 5D Intent, Open Units, Native Epistemic (`五态`), Phase, & Static Green Curl Prover!
+    // Pass 0 (Qi v4.0 Phase 4.1): 5D Intent, Open Units, Native Epistemic (`五态`), Phase, & Static Green Curl Prover!
     if q4_has_v4_constructs(merged) {
         let q4p = desugar_qi_v4_pass(merged)
         if !q4p.ok {
             return q4p
         }
         merged = q4p.toks
+    }
+
+    // Pass 0.5 (Qi v4.0 Phase 4.2): 4D Bounded Flow Pipes, Declarative Streaming Cursor (`游标`), & 4D Parallel Collapse (`平行试探`)!
+    if q42_has_flow_constructs(merged) {
+        let q42p = desugar_qi_v42_flow(merged)
+        if !q42p.ok {
+            return q42p
+        }
+        merged = q42p.toks
     }
 
     // Fast 1-pass feature scan so we skip unnecessary token-stream copies!

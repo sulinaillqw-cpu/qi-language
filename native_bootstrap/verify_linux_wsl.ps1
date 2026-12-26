@@ -222,6 +222,17 @@ sed 's/晋升态: 实证/晋升态: 0/' examples/intent_5d_crucible_v4.qi > /tmp
 sed 's/granted: remaining - 50 yuan/granted: 200 yuan/' examples/intent_5d_en_v4.qi > /tmp/qi_v40_neg3.qi
 (/tmp/qi-native-linux check --json /tmp/qi_v40_neg3.qi || true) | grep -q '"code":"QI4903"'
 echo "LINUX_V40_PHASE41=OK"
+/tmp/qi-native-linux run --no-cache examples/flow_4d_gen_stop_v4.qi | grep -q 'FLOW_4D_GEN_STOP_V4_OK tests=20/20'
+/tmp/qi-native-linux run --no-cache examples/flow_4d_pipes_collapse_v4.qi | grep -q 'FLOW_4D_PIPES_COLLAPSE_V4_OK pipes=PASS explore=PASS cursor_en=PASS'
+/tmp/qi-native-linux policy-report examples/flow_4d_gen_stop_v4.qi --json --strict | grep -q '"curl_vortices":0'
+/tmp/qi-native-linux replay --source examples/flow_4d_gen_stop_v4.qi --dataset libraries/qi_ext/code_lint/golden_gen_stop_guard.jsonl --json | grep -q '"passed":12'
+/tmp/qi-native-linux pcc-bench examples/flow_4d_gen_stop_v4.qi --fn 裁决生成止损 --items 2048 | grep -q 'witness_arms=11/11 witness_parity=11/11'
+sed 's/上限 4096 步//' examples/flow_4d_gen_stop_v4.qi > /tmp/qi_v42_neg1.qi
+(/tmp/qi-native-linux check --json /tmp/qi_v42_neg1.qi || true) | grep -q '"code":"QI4904"'
+sed 's/兜底 Plan(id: 0, latency_ms: 9999, risk: 0)//' examples/flow_4d_pipes_collapse_v4.qi > /tmp/qi_v42_neg2.qi
+(/tmp/qi-native-linux check --json /tmp/qi_v42_neg2.qi || true) | grep -q '"code":"QI4904"'
+/tmp/qi-native-linux explain QI4904 | grep -q 'QI4904'
+echo "LINUX_V40_PHASE42=OK"
 "@ -replace "`r`n", "`n"
     [IO.File]::WriteAllText($BashFile, $BashTxt, [Text.UTF8Encoding]::new($false))
     $wSh = ConvertTo-WslPath $BashFile
@@ -230,7 +241,7 @@ echo "LINUX_V40_PHASE41=OK"
     $rc = $LASTEXITCODE
     $out = ($lines | Out-String).Trim()
     Write-Host $out
-    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch 'R3_CONCURRENCY_OK.*vault_hits=1000009.*live_handles=0' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_QICART_V4=OK' -or $out -notmatch 'LINUX_MEDIA_CLI=OK' -or $out -notmatch 'LINUX_V34_TRACK_A=OK' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]' -or $out -notmatch 'LINUX_V40_PHASE41=OK') {
+    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch 'R3_CONCURRENCY_OK.*vault_hits=1000009.*live_handles=0' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_QICART_V4=OK' -or $out -notmatch 'LINUX_MEDIA_CLI=OK' -or $out -notmatch 'LINUX_V34_TRACK_A=OK' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]' -or $out -notmatch 'LINUX_V40_PHASE41=OK' -or $out -notmatch 'LINUX_V40_PHASE42=OK') {
         throw "WSL2 Linux verification failed (rc=$rc)"
     }
     Write-Host "`nWSL2_LINUX_VERIFY_OK (bare-metal non-WSL Linux & ARM64 Linux remain unverified)"

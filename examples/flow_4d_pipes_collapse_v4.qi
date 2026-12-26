@@ -1,0 +1,136 @@
+// Qi v4.0 Phase 4.2 旗舰范例 2：4D 有界管道融合 + 4D 平行试探坍缩 + 双语流式游标
+// 展示：
+//   1) 单循环零中间分配有界管道（中英双语：`| 筛 | 映 | 归约 | 取前 | 计数 | 任一 | 全部` 与 `| filter | map | fold | take | count | any | all`）
+//   2) 位运算 `|` 零误伤验证
+//   3) 4D 平行分支叠加与确定性坍缩（`平行试探 ... 仅取 ... 按 最小/最大 ... 坍缩 兜底 ...` / `explore ... where ... collapse_by ... fallback ...`）
+//   4) 英文 `cursor ByteBudget`（`max_steps 128`）自动止损锁死与列表扫描
+
+pub struct Plan {
+    id: Int
+    latency_ms: Int
+    risk: Int
+}
+
+pub struct BudgetVerdict {
+    action: Int   // 1=keep_going, 2=cap_reached
+    total_bytes: Int
+}
+
+pub cursor ByteBudget(limit: Int)
+    max_steps 128
+    state {
+        total: Int = 0
+        chunks: Int = 0
+    }
+    step(chunk: Int) {
+        if chunk > 0 {
+            total = total + chunk
+            chunks = chunks + 1
+        }
+    }
+    verdict BudgetVerdict = BudgetVerdict(
+        action: if total >= limit { 2 } else { 1 },
+        total_bytes: total
+    )
+    stop_when verdict.action != 1
+    init_verdict BudgetVerdict(action: 1, total_bytes: 0)
+end
+
+fun choose_best_plan(base_lat: Int, max_risk: Int) -> Plan {
+    return 平行试探 {
+        路径 远端重模型 => Plan(id: 1, latency_ms: base_lat + 80, risk: 1)
+        路径 本地快核   => Plan(id: 2, latency_ms: base_lat + 12, risk: 2)
+        路径 激进捷径   => Plan(id: 3, latency_ms: base_lat + 3,  risk: 5)
+    } 仅取(案 => 案.risk <= max_risk) 按 最小(案 => 案.latency_ms) 坍缩 兜底 Plan(id: 0, latency_ms: 9999, risk: 0)
+}
+
+fun choose_en_max(a: Int, b: Int, c: Int) -> Plan {
+    let best = explore {
+        branch alpha => Plan(id: 10, latency_ms: a, risk: 1)
+        branch beta  => Plan(id: 20, latency_ms: b, risk: 4)
+        branch gamma => Plan(id: 30, latency_ms: c, risk: 2)
+    } where(p => p.risk <= 2) collapse_by max(p => p.latency_ms) fallback Plan(id: 0, latency_ms: 0, risk: 0)
+    return best
+}
+
+fun choose_unfiltered(x: Int, y: Int) -> Plan {
+    return explore {
+        branch left  => Plan(id: 100, latency_ms: x, risk: 0)
+        branch right => Plan(id: 200, latency_ms: y, risk: 0)
+    } collapse_by min(p => p.latency_ms)
+}
+
+pub fun main() -> Int {
+    // 1. 中文单循环零分配有界管道（多行 + 筛/映/归约/取前/计数/任一/全部）
+    let scores = [12, 45, 78, 91, 33, 88, 60]
+    let top_sum = scores
+        | 筛(分 => 分 >= 50)
+        | 映(分 => 分 * 2)
+        | 归约(0, (总, 值) => 总 + 值)
+    // >=50: 78, 91, 88, 60 -> *2: 156 + 182 + 176 + 120 = 634
+    assert(top_sum == 634)
+
+    let first2: List<Int> = scores | 筛(x => x >= 60) | 取前(2) | 映(x => x + 1)
+    assert(list_length(first2) == 2 && first2[0] == 79 && first2[1] == 92)
+
+    let hi_cnt = scores | 筛(x => x >= 80) | 计数
+    assert(hi_cnt == 2)
+    let has_90 = scores | 任一(x => x >= 90)
+    assert(has_90)
+    let all_pos = scores | 全部(x => x > 0)
+    assert(all_pos)
+    let all_hi = scores | 全部(x => x >= 50)
+    assert(!all_hi)
+
+    // 2. 英文单循环有界管道 + 字符串列表显式收集
+    let en_sum = scores | filter(x => x < 50) | map(x => x + 10) | fold(0, (acc, v) => acc + v)
+    // <50: 12, 45, 33 -> +10: 22 + 55 + 43 = 120
+    assert(en_sum == 120)
+    let en_cnt = scores | filter(x => x >= 60) | take(3) | count
+    assert(en_cnt == 3)
+    let en_any = scores | any(x => x == 88)
+    assert(en_any)
+    let en_all = scores | all(x => x < 100)
+    assert(en_all)
+
+    let words = ["ok", "warn", "error", "fatal"]
+    let alerts: List<String> = words | filter(w => string_length(w) >= 4) | take(2)
+    assert(list_length(alerts) == 2 && alerts[0] == "warn" && alerts[1] == "error")
+
+    // 3. 位运算 `|` 零误伤校验
+    let bit_a = 5
+    let bit_b = bit_a | 2
+    assert(bit_b == 7)
+
+    // 4. 4D 平行试探坍缩（安全胜出 + 全部淘汰时强制兜底 + 英文无过滤最小坍缩）
+    let p_fast = choose_best_plan(10, 2)
+    assert(p_fast.id == 2 && p_fast.latency_ms == 22)
+    let p_strict = choose_best_plan(10, 1)
+    assert(p_strict.id == 1 && p_strict.latency_ms == 90)
+    let p_fb = choose_best_plan(10, 0)
+    assert(p_fb.id == 0 && p_fb.latency_ms == 9999)
+
+    let e_max = choose_en_max(40, 999, 65)
+    assert(e_max.id == 30 && e_max.latency_ms == 65)
+    let e_min = choose_unfiltered(50, 20)
+    assert(e_min.id == 200 && e_min.latency_ms == 20)
+    let e_tie = choose_unfiltered(30, 30)
+    assert(e_tie.id == 100)
+
+    // 5. 英文流式 `cursor ByteBudget` 自动止损锁死 + 列表扫描
+    let c0 = ByteBudget_new(100)
+    let b1 = ByteBudget_step(c0, 40)
+    assert(!ByteBudget_is_stopped(b1.cursor) && b1.verdict.action == 1 && b1.verdict.total_bytes == 40)
+    let b2 = ByteBudget_step(b1.cursor, 70)
+    assert(ByteBudget_is_stopped(b2.cursor) && b2.verdict.action == 2 && b2.verdict.total_bytes == 110)
+    // Subsequent step MUST be locked (total stays 110, NOT 160!)
+    let b3 = ByteBudget_step(b2.cursor, 50)
+    assert(ByteBudget_is_stopped(b3.cursor) && b3.verdict.action == 2 && b3.verdict.total_bytes == 110)
+
+    let chunks = [30, 30, 50, 999]
+    let bv = ByteBudget_scan_list(chunks, 100)
+    assert(bv.action == 2 && bv.total_bytes == 110)
+
+    println("FLOW_4D_PIPES_COLLAPSE_V4_OK pipes=PASS explore=PASS cursor_en=PASS")
+    return 0
+}
