@@ -58,6 +58,24 @@ struct Q4GreenLaw {
     prem_toks: List<Tok>
     out_toks: List<Tok>
     raw_text: String
+    anchor_name: String
+}
+
+struct Q4AnchorRawLaw {
+    is_irrot: Bool
+    ln: Int
+    raw_toks: List<Tok>
+    raw_text: String
+}
+
+struct Q4BulkAnchor {
+    name: String
+    ln: Int
+    max_budget_us: Int
+    has_allow_caps: Bool
+    allow_caps_mask: Int
+    forbid_caps_mask: Int
+    laws: List<Q4AnchorRawLaw>
 }
 
 struct Q4Arm {
@@ -86,6 +104,7 @@ struct Q4PassOut {
     intents: List<Q4IntentMeta>
     laws_checked: Int
     vortices: List<Q4Vortex>
+    anchors: List<Q4BulkAnchor>
 }
 
 struct Q4TokRes {
@@ -173,6 +192,26 @@ fun q4_is_caps_kw(s: String) -> Bool {
     return s == "权限" || s == "caps"
 }
 
+fun q4_is_bulk_anchor_kw(s: String) -> Bool {
+    return s == "体锚" || s == "bulk_anchor"
+}
+
+fun q4_is_anchor_ref_kw(s: String) -> Bool {
+    return s == "锚定" || s == "anchor"
+}
+
+fun q4_is_max_budget_kw(s: String) -> Bool {
+    return s == "预算上限" || s == "max_budget"
+}
+
+fun q4_is_allow_caps_kw(s: String) -> Bool {
+    return s == "允许权限" || s == "allow_caps"
+}
+
+fun q4_is_forbid_caps_kw(s: String) -> Bool {
+    return s == "禁止权限" || s == "forbid_caps"
+}
+
 fun q4_is_when_tok(t: Tok) -> Bool {
     return t.k == 1 && (t.s == "若" || t.s == "when")
 }
@@ -207,11 +246,11 @@ fun q4_has_v4_constructs(toks: List<Tok>) -> Bool {
         else if tk == 23 && bd > 0 { bd = bd - 1 }
         else if tk == 1 {
             let s = toks[i].s
-            if q4_is_epistemic_type(s) {
+            if q4_is_epistemic_type(s) && i > 0 && (toks[i - 1].k == 27 || toks[i - 1].k == 29 || toks[i - 1].k == 33) {
                 return true
             }
             if bd == 0 && i + 1 < n && toks[i + 1].k == 1 {
-                if q4_is_intent_kw(s) || q4_is_unit_kw(s) || q4_is_phase_kw(s) {
+                if q4_is_intent_kw(s) || q4_is_unit_kw(s) || q4_is_phase_kw(s) || q4_is_bulk_anchor_kw(s) {
                     return true
                 }
             }
@@ -322,8 +361,8 @@ fun q4_find_field(fs: List<Q4Field>, name: String) -> Int {
 
 fun q4_cap_bit(tok: String) -> Int {
     if tok == "纯计算" || tok == "无" || tok == "pure" || tok == "none" { return 0 }
-    if tok == "只读" || tok == "读" || tok == "read" || tok == "fs.read" { return 1 }
-    if tok == "可写" || tok == "写" || tok == "write" || tok == "fs.write" { return 2 }
+    if tok == "只读" || tok == "读" || tok == "读文件" || tok == "read" || tok == "fs.read" { return 1 }
+    if tok == "可写" || tok == "写" || tok == "写文件" || tok == "write" || tok == "fs.write" { return 2 }
     if tok == "网络" || tok == "net" || tok == "network" { return 4 }
     if tok == "执行" || tok == "进程" || tok == "exec" || tok == "process" { return 8 }
     if tok == "显卡" || tok == "gpu" { return 16 }
@@ -1521,7 +1560,10 @@ fun q4_prove_green_laws(
     let li = 0
     while li < n_laws {
         let law = laws[li]
-        let code = if law.is_epistemic { "QI4902" } else { "QI4903" }
+        let is_anc = string_length(law.anchor_name) > 0
+        let code = if is_anc { "QI4905" } else if law.is_epistemic { "QI4902" } else { "QI4903" }
+        let anc_en = if is_anc { " [bulk_anchor '" + law.anchor_name + "']" } else { "" }
+        let anc_zh = if is_anc { "【体锚 " + law.anchor_name + "】" } else { "" }
         let p_bounds = List<PolBound>()
         if law.kind == 1 || law.kind == 2 {
             let pbr = pol_extract_conj_bounds(law.prem_toks, 0, list_length(law.prem_toks), law.ln)
@@ -1547,8 +1589,8 @@ fun q4_prove_green_laws(
                 if q4_bounds_sat(comb) {
                     let qv = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, comb)
                     if qv != 1 {
-                        let zh_k = if law.is_epistemic { "认知态泄漏旋涡" } else { "格林无旋违例" }
-                        let msg = code + ": Green irrotational vortex in intent '" + intent_name + "' at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + zh_k + "：第" + int_to_string(arm.ln) + "行分支破坏第" + int_to_string(law.ln) + "行无旋律)"
+                        let zh_k = if is_anc { "5D体锚跨意图无旋违例" } else if law.is_epistemic { "认知态泄漏旋涡" } else { "格林无旋违例" }
+                        let msg = code + ": Green irrotational vortex in intent '" + intent_name + "'" + anc_en + " at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + anc_zh + zh_k + "：第" + int_to_string(arm.ln) + "行分支破坏第" + int_to_string(law.ln) + "行无旋律)"
                         vs = list_append(vs, Q4Vortex(code: code, intent_name: intent_name, line: arm.ln, law_line: law.ln, message: msg))
                     }
                 }
@@ -1557,8 +1599,8 @@ fun q4_prove_green_laws(
                 let qv2 = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, rdom)
                 if qv2 != 0 {
                     if list_length(p_bounds) == 0 || !q4_bounds_imply_all(rdom, p_bounds) {
-                        let zh_k2 = if law.is_epistemic { "认知态泄漏旋涡" } else { "格林守恒前提违例" }
-                        let msg2 = code + ": Green conservation vortex in intent '" + intent_name + "' at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + zh_k2 + "：第" + int_to_string(arm.ln) + "行分支未满足守恒前提)"
+                        let zh_k2 = if is_anc { "5D体锚跨意图守恒违例" } else if law.is_epistemic { "认知态泄漏旋涡" } else { "格林守恒前提违例" }
+                        let msg2 = code + ": Green conservation vortex in intent '" + intent_name + "'" + anc_en + " at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + anc_zh + zh_k2 + "：第" + int_to_string(arm.ln) + "行分支未满足守恒前提)"
                         vs = list_append(vs, Q4Vortex(code: code, intent_name: intent_name, line: arm.ln, law_line: law.ln, message: msg2))
                     }
                 }
@@ -1566,8 +1608,8 @@ fun q4_prove_green_laws(
                 // `conserve Q`: Q MUST hold unconditionally on every reachable arm!
                 let qv3 = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, rdom)
                 if qv3 != 1 {
-                    let zh_k3 = if law.is_epistemic { "认知态守恒旋涡" } else { "格林边界守恒违例" }
-                    let msg3 = code + ": Green conservation vortex in intent '" + intent_name + "' at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + zh_k3 + "：第" + int_to_string(arm.ln) + "行分支输出违反守恒律)"
+                    let zh_k3 = if is_anc { "5D体锚跨意图边界守恒违例" } else if law.is_epistemic { "认知态守恒旋涡" } else { "格林边界守恒违例" }
+                    let msg3 = code + ": Green conservation vortex in intent '" + intent_name + "'" + anc_en + " at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + anc_zh + zh_k3 + "：第" + int_to_string(arm.ln) + "行分支输出违反守恒律)"
                     vs = list_append(vs, Q4Vortex(code: code, intent_name: intent_name, line: arm.ln, law_line: law.ln, message: msg3))
                 }
             }
@@ -1576,6 +1618,76 @@ fun q4_prove_green_laws(
         li = li + 1
     }
     return vs
+}
+
+// Helper: split disjunctive premise `P1 || P2 => Q` into conjunctive laws `P1 => Q`, `P2 => Q`!
+fun q4_append_irrot_laws(
+    laws_in: List<Q4GreenLaw>, ln: Int, is_epi: Bool, anchor_name: String,
+    prem_toks: List<Tok>, out_toks: List<Tok>, raw_txt: String
+) -> List<Q4GreenLaw> {
+    let laws = laws_in
+    let pn = list_length(prem_toks)
+    let ps = 0
+    let i = 0
+    let d = 0
+    let added = false
+    while i <= pn {
+        let sep = (i == pn) || (d == 0 && prem_toks[i].k == 48)
+        if i < pn {
+            if prem_toks[i].k == 20 || prem_toks[i].k == 24 { d = d + 1 }
+            else if prem_toks[i].k == 21 || prem_toks[i].k == 25 { d = d - 1 }
+        }
+        if sep && i > ps {
+            laws = list_append(laws, Q4GreenLaw(
+                kind: 1, ln: ln, is_epistemic: is_epi,
+                prem_toks: q4_slice_toks(prem_toks, ps, i),
+                out_toks: out_toks, raw_text: raw_txt, anchor_name: anchor_name
+            ))
+            added = true
+        }
+        if sep { ps = i + 1 }
+        i = i + 1
+    }
+    if !added {
+        laws = list_append(laws, Q4GreenLaw(kind: 1, ln: ln, is_epistemic: is_epi, prem_toks: prem_toks, out_toks: out_toks, raw_text: raw_txt, anchor_name: anchor_name))
+    }
+    return laws
+}
+
+// Helper: check if all field identifiers mentioned in a bulk_anchor law exist in this intent's lift/lower fields.
+// Returns "" if all present, else the first missing field name.
+fun q4_anchor_missing_field(
+    raw_toks: List<Tok>, in_fields: List<Q4Field>, out_fields: List<Q4Field>,
+    units: List<Q4Unit>, consts: List<Q4Const>
+) -> String {
+    let n = list_length(raw_toks)
+    let i = 0
+    while i < n {
+        let t = raw_toks[i]
+        if t.k == 1 {
+            let pk = if i > 0 { raw_toks[i - 1].k } else { 0 }
+            let s = t.s
+            if pk != 28 && !q4_is_only_if_kw(s) && s != "且" && s != "或" && s != "非" && s != "true" && s != "false" && s != "真" && s != "假" {
+                if q4_find_unit(units, s) < 0 && q4_find_const(consts, s) < 0 {
+                    if q4_find_field(in_fields, s) < 0 && q4_find_field(out_fields, s) < 0 {
+                        return s
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fun q4_find_anchor(anchors: List<Q4BulkAnchor>, name: String) -> Int {
+    let i = 0
+    let n = list_length(anchors)
+    while i < n {
+        if anchors[i].name == name { return i }
+        i = i + 1
+    }
+    return -1
 }
 
 // =============================================================================
@@ -1702,8 +1814,9 @@ fun q4_law_mentions_epistemic(toks: List<Tok>, in_fields: List<Q4Field>, out_fie
 fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
     let empty_intents = List<Q4IntentMeta>()
     let empty_v = List<Q4Vortex>()
+    let empty_a = List<Q4BulkAnchor>()
     if !q4_has_v4_constructs(toks) {
-        return Q4PassOut(ok: true, err: "", toks: toks, intents: empty_intents, laws_checked: 0, vortices: empty_v)
+        return Q4PassOut(ok: true, err: "", toks: toks, intents: empty_intents, laws_checked: 0, vortices: empty_v, anchors: empty_a)
     }
     let n = list_length(toks)
     let units = q4_builtin_units()
@@ -1713,6 +1826,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
     let emitted_consts = q4_collect_existing_consts(toks)
     let intents = List<Q4IntentMeta>()
     let vortices = List<Q4Vortex>()
+    let anchors = List<Q4BulkAnchor>()
     let laws_checked = 0
     let out = List<Tok>()
 
@@ -1750,7 +1864,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                     let base_i = q4_find_unit(units, toks[p + 1].s)
                     if base_i < 0 || mul <= 0 {
                         let em = "QI4901: invalid scaled unit definition for '" + uname + "' at line " + int_to_string(uln)
-                        if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                         vortices = list_append(vortices, Q4Vortex(code: "QI4901", intent_name: "<unit>", line: uln, law_line: 0, message: em))
                     } else {
                         let bu = units[base_i]
@@ -1825,6 +1939,95 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
             continue
         }
 
+        // Top-level `[pub|公开] 体锚/bulk_anchor <Name> { ... }` (5D Bulk Cross-Intent Invariant Anchor -> QI4905!)
+        let is_pub_anc = (brace_depth == 0 && t.k == 14 && i + 3 < n && toks[i + 1].k == 1 && q4_is_bulk_anchor_kw(toks[i + 1].s) && toks[i + 2].k == 1 && toks[i + 3].k == 22)
+        let is_bare_anc = (brace_depth == 0 && t.k == 1 && q4_is_bulk_anchor_kw(t.s) && i + 2 < n && toks[i + 1].k == 1 && toks[i + 2].k == 22)
+        if is_pub_anc || is_bare_anc {
+            let aln = t.ln
+            let anm = toks[if is_pub_anc { i + 2 } else { i + 1 }].s
+            let lb_pos = if is_pub_anc { i + 3 } else { i + 2 }
+            let rb_pos = find_matching_tok(toks, lb_pos, 22, 23)
+            if rb_pos < 0 {
+                let em_a = "QI4905: unterminated bulk_anchor/体锚 '" + anm + "' at line " + int_to_string(aln)
+                return Q4PassOut(ok: false, err: em_a, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors)
+            }
+            let a_max_us = 0
+            let a_has_allow = false
+            let a_allow_mask = 0
+            let a_forbid_mask = 0
+            let a_laws = List<Q4AnchorRawLaw>()
+            let ap = lb_pos + 1
+            while ap < rb_pos {
+                let at = toks[ap]
+                if at.k == 58 || at.k == 26 { ap = ap + 1; continue }
+                if at.k == 1 && q4_is_max_budget_kw(at.s) && ap + 1 < rb_pos && toks[ap + 1].k == 2 {
+                    let bv = toks[ap + 1].v
+                    let bln = at.ln
+                    ap = ap + 2
+                    if ap < rb_pos && toks[ap].k == 1 && toks[ap].ln == bln {
+                        let bui = q4_find_unit(units, toks[ap].s)
+                        if bui < 0 || units[bui].family != "time" {
+                            let em_ab = "QI4901: bulk_anchor max_budget/预算上限 at line " + int_to_string(bln) + " requires time unit, got '" + toks[ap].s + "'"
+                            if fail_on_vortex { return Q4PassOut(ok: false, err: em_ab, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
+                            vortices = list_append(vortices, Q4Vortex(code: "QI4901", intent_name: anm, line: bln, law_line: 0, message: em_ab))
+                        } else {
+                            a_max_us = bv * units[bui].scale
+                        }
+                        ap = ap + 1
+                    } else {
+                        a_max_us = bv
+                    }
+                    continue
+                }
+                if at.k == 1 && (q4_is_allow_caps_kw(at.s) || q4_is_forbid_caps_kw(at.s)) {
+                    let is_alw = q4_is_allow_caps_kw(at.s)
+                    if is_alw { a_has_allow = true }
+                    let cln_a = at.ln
+                    ap = ap + 1
+                    while ap < rb_pos && toks[ap].ln == cln_a {
+                        if toks[ap].k == 26 { ap = ap + 1; continue }
+                        if toks[ap].k == 1 {
+                            if q4_is_max_budget_kw(toks[ap].s) || q4_is_allow_caps_kw(toks[ap].s) || q4_is_forbid_caps_kw(toks[ap].s) || q4_is_irrot_kw(toks[ap].s) || q4_is_conserve_kw(toks[ap].s) { break }
+                            let cb_a = q4_cap_bit(toks[ap].s)
+                            if cb_a < 0 {
+                                let em_ac = "QI4905: unknown capability '" + toks[ap].s + "' in bulk_anchor '" + anm + "' at line " + int_to_string(cln_a)
+                                if fail_on_vortex { return Q4PassOut(ok: false, err: em_ac, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
+                                vortices = list_append(vortices, Q4Vortex(code: "QI4905", intent_name: anm, line: cln_a, law_line: 0, message: em_ac))
+                            } else if is_alw {
+                                a_allow_mask = a_allow_mask | cb_a
+                            } else {
+                                a_forbid_mask = a_forbid_mask | cb_a
+                            }
+                            ap = ap + 1
+                        } else { break }
+                    }
+                    continue
+                }
+                if at.k == 1 && (q4_is_irrot_kw(at.s) || q4_is_conserve_kw(at.s)) {
+                    let is_ir_a = q4_is_irrot_kw(at.s)
+                    let lln_a = at.ln
+                    let cs_a = ap + 1
+                    let ce_a = cs_a
+                    while ce_a < rb_pos {
+                        if toks[ce_a].k == 58 { break }
+                        if toks[ce_a].k == 1 && (q4_is_irrot_kw(toks[ce_a].s) || q4_is_conserve_kw(toks[ce_a].s) || q4_is_max_budget_kw(toks[ce_a].s) || q4_is_allow_caps_kw(toks[ce_a].s) || q4_is_forbid_caps_kw(toks[ce_a].s)) { break }
+                        ce_a = ce_a + 1
+                    }
+                    a_laws = list_append(a_laws, Q4AnchorRawLaw(is_irrot: is_ir_a, ln: lln_a, raw_toks: q4_slice_toks(toks, cs_a, ce_a), raw_text: q4_toks_preview(toks, ap, ce_a)))
+                    ap = ce_a
+                    continue
+                }
+                ap = ap + 1
+            }
+            anchors = list_append(anchors, Q4BulkAnchor(
+                name: anm, ln: aln, max_budget_us: a_max_us,
+                has_allow_caps: a_has_allow, allow_caps_mask: a_allow_mask,
+                forbid_caps_mask: a_forbid_mask, laws: a_laws
+            ))
+            i = rb_pos + 1
+            continue
+        }
+
         // Top-level `[pub|公开] 意图/intent <Name> ... 结束/end`
         let is_pub_intent = (brace_depth == 0 && t.k == 14 && i + 2 < n && toks[i + 1].k == 1 && q4_is_intent_kw(toks[i + 1].s) && toks[i + 2].k == 1)
         let is_bare_intent = (brace_depth == 0 && t.k == 1 && q4_is_intent_kw(t.s) && i + 1 < n && toks[i + 1].k == 1)
@@ -1845,7 +2048,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
             }
             if iend >= n || !q4_is_end_tok(toks[iend]) {
                 let em = "QI4901: unterminated intent '" + iname + "' starting at line " + int_to_string(iln) + " (意图块缺少「结束」/ 'end')"
-                return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+                return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors)
             }
 
             let in_is_struct = true
@@ -1858,12 +2061,27 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
             let budget_us = 0
             let caps_list = List<String>()
             let caps_mask = 0
+            let explicit_anchors = List<String>()
             let raw_laws = List<Q4GreenLaw>()
             let arms = List<Q4Arm>()
             let has_default = false
 
             while p < iend {
                 let ct = toks[p]
+                // 0. Optional `锚定 Name1, Name2` / `anchor Name1, Name2`
+                if ct.k == 1 && q4_is_anchor_ref_kw(ct.s) {
+                    let arln = ct.ln
+                    p = p + 1
+                    while p < iend && toks[p].ln == arln {
+                        if toks[p].k == 26 { p = p + 1; continue }
+                        if toks[p].k == 1 {
+                            if q4_is_lift_kw(toks[p].s) || q4_is_lower_kw(toks[p].s) || q4_is_green_kw(toks[p].s) || q4_is_budget_kw(toks[p].s) || q4_is_caps_kw(toks[p].s) || q4_is_when_tok(toks[p]) { break }
+                            explicit_anchors = list_append(explicit_anchors, toks[p].s)
+                            p = p + 1
+                        } else { break }
+                    }
+                    continue
+                }
                 // 1. `升维` / `lift`
                 if ct.k == 1 && q4_is_lift_kw(ct.s) {
                     p = p + 1
@@ -1873,7 +2091,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                         in_param = "__qi_in"
                         let bend = find_matching_tok(toks, p + 1, 22, 23)
                         if bend < 0 || bend > iend {
-                            return Q4PassOut(ok: false, err: "QI4901: unterminated lift/升维 block in intent '" + iname + "'", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+                            return Q4PassOut(ok: false, err: "QI4901: unterminated lift/升维 block in intent '" + iname + "'", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors)
                         }
                         let fp = p + 2
                         while fp < bend {
@@ -1882,7 +2100,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                                 let fnm = toks[fp].s
                                 let pf = q4_parse_field_spec(toks, fp + 2, bend, fnm, units, phase_names, phase_maxs)
                                 if !pf.ok {
-                                    if fail_on_vortex { return Q4PassOut(ok: false, err: pf.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                    if fail_on_vortex { return Q4PassOut(ok: false, err: pf.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                                     vortices = list_append(vortices, Q4Vortex(code: "QI4901", intent_name: iname, line: toks[fp].ln, law_line: 0, message: pf.err))
                                     fp = pf.next_pos
                                 } else {
@@ -1901,7 +2119,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                         in_param = toks[p].s
                         in_struct_name = in_param
                         let pf2 = q4_parse_field_spec(toks, p + 2, iend, in_param, units, phase_names, phase_maxs)
-                        if !pf2.ok { return Q4PassOut(ok: false, err: pf2.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        if !pf2.ok { return Q4PassOut(ok: false, err: pf2.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                         in_fields = list_append(in_fields, pf2.field)
                         p = pf2.next_pos
                         continue
@@ -1915,7 +2133,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                         out_struct_name = toks[p].s
                         let bend2 = find_matching_tok(toks, p + 1, 22, 23)
                         if bend2 < 0 || bend2 > iend {
-                            return Q4PassOut(ok: false, err: "QI4901: unterminated lower/降维 block in intent '" + iname + "'", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+                            return Q4PassOut(ok: false, err: "QI4901: unterminated lower/降维 block in intent '" + iname + "'", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors)
                         }
                         let fp2 = p + 2
                         while fp2 < bend2 {
@@ -1924,7 +2142,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                                 let fnm2 = toks[fp2].s
                                 let pf3 = q4_parse_field_spec(toks, fp2 + 2, bend2, fnm2, units, phase_names, phase_maxs)
                                 if !pf3.ok {
-                                    if fail_on_vortex { return Q4PassOut(ok: false, err: pf3.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                    if fail_on_vortex { return Q4PassOut(ok: false, err: pf3.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                                     vortices = list_append(vortices, Q4Vortex(code: "QI4901", intent_name: iname, line: toks[fp2].ln, law_line: 0, message: pf3.err))
                                     fp2 = pf3.next_pos
                                 } else {
@@ -1942,7 +2160,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                         out_is_struct = false
                         out_struct_name = ""
                         let pf4 = q4_parse_field_spec(toks, p, iend, "result", units, phase_names, phase_maxs)
-                        if !pf4.ok { return Q4PassOut(ok: false, err: pf4.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        if !pf4.ok { return Q4PassOut(ok: false, err: pf4.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                         out_fields = list_append(out_fields, pf4.field)
                         p = pf4.next_pos
                         continue
@@ -1952,7 +2170,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                 if ct.k == 1 && q4_is_green_kw(ct.s) && p + 1 < iend && toks[p + 1].k == 22 {
                     let gend = find_matching_tok(toks, p + 1, 22, 23)
                     if gend < 0 || gend > iend {
-                        return Q4PassOut(ok: false, err: "QI4903: unterminated green/格林 block in intent '" + iname + "'", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+                        return Q4PassOut(ok: false, err: "QI4903: unterminated green/格林 block in intent '" + iname + "'", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors)
                     }
                     let gp = p + 2
                     while gp < gend {
@@ -1976,7 +2194,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                                 while ar < ce && toks[ar].k != 52 { ar = ar + 1 }
                                 if ar <= cs || ar + 1 >= ce {
                                     let em = "QI4903: invalid irrotational/无旋 clause at line " + int_to_string(lln) + " (应写作: 无旋 <前提> => <输出约束>)"
-                                    if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                    if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                                     vortices = list_append(vortices, Q4Vortex(code: "QI4903", intent_name: iname, line: lln, law_line: lln, message: em))
                                 } else {
                                     let pr = q4_rewrite_bool_expr(toks, cs, ar, iname, in_is_struct, in_struct_name, in_param, in_fields, units, consts, false)
@@ -1992,13 +2210,13 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                                     }
                                     let qr = q4_rewrite_bool_expr(toks, ar + 1, ce, iname, in_is_struct, out_struct_name, in_param, both_ir, units, consts, true)
                                     if !pr.ok {
-                                        if fail_on_vortex { return Q4PassOut(ok: false, err: pr.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                        if fail_on_vortex { return Q4PassOut(ok: false, err: pr.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                                         vortices = list_append(vortices, pr.vortices[0])
                                     } else if !qr.ok {
-                                        if fail_on_vortex { return Q4PassOut(ok: false, err: qr.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                        if fail_on_vortex { return Q4PassOut(ok: false, err: qr.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                                         vortices = list_append(vortices, qr.vortices[0])
                                     } else {
-                                        raw_laws = list_append(raw_laws, Q4GreenLaw(kind: 1, ln: lln, is_epistemic: law_epi, prem_toks: pr.toks, out_toks: qr.toks, raw_text: raw_txt))
+                                        raw_laws = q4_append_irrot_laws(raw_laws, lln, law_epi, "", pr.toks, qr.toks, raw_txt)
                                     }
                                 }
                             } else {
@@ -2014,13 +2232,13 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                                     let qr2 = q4_rewrite_bool_expr(toks, cs, oi_pos, iname, in_is_struct, out_struct_name, in_param, out_fields, units, consts, true)
                                     let pr2 = q4_rewrite_bool_expr(toks, oi_pos + 1, ce, iname, in_is_struct, in_struct_name, in_param, in_fields, units, consts, false)
                                     if !qr2.ok {
-                                        if fail_on_vortex { return Q4PassOut(ok: false, err: qr2.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                        if fail_on_vortex { return Q4PassOut(ok: false, err: qr2.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                                         vortices = list_append(vortices, qr2.vortices[0])
                                     } else if !pr2.ok {
-                                        if fail_on_vortex { return Q4PassOut(ok: false, err: pr2.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                        if fail_on_vortex { return Q4PassOut(ok: false, err: pr2.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                                         vortices = list_append(vortices, pr2.vortices[0])
                                     } else {
-                                        raw_laws = list_append(raw_laws, Q4GreenLaw(kind: 2, ln: lln, is_epistemic: law_epi, prem_toks: pr2.toks, out_toks: qr2.toks, raw_text: raw_txt))
+                                        raw_laws = list_append(raw_laws, Q4GreenLaw(kind: 2, ln: lln, is_epistemic: law_epi, prem_toks: pr2.toks, out_toks: qr2.toks, raw_text: raw_txt, anchor_name: ""))
                                     }
                                 } else {
                                     // `守恒 out_f <op> in_f_or_const`: check unit compatibility across boundary!
@@ -2036,10 +2254,10 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                                     }
                                     let qr3 = q4_rewrite_bool_expr(toks, cs, ce, iname, in_is_struct, out_struct_name, in_param, both_fields, units, consts, true)
                                     if !qr3.ok {
-                                        if fail_on_vortex { return Q4PassOut(ok: false, err: qr3.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                        if fail_on_vortex { return Q4PassOut(ok: false, err: qr3.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                                         vortices = list_append(vortices, qr3.vortices[0])
                                     } else {
-                                        raw_laws = list_append(raw_laws, Q4GreenLaw(kind: 3, ln: lln, is_epistemic: law_epi, prem_toks: List<Tok>(), out_toks: qr3.toks, raw_text: raw_txt))
+                                        raw_laws = list_append(raw_laws, Q4GreenLaw(kind: 3, ln: lln, is_epistemic: law_epi, prem_toks: List<Tok>(), out_toks: qr3.toks, raw_text: raw_txt, anchor_name: ""))
                                     }
                                 }
                             }
@@ -2060,7 +2278,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                         let bui = q4_find_unit(units, toks[p].s)
                         if bui < 0 || units[bui].family != "time" {
                             let em = "QI4901: budget/预算 at line " + int_to_string(bln) + " requires a time unit (微秒/us, 毫秒/ms, 秒/s), got '" + toks[p].s + "'"
-                            if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                            if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                             vortices = list_append(vortices, Q4Vortex(code: "QI4901", intent_name: iname, line: bln, law_line: 0, message: em))
                         } else {
                             budget_us = bval * units[bui].scale
@@ -2083,7 +2301,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                             let cb = q4_cap_bit(toks[p].s)
                             if cb < 0 {
                                 let em = "QI4901: unknown capability '" + toks[p].s + "' at line " + int_to_string(cln) + " (支持: 纯计算/只读/可写/网络/执行/显卡/音频/模型 或 pure/read/write/net/exec/gpu/audio/model)"
-                                if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                                if fail_on_vortex { return Q4PassOut(ok: false, err: em, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                                 vortices = list_append(vortices, Q4Vortex(code: "QI4901", intent_name: iname, line: cln, law_line: 0, message: em))
                             } else {
                                 caps_mask = caps_mask | cb
@@ -2111,7 +2329,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                         ar = ar + 1
                     }
                     if ar >= iend {
-                        return Q4PassOut(ok: false, err: "QI4802: expected '=>' in intent '" + iname + "' arm at line " + int_to_string(wln), toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+                        return Q4PassOut(ok: false, err: "QI4802: expected '=>' in intent '" + iname + "' arm at line " + int_to_string(wln), toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors)
                     }
                     let es = ar + 1
                     let ee = es
@@ -2123,14 +2341,14 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                     }
                     let rw_c = q4_rewrite_bool_expr(toks, cs, ar, iname, in_is_struct, in_struct_name, in_param, in_fields, units, consts, false)
                     if !rw_c.ok {
-                        if fail_on_vortex { return Q4PassOut(ok: false, err: rw_c.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        if fail_on_vortex { return Q4PassOut(ok: false, err: rw_c.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                         if list_length(rw_c.vortices) > 0 { vortices = list_append(vortices, rw_c.vortices[0]) }
                         p = ee
                         continue
                     }
                     let rw_o = q4_rewrite_output_expr(toks, es, ee, iname, in_is_struct, in_struct_name, in_param, in_fields, out_is_struct, out_struct_name, out_fields, units, consts)
                     if !rw_o.ok {
-                        if fail_on_vortex { return Q4PassOut(ok: false, err: rw_o.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        if fail_on_vortex { return Q4PassOut(ok: false, err: rw_o.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                         if list_length(rw_o.vortices) > 0 { vortices = list_append(vortices, rw_o.vortices[0]) }
                         p = ee
                         continue
@@ -2177,7 +2395,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                     has_default = true
                     let rw_do = q4_rewrite_output_expr(toks, p + 2, iend, iname, in_is_struct, in_struct_name, in_param, in_fields, out_is_struct, out_struct_name, out_fields, units, consts)
                     if !rw_do.ok {
-                        if fail_on_vortex { return Q4PassOut(ok: false, err: rw_do.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                        if fail_on_vortex { return Q4PassOut(ok: false, err: rw_do.err, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                         if list_length(rw_do.vortices) > 0 { vortices = list_append(vortices, rw_do.vortices[0]) }
                     } else {
                         arms = list_append(arms, Q4Arm(ln: dln, is_default: true, cond_toks: List<Tok>(), out_toks: rw_do.toks))
@@ -2190,11 +2408,110 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
 
             if !has_default {
                 let em_d = "QI4801: intent '" + iname + "' at line " + int_to_string(iln) + " requires fallback arm '其余 => ...' / 'else => ...' (意图块缺少兜底分支「其余 => ...」)"
-                if fail_on_vortex { return Q4PassOut(ok: false, err: em_d, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices) }
+                if fail_on_vortex { return Q4PassOut(ok: false, err: em_d, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
                 vortices = list_append(vortices, Q4Vortex(code: "QI4801", intent_name: iname, line: iln, law_line: 0, message: em_d))
             }
 
-            // Prove ALL Green Curl laws statically!
+            // 5D Bulk Anchor (`体锚`) cross-intent propagation & ceiling enforcement (QI4905)!
+            let eai = 0
+            while eai < list_length(explicit_anchors) {
+                let ref_nm = explicit_anchors[eai]
+                if q4_find_anchor(anchors, ref_nm) < 0 {
+                    let em_nf = "QI4905: intent '" + iname + "' at line " + int_to_string(iln) + " references unknown bulk_anchor/体锚 '" + ref_nm + "' (意图引用了未声明的5D体锚「" + ref_nm + "」)"
+                    if fail_on_vortex { return Q4PassOut(ok: false, err: em_nf, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
+                    vortices = list_append(vortices, Q4Vortex(code: "QI4905", intent_name: iname, line: iln, law_line: 0, message: em_nf))
+                }
+                eai = eai + 1
+            }
+            let anc_laws_all = List<Q4GreenLaw>()
+            let ai_b = 0
+            while ai_b < list_length(anchors) {
+                let anc = anchors[ai_b]
+                let is_exp_anc = list_str_index(explicit_anchors, anc.name) >= 0
+                if anc.max_budget_us > 0 {
+                    if budget_us == 0 {
+                        budget_us = anc.max_budget_us
+                    } else if budget_us > anc.max_budget_us {
+                        let em_bg = "QI4905: intent '" + iname + "' at line " + int_to_string(iln) + " budget (" + int_to_string(budget_us) + "us) exceeds bulk_anchor '" + anc.name + "' max_budget (" + int_to_string(anc.max_budget_us) + "us) (意图预算突破5D体锚「" + anc.name + "」上限)"
+                        if fail_on_vortex { return Q4PassOut(ok: false, err: em_bg, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
+                        vortices = list_append(vortices, Q4Vortex(code: "QI4905", intent_name: iname, line: iln, law_line: anc.ln, message: em_bg))
+                    }
+                }
+                if anc.has_allow_caps && (caps_mask & anc.allow_caps_mask) != caps_mask {
+                    let em_ac2 = "QI4905: intent '" + iname + "' at line " + int_to_string(iln) + " requests capabilities (mask=" + int_to_string(caps_mask) + ") outside bulk_anchor '" + anc.name + "' allow_caps (mask=" + int_to_string(anc.allow_caps_mask) + ") (意图越权突破5D体锚「" + anc.name + "」允许权限)"
+                    if fail_on_vortex { return Q4PassOut(ok: false, err: em_ac2, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
+                    vortices = list_append(vortices, Q4Vortex(code: "QI4905", intent_name: iname, line: iln, law_line: anc.ln, message: em_ac2))
+                }
+                if anc.forbid_caps_mask != 0 && (caps_mask & anc.forbid_caps_mask) != 0 {
+                    let em_fc2 = "QI4905: intent '" + iname + "' at line " + int_to_string(iln) + " requests forbidden capability blocked by bulk_anchor '" + anc.name + "' (意图触发5D体锚「" + anc.name + "」禁止权限红线)"
+                    if fail_on_vortex { return Q4PassOut(ok: false, err: em_fc2, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
+                    vortices = list_append(vortices, Q4Vortex(code: "QI4905", intent_name: iname, line: iln, law_line: anc.ln, message: em_fc2))
+                }
+                let both_anc = List<Q4Field>()
+                let bfi_a = 0
+                while bfi_a < list_length(out_fields) { both_anc = list_append(both_anc, out_fields[bfi_a]); bfi_a = bfi_a + 1 }
+                bfi_a = 0
+                while bfi_a < list_length(in_fields) {
+                    if q4_find_field(both_anc, in_fields[bfi_a].name) < 0 { both_anc = list_append(both_anc, in_fields[bfi_a]) }
+                    bfi_a = bfi_a + 1
+                }
+                let ali = 0
+                while ali < list_length(anc.laws) {
+                    let alaw = anc.laws[ali]
+                    let miss_f = q4_anchor_missing_field(alaw.raw_toks, in_fields, out_fields, units, consts)
+                    if string_length(miss_f) > 0 {
+                        if is_exp_anc {
+                            let em_mf = "QI4905: intent '" + iname + "' at line " + int_to_string(iln) + " explicitly anchors '" + anc.name + "' but lacks field '" + miss_f + "' required by bulk law at line " + int_to_string(alaw.ln) + " (显式锚定5D体锚「" + anc.name + "」但缺少必需字段「" + miss_f + "」)"
+                            if fail_on_vortex { return Q4PassOut(ok: false, err: em_mf, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors) }
+                            vortices = list_append(vortices, Q4Vortex(code: "QI4905", intent_name: iname, line: iln, law_line: alaw.ln, message: em_mf))
+                        }
+                    } else {
+                        let al_len = list_length(alaw.raw_toks)
+                        let al_epi = q4_law_mentions_epistemic(alaw.raw_toks, in_fields, out_fields, consts)
+                        if alaw.is_irrot {
+                            let ar_a = 0
+                            while ar_a < al_len && alaw.raw_toks[ar_a].k != 52 { ar_a = ar_a + 1 }
+                            if ar_a > 0 && ar_a + 1 < al_len {
+                                let pra = q4_rewrite_bool_expr(alaw.raw_toks, 0, ar_a, iname, in_is_struct, in_struct_name, in_param, in_fields, units, consts, false)
+                                let qra = q4_rewrite_bool_expr(alaw.raw_toks, ar_a + 1, al_len, iname, in_is_struct, out_struct_name, in_param, both_anc, units, consts, true)
+                                if pra.ok && qra.ok {
+                                    anc_laws_all = q4_append_irrot_laws(anc_laws_all, alaw.ln, al_epi, anc.name, pra.toks, qra.toks, alaw.raw_text)
+                                }
+                            }
+                        } else {
+                            let oi_a = -1
+                            let oki_a = 0
+                            while oki_a < al_len {
+                                if alaw.raw_toks[oki_a].k == 1 && q4_is_only_if_kw(alaw.raw_toks[oki_a].s) { oi_a = oki_a; break }
+                                oki_a = oki_a + 1
+                            }
+                            if oi_a > 0 && oi_a + 1 < al_len {
+                                let qra2 = q4_rewrite_bool_expr(alaw.raw_toks, 0, oi_a, iname, in_is_struct, out_struct_name, in_param, out_fields, units, consts, true)
+                                let pra2 = q4_rewrite_bool_expr(alaw.raw_toks, oi_a + 1, al_len, iname, in_is_struct, in_struct_name, in_param, in_fields, units, consts, false)
+                                if qra2.ok && pra2.ok {
+                                    anc_laws_all = list_append(anc_laws_all, Q4GreenLaw(kind: 2, ln: alaw.ln, is_epistemic: al_epi, prem_toks: pra2.toks, out_toks: qra2.toks, raw_text: alaw.raw_text, anchor_name: anc.name))
+                                }
+                            } else {
+                                let qra3 = q4_rewrite_bool_expr(alaw.raw_toks, 0, al_len, iname, in_is_struct, out_struct_name, in_param, both_anc, units, consts, true)
+                                if qra3.ok {
+                                    anc_laws_all = list_append(anc_laws_all, Q4GreenLaw(kind: 3, ln: alaw.ln, is_epistemic: al_epi, prem_toks: List<Tok>(), out_toks: qra3.toks, raw_text: alaw.raw_text, anchor_name: anc.name))
+                                }
+                            }
+                        }
+                    }
+                    ali = ali + 1
+                }
+                ai_b = ai_b + 1
+            }
+            // Place 5D Bulk Anchor (`体锚`) laws FIRST so QI4905 violations are never shadowed by local laws!
+            let rli = 0
+            while rli < list_length(raw_laws) {
+                anc_laws_all = list_append(anc_laws_all, raw_laws[rli])
+                rli = rli + 1
+            }
+            raw_laws = anc_laws_all
+
+            // Prove ALL Green Curl & 5D Bulk Anchor laws statically!
             laws_checked = laws_checked + list_length(raw_laws)
             let lv = q4_prove_green_laws(iname, in_is_struct, in_param, out_is_struct, raw_laws, arms)
             let vi_l = 0
@@ -2203,7 +2520,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
                 vi_l = vi_l + 1
             }
             if fail_on_vortex && list_length(lv) > 0 {
-                return Q4PassOut(ok: false, err: lv[0].message, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+                return Q4PassOut(ok: false, err: lv[0].message, toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors)
             }
 
             // Collect 5D intent metadata for `qi.manifest/1` & `.qicart v4`!
@@ -2328,8 +2645,8 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
             continue
         }
 
-        // Replace standalone `五态` / `Epistemic` type annotation outside `意图` with `Int`
-        if t.k == 1 && q4_is_epistemic_type(t.s) {
+        // Replace standalone `五态` / `Epistemic` type annotation outside `意图` with `Int` (strictly in type positions `:`, `->`, `<` so module paths like `标准库.五态` are never touched!)
+        if t.k == 1 && q4_is_epistemic_type(t.s) && i > 0 && (toks[i - 1].k == 27 || toks[i - 1].k == 29 || toks[i - 1].k == 33) {
             out = list_append(out, mk_tok(1, "Int", 0, t.ln))
             i = i + 1
             continue
@@ -2338,7 +2655,7 @@ fun q4_desugar_and_verify(toks: List<Tok>, fail_on_vortex: Bool) -> Q4PassOut {
         out = list_append(out, t)
         i = i + 1
     }
-    return Q4PassOut(ok: true, err: "", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices)
+    return Q4PassOut(ok: true, err: "", toks: out, intents: intents, laws_checked: laws_checked, vortices: vortices, anchors: anchors)
 }
 
 fun desugar_qi_v4_pass(toks: List<Tok>) -> LexOut {
@@ -2398,21 +2715,44 @@ fun q4_intents_to_json(intents: List<Q4IntentMeta>) -> String {
     return join_str_chunks(out)
 }
 
+fun q4_anchors_to_json(anchors: List<Q4BulkAnchor>) -> String {
+    let n = list_length(anchors)
+    let out = List<String>()
+    out = list_append(out, "[")
+    let i = 0
+    while i < n {
+        if i > 0 { out = list_append(out, ",") }
+        let a = anchors[i]
+        out = list_append(out, "{\"name\":" + pol_report_json_str(a.name) + ",\"line\":" + int_to_string(a.ln) + ",\"max_budget_us\":" + int_to_string(a.max_budget_us) + ",\"allow_caps_mask\":" + int_to_string(if a.has_allow_caps { a.allow_caps_mask } else { -1 }) + ",\"forbid_caps_mask\":" + int_to_string(a.forbid_caps_mask) + ",\"laws_count\":" + int_to_string(list_length(a.laws)) + "}")
+        i = i + 1
+    }
+    out = list_append(out, "]")
+    return join_str_chunks(out)
+}
+
+fun q4_vortices_to_json(vs: List<Q4Vortex>) -> String {
+    let vc = list_length(vs)
+    let out = List<String>()
+    out = list_append(out, "[")
+    let i = 0
+    while i < vc {
+        if i > 0 { out = list_append(out, ",") }
+        let v = vs[i]
+        out = list_append(out, "{\"code\":" + pol_report_json_str(v.code) + ",\"intent\":" + pol_report_json_str(v.intent_name) + ",\"line\":" + int_to_string(v.line) + ",\"law_line\":" + int_to_string(v.law_line) + ",\"message\":" + pol_report_json_str(v.message) + "}")
+        i = i + 1
+    }
+    out = list_append(out, "]")
+    return join_str_chunks(out)
+}
+
 fun q4_green_curl_json(q4: Q4PassOut) -> String {
     let out = List<String>()
     let vc = list_length(q4.vortices)
     out = list_append(out, "{\"intents_count\":" + int_to_string(list_length(q4.intents)))
+    out = list_append(out, ",\"bulk_anchors_count\":" + int_to_string(list_length(q4.anchors)))
     out = list_append(out, ",\"laws_checked\":" + int_to_string(q4.laws_checked))
     out = list_append(out, ",\"curl_vortices\":" + int_to_string(vc))
     out = list_append(out, ",\"irrotational\":" + (if vc == 0 { "true" } else { "false" }))
-    out = list_append(out, ",\"vortices\":[")
-    let i = 0
-    while i < vc {
-        if i > 0 { out = list_append(out, ",") }
-        let v = q4.vortices[i]
-        out = list_append(out, "{\"code\":" + pol_report_json_str(v.code) + ",\"intent\":" + pol_report_json_str(v.intent_name) + ",\"line\":" + int_to_string(v.line) + ",\"law_line\":" + int_to_string(v.law_line) + ",\"message\":" + pol_report_json_str(v.message) + "}")
-        i = i + 1
-    }
-    out = list_append(out, "]}")
+    out = list_append(out, ",\"vortices\":" + q4_vortices_to_json(q4.vortices) + "}")
     return join_str_chunks(out)
 }

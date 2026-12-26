@@ -28,6 +28,7 @@ try {
     Get-ChildItem "$root/examples" -Filter '中文*.qi' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination "$pkg/examples" }
     Get-ChildItem "$root/examples" -Filter 'intent_5d_*_v4.qi' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination "$pkg/examples" }
     Get-ChildItem "$root/examples" -Filter 'flow_4d_*_v4.qi' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination "$pkg/examples" }
+    Get-ChildItem "$root/examples" -Filter 'green_5d_*_v4.qi' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination "$pkg/examples" }
     if (Test-Path "$root/examples/qi_jin_minimal_starter") {
         Copy-Item -LiteralPath "$root/examples/qi_jin_minimal_starter" -Recurse -Destination "$pkg/examples"
     }

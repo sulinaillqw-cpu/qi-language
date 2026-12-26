@@ -3128,6 +3128,17 @@ export func aot_link_and_merge(prog: Buffer, vm: Buffer, vb: Buffer, raw_sid: In
     var snap_dir: Int = load_int(vm, 160)
 
     var first_m: Int = lm_find_marker_bol(sbuf, src_base, slen, 0)
+    if first_m >= 0 then
+        # Multi-module bundles containing Qi v4.0 constructs (`intent`/`bulk_anchor`/`cursor`) must run per-module Pass 0/0.5 in 02b!
+        var vi_q4: Int = 0
+        while vi_q4 + 7 <= slen do
+            var c_q4: Int = to_int(buffer_get(sbuf, src_base + vi_q4))
+            if (c_q4 == 105 and to_int(buffer_get(sbuf, src_base + vi_q4 + 1)) == 110 and to_int(buffer_get(sbuf, src_base + vi_q4 + 2)) == 116 and to_int(buffer_get(sbuf, src_base + vi_q4 + 3)) == 101 and to_int(buffer_get(sbuf, src_base + vi_q4 + 4)) == 110 and to_int(buffer_get(sbuf, src_base + vi_q4 + 5)) == 116 and to_int(buffer_get(sbuf, src_base + vi_q4 + 6)) == 32) or (c_q4 == 99 and to_int(buffer_get(sbuf, src_base + vi_q4 + 1)) == 117 and to_int(buffer_get(sbuf, src_base + vi_q4 + 2)) == 114 and to_int(buffer_get(sbuf, src_base + vi_q4 + 3)) == 115 and to_int(buffer_get(sbuf, src_base + vi_q4 + 4)) == 111 and to_int(buffer_get(sbuf, src_base + vi_q4 + 5)) == 114 and to_int(buffer_get(sbuf, src_base + vi_q4 + 6)) == 32) or (c_q4 == 98 and vi_q4 + 12 <= slen and to_int(buffer_get(sbuf, src_base + vi_q4 + 1)) == 117 and to_int(buffer_get(sbuf, src_base + vi_q4 + 2)) == 108 and to_int(buffer_get(sbuf, src_base + vi_q4 + 3)) == 107 and to_int(buffer_get(sbuf, src_base + vi_q4 + 4)) == 95 and to_int(buffer_get(sbuf, src_base + vi_q4 + 5)) == 97) then
+                return lm_restore_snap(vm, snap_scnt, snap_dused, snap_ocnt, snap_wused, snap_lcnt, snap_ccnt, snap_dir)
+            end
+            vi_q4 = vi_q4 + 1
+        end
+    end
     var merged: Int = -1
     var empty_sid: Int = lx_dyn_str_lit(vm, "")
     if load_int(vm, 0) != 0 then

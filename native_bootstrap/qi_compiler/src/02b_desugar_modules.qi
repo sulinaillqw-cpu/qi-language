@@ -2857,9 +2857,20 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                 if !lx_m.ok {
                     return LexOut(ok: false, err: "lex(" + mname + "): " + lx_m.err, toks: List<Tok>())
                 }
+                let mod_toks = lx_m.toks
+                if q4_has_v4_constructs(mod_toks) {
+                    let q4m = desugar_qi_v4_pass(mod_toks)
+                    if !q4m.ok { return q4m }
+                    mod_toks = q4m.toks
+                }
+                if q42_has_flow_constructs(mod_toks) {
+                    let q42m = desugar_qi_v42_flow(mod_toks)
+                    if !q42m.ok { return q42m }
+                    mod_toks = q42m.toks
+                }
                 let pfx = if mname == "__entry__" { "" } else { replace_dots_with_dunder(mname) + "__" }
-                let dnames = collect_top_decl_names(lx_m.toks)
-                chunks = list_append(chunks, ModChunk(mod_name: mname, prefix: pfx, toks: lx_m.toks, decl_names: dnames))
+                let dnames = collect_top_decl_names(mod_toks)
+                chunks = list_append(chunks, ModChunk(mod_name: mname, prefix: pfx, toks: mod_toks, decl_names: dnames))
                 mod_names = list_append(mod_names, mname)
                 mod_prefixes = list_append(mod_prefixes, pfx)
                 pos = body_e
@@ -2998,22 +3009,22 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
         merged = list_append(merged, mk_tok(99, "", 0, 1))
     }
 
-    // Pass 0 (Qi v4.0 Phase 4.1): 5D Intent, Open Units, Native Epistemic (`五态`), Phase, & Static Green Curl Prover!
-    if q4_has_v4_constructs(merged) {
-        let q4p = desugar_qi_v4_pass(merged)
-        if !q4p.ok {
-            return q4p
+    // Pass 0 & 0.5 for single-module files (multi-module bundles already ran per-module above for exact namespace & 体锚 isolation!)
+    if !has_bundle {
+        if q4_has_v4_constructs(merged) {
+            let q4p = desugar_qi_v4_pass(merged)
+            if !q4p.ok {
+                return q4p
+            }
+            merged = q4p.toks
         }
-        merged = q4p.toks
-    }
-
-    // Pass 0.5 (Qi v4.0 Phase 4.2): 4D Bounded Flow Pipes, Declarative Streaming Cursor (`游标`), & 4D Parallel Collapse (`平行试探`)!
-    if q42_has_flow_constructs(merged) {
-        let q42p = desugar_qi_v42_flow(merged)
-        if !q42p.ok {
-            return q42p
+        if q42_has_flow_constructs(merged) {
+            let q42p = desugar_qi_v42_flow(merged)
+            if !q42p.ok {
+                return q42p
+            }
+            merged = q42p.toks
         }
-        merged = q42p.toks
     }
 
     // Fast 1-pass feature scan so we skip unnecessary token-stream copies!

@@ -900,13 +900,14 @@ fun bindgen_type_name(st: Comp, ty: Int) -> String {
     return "Any"
 }
 
-fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, caps_csv: String, caps_mask: Int, sig_status: String, key_id: String, intents_json: String) -> String {
+fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, caps_csv: String, caps_mask: Int, sig_status: String, key_id: String, intents_json: String, green_ok: Bool, vortices_json: String, anchors_json: String) -> String {
     let out = List<String>()
     out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.4.0-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
     out = list_append(out, escape_qi_str(art_sha))
     out = list_append(out, ",\"policy_version\":")
     out = list_append(out, if string_length(policy_ver) > 0 { escape_qi_str(policy_ver) } else { "\"\"" })
     out = list_append(out, ",\"missing_value_policy\":\"explicit_unknown_abstain\",\"missing_value\":0")
+    out = list_append(out, ",\"green_curl_ok\":" + (if green_ok { "true" } else { "false" }) + ",\"vortices\":" + vortices_json + ",\"caps_mask\":" + int_to_string(caps_mask))
     out = list_append(out, ",\"capabilities\":{\"declared\":[")
     let cn = string_length(caps_csv)
     let c_pos = 0
@@ -1064,7 +1065,7 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
         }
         fi = fi + 1
     }
-    out = list_append(out, "],\"intents_5d\":" + intents_json + "}\n")
+    out = list_append(out, "],\"bulk_anchors\":" + anchors_json + ",\"intents_5d\":" + intents_json + "}\n")
     return join_str_chunks(out)
 }
 
@@ -1154,6 +1155,9 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
         if nl >= 0 { src = string_slice_chars(src, nl + 1, string_length(src)) }
     }
     let intents_json = "[]"
+    let green_ok = true
+    let vortices_json = "[]"
+    let anchors_json = "[]"
     if emit_manifest {
         let m_tag_m = "//@@" + "MODULE:__entry__\n"
         let m_pos_m = find_marker_at_bol(src, m_tag_m, 0)
@@ -1162,6 +1166,9 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
         if lx_m.ok && q4_has_v4_constructs(lx_m.toks) {
             let q4m = q4_desugar_and_verify(lx_m.toks, false)
             intents_json = q4_intents_to_json(q4m.intents)
+            green_ok = list_length(q4m.vortices) == 0
+            vortices_json = q4_vortices_to_json(q4m.vortices)
+            anchors_json = q4_anchors_to_json(q4m.anchors)
             if string_length(caps_csv) == 0 && caps_mask == 0 {
                 let qi2 = 0
                 while qi2 < list_length(q4m.intents) {
@@ -1182,7 +1189,7 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     st = prescan_decls(st)
     if !st.ok { return "ERR:bindgen:" + st.err }
     if emit_manifest {
-        return bindgen_emit_manifest_json(st, art_sha, policy_ver, caps_csv, caps_mask, sig_status, key_id, intents_json)
+        return bindgen_emit_manifest_json(st, art_sha, policy_ver, caps_csv, caps_mask, sig_status, key_id, intents_json, green_ok, vortices_json, anchors_json)
     }
 
     let sn = list_length(st.st_names)
@@ -1648,6 +1655,7 @@ fun diag_native_hint(msg: String) -> String {
     if string_contains(msg, "QI4902") { return "五态认知字段仅允许使用 实证/直觉/假说/模糊/未知（Known/Intuition/Hypothesis/Ambiguous/Unknown），且须满足格林无旋/守恒前提" }
     if string_contains(msg, "QI4903") { return "核对格林块中的无旋/守恒律与各分支顺序，补齐前置拦截分支或修正越界输出字段" }
     if string_contains(msg, "QI4904") { return "流式游标必须声明正整数「上限 N 步」/「max_steps N」；4D 平行试探至少需要 2 条候选路径，且带「仅取」/「where」过滤时必须提供「兜底」/「fallback」表达式" }
+    if string_contains(msg, "QI4905") { return "核对顶层「体锚」/「bulk_anchor」声明的预算上限、允许/禁止权限以及跨意图无旋/守恒律，修复越界子意图或补齐显式「锚定」必需字段" }
     return ""
 }
 

@@ -1,0 +1,5 @@
+[package]
+name = "green_5d"
+version = "4.3.0"
+edition = "2026"
+description = "Qi v4.0 Phase 4.3 5D Runtime Green-Stokes Loop Gate (64B->48B POD), 5D Bulk Anchor, APW1 Anti-Phase Immunity Ledger & Jin 2.0 contract import Twin Fusion"

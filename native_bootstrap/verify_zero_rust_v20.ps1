@@ -89,8 +89,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [3/32] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
-Write-Host "=== [4/32] All 18/18 libraries/qi_ext/* Official Extension Packages ==="
-foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy", "crypto_safety", "rel_query_guard", "prosody_intent", "phys_guard")) {
+Write-Host "=== [4/35] All 19/19 libraries/qi_ext/* Official Extension Packages ==="
+foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy", "crypto_safety", "rel_query_guard", "prosody_intent", "phys_guard", "green_5d")) {
     Write-Host -NoNewline "  $pkg`: "
     $count = switch ($pkg) { 'hanzi5' {7} 'ui_workbench' {2} 'guardrails' {2} 'code_lint' {2} default {1} }
     Assert-QiSuite (Join-Path $Root "libraries\qi_ext\$pkg") $count
@@ -1191,7 +1191,8 @@ try {
     $spRaw = (& $QiNative spec --ai --json 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { throw "Gate 25 spec --ai --json failed rc=$LASTEXITCODE out=$spRaw" }
     $sp = $spRaw | ConvertFrom-Json
-    if ($sp.jin_toolchain -ne "0.59.0-self-dev" -or $sp.extensions.Count -ne 18 -or
+    if ($sp.jin_toolchain -ne "0.59.0-self-dev" -or $sp.extensions.Count -ne 19 -or
+        ($sp.extensions -notcontains "green_5d") -or
         ($sp.extensions -notcontains "phys_guard") -or ($sp.extensions -notcontains "prosody_intent") -or
         ($sp.extensions -notcontains "rel_query_guard") -or ($sp.commands -notcontains "policy-report") -or
         ($sp.commands -notcontains "jqc1") -or ($sp.commands -notcontains "export-jqf1") -or
@@ -2008,4 +2009,98 @@ try {
     Remove-Item -Recurse -Force $TmpG34 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 34/34 ZERO-RUST ZERO-PYTHON QI V3.4+V4.0-P4.2 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [35/35] Qi v4.0 Phase 4.3 Gate (5D Bulk Anchor QI4905 + green_5d APW1 + Jin 2.0 contract import POD Twin Fusion) ==="
+$TmpG35 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g35-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG35 | Out-Null
+try {
+    $g5Lib  = Join-Path $Root "libraries\qi_ext\green_5d\src\lib.qi"
+    $exTwin = Join-Path $Root "examples\green_5d_twin_fusion_v4.qi"
+
+    # 35.1 Live run twin fusion example + green_5d policy-report + 18/18 golden replay + AVX-512F DLUT1
+    $twRun = (& $QiNative run --no-cache $exTwin 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $twRun -notmatch "GREEN_5D_TWIN_FUSION_V4_OK cases=6/6") {
+        throw "Gate 35 green_5d_twin_fusion_v4 run failed rc=$LASTEXITCODE out=$twRun"
+    }
+    $pr35 = (& $QiNative policy-report $g5Lib --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $pr35.green_curl.bulk_anchors_count -ne 1 -or $pr35.green_curl.intents_count -ne 2 -or $pr35.green_curl.laws_checked -ne 10 -or $pr35.green_curl.curl_vortices -ne 0 -or -not $pr35.green_curl.irrotational) {
+        throw "Gate 35 green_5d policy-report failed"
+    }
+    Assert-QiReplay 'libraries\qi_ext\green_5d\src\lib.qi' 'libraries\qi_ext\green_5d\golden_green_5d.jsonl' 18 1
+    $pcc35 = (& $QiNative pcc-bench $g5Lib --fn 裁决格林闭环 --items 2048 --iters 20 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $pcc35 -notmatch "DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]" -or $pcc35 -notmatch "tamper_3of3=PASS parity_3way=73/73 witness_arms=17/17 witness_parity=17/17") {
+        throw "Gate 35 green_5d DLUT1/PCC failed: $pcc35"
+    }
+
+    # 35.2 5/5 5D Bulk Anchor (QI4905) static rejection proofs
+    $rawG5  = [System.IO.File]::ReadAllText($g5Lib)
+    $rawTw  = [System.IO.File]::ReadAllText($exTwin)
+    $missF35 = ($rawTw -split '意图 green_commit_gate')[0] + "意图 漏字段子意图`n  锚定 硅片隔离红线`n  升维 简帧16 {`n    认知态: 五态`n    环流旋度: 0..=100000 万分比`n  }`n  降维 简裁16 {`n    动作: 0..=5 标志`n    放行提交位: 0..=1 标志`n  }`n  预算 10微秒，权限 只读`n  其余 => 简裁16(动作: 2, 放行提交位: 0)`n结束`n"
+    $neg35 = @(
+        @{ name = "budget_exceed";    src = ($rawG5 -replace '预算 20微秒，权限 只读', '预算 80微秒，权限 只读') },
+        @{ name = "forbid_gpu_cap";   src = ($rawG5 -replace '预算 20微秒，权限 只读', '预算 20微秒，权限 只读, 显卡') },
+        @{ name = "bulk_apw_viol";    src = ($rawG5 -replace '若 反相命中 != 0\s+=> 格林裁决48\(动作: 3, 原因码: 9520, 放行提交位: 0, 输出五态: 未知, 写反相位: 0, 风险等级: 3\)', '若 反相命中 != 0 => 格林裁决48(动作: 1, 原因码: 9520, 放行提交位: 1, 输出五态: 未知, 写反相位: 0, 风险等级: 3)') },
+        @{ name = "intent2_epi_viol"; src = ($rawG5 -replace '若 认知态 == 模糊\s+=> 反相槽裁决24\(槽动作: 2, 原因码: 9553, 放行提交位: 0\)', '若 认知态 == 模糊 => 反相槽裁决24(槽动作: 1, 原因码: 9553, 放行提交位: 1)') },
+        @{ name = "missing_field";    src = $missF35 }
+    )
+    foreach ($nc35 in $neg35) {
+        $nf35 = Join-Path $TmpG35 ("neg35_" + $nc35.name + ".qi")
+        [System.IO.File]::WriteAllText($nf35, $nc35.src, [System.Text.UTF8Encoding]::new($false))
+        $nr35 = (& $QiNative check --json --no-cache $nf35 2>&1 | Out-String) | ConvertFrom-Json
+        if ($nr35.ok -or $nr35.code -ne "QI4905") {
+            throw "Gate 35 negative $($nc35.name) expected QI4905, got ok=$($nr35.ok) code=$($nr35.code)"
+        }
+    }
+
+    # 35.3 explain QI4905 + spec --ai --json + qi.manifest/1 Jin 2.0 alignment
+    $eo35 = (& $QiNative explain QI4905 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $eo35 -notmatch "QI4905") { throw "Gate 35 explain QI4905 failed" }
+    $sp35 = (& $QiNative spec --ai --json 2>&1 | Out-String) | ConvertFrom-Json
+    if (-not ($sp35.core_pillars -contains "bulk_anchor_5d") -or -not ($sp35.core_pillars -contains "green_5d_apw1") -or -not ($sp35.core_pillars -contains "jin2_contract_fusion")) {
+        throw "Gate 35 spec --ai --json missing Phase 4.3 pillars"
+    }
+
+    # 35.4 Live cross-compiler Qi v4.0 (.qicart v4 + qi.manifest/1) -> Jin 2.0 `contract import` zero-copy POD fusion + poisoned manifest reject!
+    $jinRoot35 = & (Join-Path $Root "scripts\resolve-jin.ps1") -ProjectRoot $Root
+    $lyi35 = Join-Path $jinRoot35 "bin\lyi.exe"
+    $priv35 = Join-Path $TmpG35 "t35.priv"
+    $pub35  = Join-Path $TmpG35 "t35.pub"
+    $cart35 = Join-Path $TmpG35 "green_5d_contract.qicart"
+    $man35  = Join-Path $TmpG35 "green_5d_contract.manifest.json"
+    & $QiNative cartridge keygen --private $priv35 --public $pub35 --force | Out-Null
+    $pk35 = (& $QiNative cartridge pack --format v4 --id g35-twin --version 4.3.0 --version-seq 1 --revocation-epoch 1 --source $exTwin --entry green_commit_gate --sign-key $priv35 --out $cart35 --force --json 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $pk35.ok -or $pk35.schema_version -ne 4 -or $pk35.cap_mask -ne 1 -or $pk35.timeout_ms -ne 1) {
+        throw "Gate 35 pack v4 twin contract failed"
+    }
+    $man35Raw = (& $QiNative bindgen $exTwin --lang manifest --policy-version 4.3.0 2>&1 | Out-String).Trim()
+    [System.IO.File]::WriteAllText($man35, $man35Raw, [System.Text.UTF8Encoding]::new($false))
+    $man35Obj = $man35Raw | ConvertFrom-Json
+    if (-not $man35Obj.green_curl_ok -or $man35Obj.caps_mask -ne 1 -or $man35Obj.bulk_anchors.Count -ne 1) {
+        throw "Gate 35 manifest green_curl_ok/caps_mask/bulk_anchors mismatch"
+    }
+    $jinHost35 = Join-Path $TmpG35 "twin_host35.lyi"
+    $jinExe35  = Join-Path $TmpG35 "twin_host35.exe"
+    [System.IO.File]::WriteAllText($jinHost35, "module twin_host35 version 1`ncontract import `"green_5d_contract.qicart`"`n@domain(ram)`n@forbid_domain(dgpu)`nfunc eval_pod(in_b: Buffer, out_b: Buffer, epi: Int, curl_bp: Int, rad_bp: Int, dim_ok: Int, apw_hit: Int, dom_mask: Int) -> Int`n    store_int(in_b, 0, epi)`n    store_int(in_b, 8, curl_bp)`n    store_int(in_b, 16, rad_bp)`n    store_int(in_b, 24, dim_ok)`n    store_int(in_b, 32, apw_hit)`n    store_int(in_b, 40, dom_mask)`n    var _r: Int = qi_fused_green_commit_gate_pod(in_b, 0, out_b, 0)`n    if load_int(out_b, 16) == 1 and qi_epi_allows_commit(epi) then`n        return load_int(out_b, 0) * 10000 + load_int(out_b, 8)`n    end`n    return 0 - load_int(out_b, 8)`nend`nfunc main() -> Int`n    if qi_contract_green_5d_contract_cap_mask() != 1 or qi_contract_green_5d_contract_timeout_ms() != 1 then return 1 end`n    var ib: Buffer = buffer_new(48)`n    var ob: Buffer = buffer_new(24)`n    if eval_pod(ib, ob, 0, 120, 80, 1, 0, 0) != 19500 then return 2 end`n    if eval_pod(ib, ob, 2, 0, 0, 1, 0, 0) != -9540 then return 3 end`n    if eval_pod(ib, ob, 0, 600, 50, 1, 0, 0) != -9531 then return 4 end`n    if eval_pod(ib, ob, 0, 10, 10, 1, 1, 0) != -9520 then return 5 end`n    if eval_pod(ib, ob, 0, 0, 0, 1, 0, 65536) != -9510 then return 6 end`n    write_stdout(`"QI_JIN2_TWIN_FUSION_LIVE_OK\n`")`n    return 0`nend`n", [System.Text.UTF8Encoding]::new($false))
+    Push-Location $jinRoot35
+    try {
+        & $lyi35 build $jinHost35 --opt=2 -o $jinExe35 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Gate 35 Jin 2.0 contract import build failed ($LASTEXITCODE)" }
+    } finally { Pop-Location }
+    $jinRun35 = (& $jinExe35 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $jinRun35 -notmatch "QI_JIN2_TWIN_FUSION_LIVE_OK") {
+        throw "Gate 35 Jin 2.0 twin host run failed rc=$LASTEXITCODE out=$jinRun35"
+    }
+    [System.IO.File]::WriteAllText($man35, ($man35Raw -replace '"green_curl_ok":true', '"green_curl_ok":false'), [System.Text.UTF8Encoding]::new($false))
+    $jinBad35 = Join-Path $TmpG35 "twin_bad35.exe"
+    Push-Location $jinRoot35
+    try {
+        $bad35Out = (& $lyi35 build $jinHost35 --opt=2 -o $jinBad35 2>&1 | Out-String)
+        if ($LASTEXITCODE -eq 0 -or $bad35Out -notmatch "D_FUSE_QI") {
+            throw "Gate 35 poisoned manifest MUST fail-closed with D_FUSE_QI (rc=$LASTEXITCODE out=$bad35Out)"
+        }
+    } finally { Pop-Location }
+    Write-Host "  [V40_PHASE43_GATE_OK] green_5d_test=PASS replay_18=PASS dlut1_17arms=PASS neg_qi4905=5/5 jin2_contract_import_pod=LIVE_OK poisoned_manifest=D_FUSE_QI"
+} finally {
+    Remove-Item -Recurse -Force $TmpG35 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 35/35 ZERO-RUST ZERO-PYTHON QI V3.4+V4.0-P4.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

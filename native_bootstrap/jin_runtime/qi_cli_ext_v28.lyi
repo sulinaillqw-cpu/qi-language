@@ -480,6 +480,12 @@ export func cmd_explain(code: Bytes) -> Int
         out_ln("  Fix:    Declare a positive `上限 N 步`/`max_steps N` on every cursor, provide >=2 branches in `平行试探`/`explore`, and pair every `仅取`/`where` filter with `兜底`/`fallback`.")
         return 0
     end
+    if eq(code, "QI4905") then
+        out_ln("[QI4905] 5D Bulk Anchor Propagation Violation / 5D 体锚跨意图守恒违例")
+        out_ln("  Cause:  A sub-intent exceeded a module `体锚`/`bulk_anchor` `预算上限`/`max_budget`, requested forbidden/unlisted capabilities (`允许权限`/`禁止权限`), violated a propagated bulk `无旋`/`守恒` law, or missed a required field on explicit `锚定`/`anchor`.")
+        out_ln("  Fix:    Bring the sub-intent within the `体锚` budget/capability ceiling and ensure every arm satisfies all propagated bulk laws.")
+        return 0
+    end
     if eq(code, "QI4102") or eq(code, "-900002") or eq(code, "VM_ERR_LAYOUT_MISMATCH") or eq(code, "2") then
         out_ln("[QI4102 / -900002 / VM_ERR_LAYOUT_MISMATCH (rc=2)] Argument Type or POD Layout Mismatch / 跨语言调用参数类型或内存布局不匹配")
         out_ln("  Cause:  Host passed wrong argument count, wrong type (e.g. String passed to Int param), or wrong `@layout(c)` POD byte size.")
@@ -537,14 +543,14 @@ export func cmd_spec(as_json: Bool) -> Int
         out_ln("  * Lists: `建立整数清单 分数。` / `把 10 加入 分数。` / `清单长度 分数` / `分数的长度` / `逐项遍历 分数 中的 项：... 结束`")
         out_ln("  * Steps: `定义 双倍(数: 整数) -> 整数：返回 数 乘 2。结束` / `双倍(5)`")
         out_ln("  * Flow:  `如果/否则如果/否则：...结束`, `重复N次：...结束`, `当条件：...结束`, `跳出`/`继续`, `增加`/`减少`, `取余`, `确认`, `输出`")
-        out_ln("- 5D Intent & Static Green Curl Prover (`意图`/`升维`/`降维`/`格林`/`量纲`/`相位`/`五态`):")
-        out_ln("  * Built-in + custom `量纲` units (`QI4901`), native `五态` epistemic states (`QI4902`), `无旋`/`守恒` Green laws (`QI4903`), auto-inherited `.qicart v4` `预算`/`权限`.")
+        out_ln("- 5D Intent, Bulk Anchor & Static Green Curl Prover (`意图`/`体锚`/`升维`/`降维`/`格林`/`量纲`/`相位`/`五态`):")
+        out_ln("  * Open `量纲` (`QI4901`), native `五态` (`QI4902`), `格林` `无旋`/`守恒` (`QI4903`), cross-intent `体锚`/`bulk_anchor` (`QI4905`), Jin 2.0 `contract import` + `.qicart v4` + `qi.manifest/1` `green_curl_ok`.")
         out_ln("- 4D Bounded Flow, Streaming Cursor & Parallel Collapse (`| 筛 | 映 | 归约`, `游标`/`cursor`, `平行试探`/`explore`):")
         out_ln("  * Single-loop zero-alloc collection pipe fusion, mandatory positive `上限 N 步`/`max_steps N` stop-locked cursors, deterministic `平行试探` collapse with fail-closed `兜底`/`fallback` (`QI4904`).")
         out_ln("- Zero-copy POD ABI: `@layout(c, size = N) pub struct ...` -> W^X x86-64 JIT & Universal AVX-512F DLUT1.")
         out_ln("- Zero-alloc text scan: `BytesView` + compile-time Auto-AC `.lybc v17` `.rodata_tbl` (AVX2 Teddy).")
         out_ln("- Policy audit & corpora: `policy-report --json --strict`, `jqc1 pack|verify`, `export-jqf1`, `pcc-bench --export-table`.")
-        out_ln("- 18 official `libraries/qi_ext` packs (incl. `phys_guard`, `prosody_intent`, `rel_query_guard`, `corpus_contract`, `zh_tn`, `speech_guard`, `ui_workbench`).")
+        out_ln("- 19 official `libraries/qi_ext` packs (incl. `green_5d`, `phys_guard`, `prosody_intent`, `rel_query_guard`, `corpus_contract`, `zh_tn`, `speech_guard`, `ui_workbench`).")
         out_ln("- Signed Cartridges: `cartridge keygen|pack|inspect|sign|verify` (Ed25519 + SHA-NI, `.qicart v2` & zero-copy `.qicart v3`).")
     end
     return 0
