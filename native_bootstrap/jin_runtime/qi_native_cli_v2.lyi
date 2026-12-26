@@ -511,6 +511,21 @@ func map_zh_stdlib_file(sub: Bytes) -> Bytes
     if str_eq(sub, "工程校验") or str_eq(sub, "路径") or str_eq(sub, "补丁") or str_eq(sub, "沙箱") or str_eq(sub, "sandbox") then
         return "zh_sandbox.qi"
     end
+    if str_eq(sub, "感知") or str_eq(sub, "sense") then
+        return "zh_sense.qi"
+    end
+    if str_eq(sub, "量纲") or str_eq(sub, "units") then
+        return "zh_units.qi"
+    end
+    if str_eq(sub, "格林") or str_eq(sub, "green") then
+        return "zh_green.qi"
+    end
+    if str_eq(sub, "流演") or str_eq(sub, "flow") then
+        return "zh_flow.qi"
+    end
+    if str_eq(sub, "降维") or str_eq(sub, "lower") then
+        return "zh_lower.qi"
+    end
     return ""
 end
 
@@ -1329,6 +1344,11 @@ func qlib_std_stem_at(idx: Int) -> Bytes
     if idx == 11 then return "math" end
     if idx == 12 then return "jwt" end
     if idx == 13 then return "wave_tool" end
+    if idx == 14 then return "sense" end
+    if idx == 15 then return "units" end
+    if idx == 16 then return "green" end
+    if idx == 17 then return "flow" end
+    if idx == 18 then return "lower" end
     return ""
 end
 
@@ -1355,7 +1375,7 @@ func cmd_build_qlib(out_path: Bytes) -> Int
         err_ln("ERR: cannot load qic_v2 compiler")
         return 2
     end
-    var mod_cnt: Int = 14
+    var mod_cnt: Int = 19
     var dir_rel: Buffer = buffer_new(mod_cnt * 32)
     var payload: Buffer = buffer_new(8388608)
     var ppos: Int = 0
@@ -4603,6 +4623,7 @@ func daemon_handle_one(
     end
     if opcode == DMN_OP_CHECK() then
         var fpath_c: Bytes = buffer_bytes(req_buf, 0, req_len)
+        fpath_c = resolve_qi_project_entry(fpath_c)
         var slb_c: Buffer = buffer_new(8)
         var sbuf_c: Buffer = build_bundled_source(fpath_c, "", slb_c)
         var slen_c: Int = load_int(slb_c, 0)
@@ -5487,6 +5508,31 @@ func extract_cfg_value(text: Bytes, key: Bytes) -> Bytes
         return ""
     end
     return slice_bytes(text, st, i)
+end
+
+func resolve_qi_project_entry(p: Bytes) -> Bytes
+    if byte_count(p) == 0 then
+        return p
+    end
+    var t_p: Bytes = concat2(p, "/qi.toml")
+    if fs.fs_exists(t_p) then
+        var cfg_e: Bytes = extract_cfg_value(read_file_bytes(t_p), "entry")
+        if byte_count(cfg_e) > 0 then
+            var ce_p: Bytes = concat3(p, "/", cfg_e)
+            if fs.fs_exists(ce_p) then
+                return ce_p
+            end
+        end
+        var m_p: Bytes = concat2(p, "/src/main.qi")
+        if fs.fs_exists(m_p) then
+            return m_p
+        end
+        var l_p: Bytes = concat2(p, "/src/lib.qi")
+        if fs.fs_exists(l_p) then
+            return l_p
+        end
+    end
+    return p
 end
 
 func find_jin_dir() -> Bytes
@@ -7473,6 +7519,7 @@ func main() -> Int
                 end
             end
         end
+        fpath_c = resolve_qi_project_entry(fpath_c)
         var slb_c: Buffer = buffer_new(8)
         var sbuf_c: Buffer = build_bundled_source(fpath_c, "", slb_c)
         if load_int(slb_c, 0) <= 0 then
@@ -7572,8 +7619,13 @@ func main() -> Int
                 tmpl_n = get_arg(ni + 1)
                 ni = ni + 2
             else
-                proj_n = na
-                ni = ni + 1
+                if str_eq(na, "--v4") then
+                    tmpl_n = "v4"
+                    ni = ni + 1
+                else
+                    proj_n = na
+                    ni = ni + 1
+                end
             end
         end
         return ext.cmd_new(proj_n, tmpl_n)
@@ -7734,6 +7786,7 @@ func main() -> Int
             err_ln("ERR: --artifact-version must be 16 or 17")
             return 2
         end
+        fpath_b = resolve_qi_project_entry(fpath_b)
         var opt_line: Bytes = concat3("//@@OPT:ver=", ver_b, concat3(",dce=", dce_b, "\n"))
         var blb_b: Buffer = buffer_new(8)
         var bin_b: Buffer = buffer_new(1)
@@ -7859,6 +7912,7 @@ func main() -> Int
                 end
             end
         end
+        fpath_r = resolve_qi_project_entry(fpath_r)
         return cmd_run_source(fpath_r, fn_r, max_ins_r, timeout_r, no_cache_r, no_qlib_r, print_ret_r, pass_exit_r)
     end
     if str_eq(cmd, "run-artifact") and ac >= 2 then

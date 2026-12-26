@@ -1,0 +1,18 @@
+import units
+import 标准库.量纲 as 量纲
+
+fun main() {
+    assert(units.yuan_to_cents(125) == 12500 && units.cents_to_yuan_floor(12599) == 125)
+    assert(units.sec_to_us(2) == 2000000 && units.ms_to_us(5) == 5000 && units.us_to_ms_ceil(1) == 1 && units.us_to_ms_ceil(2001) == 3)
+    assert(units.meter_to_mm(3) == 3000 && units.cm_to_mm(15) == 150)
+    assert(units.pct_to_bp(20) == 2000 && units.bp_to_pct_floor(2099) == 20)
+    assert(units.kib_to_bytes(4) == 4096 && units.mib_to_bytes(2) == 2097152)
+    assert(units.clamp_bound(1500, 0, 1000) == 1000 && units.in_range(500, 0, 1000))
+    assert(units.ball_contains(1000, 50, 960) && !units.ball_contains(1000, 50, 940))
+    assert(units.ball_overlaps(100, 20, 130, 15) && !units.ball_overlaps(100, 10, 130, 10))
+    assert(units.ball_within_cap(250, 250) && !units.ball_within_cap(251, 250))
+    // Chinese five-family facade parity
+    assert(量纲.元转分(50) == 5000 && 量纲.毫秒转微秒(2) == 2000 && 量纲.微秒转毫秒上限(50) == 1)
+    assert(量纲.百分比转万分比(5) == 500 && 量纲.安全钳制(-5, 0, 100) == 0)
+    assert(量纲.误差球包含(500, 25, 520) && 量纲.误差球达标(120, 250))
+}

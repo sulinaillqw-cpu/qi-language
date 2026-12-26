@@ -245,6 +245,16 @@ sed 's/预算 20微秒，权限 只读/预算 20微秒，权限 只读, 显卡/'
 (/tmp/qi-native-linux check --json /tmp/qi_v43_neg2.qi || true) | grep -q '"code":"QI4905"'
 /tmp/qi-native-linux explain QI4905 | grep -q 'QI4905'
 echo "LINUX_V40_PHASE43=OK"
+/tmp/qi-native-linux --version | grep -q '^qi 4\.0\.0-native '
+/tmp/qi-native-linux policy-report libraries/qi_ext/code_lint/src/gen_stop_guard.qi --json --strict | grep -q '"bulk_anchors_count":1'
+rm -rf /tmp/qi_v44_proj
+/tmp/qi-native-linux new /tmp/qi_v44_proj --v4 | grep -q 'NEW_PROJECT_OK'
+/tmp/qi-native-linux check --no-cache /tmp/qi_v44_proj
+V44_RUN=`$(/tmp/qi-native-linux run --no-cache --print-ret /tmp/qi_v44_proj)
+test "`$V44_RUN" = "1009000"
+/tmp/qi-native-linux test --no-cache /tmp/qi_v44_proj | grep -q 'passed=1 failed=0'
+rm -rf /tmp/qi_v44_proj
+echo "LINUX_V40_PHASE44=OK"
 "@ -replace "`r`n", "`n"
     [IO.File]::WriteAllText($BashFile, $BashTxt, [Text.UTF8Encoding]::new($false))
     $wSh = ConvertTo-WslPath $BashFile
@@ -253,7 +263,7 @@ echo "LINUX_V40_PHASE43=OK"
     $rc = $LASTEXITCODE
     $out = ($lines | Out-String).Trim()
     Write-Host $out
-    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch 'R3_CONCURRENCY_OK.*vault_hits=1000009.*live_handles=0' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_QICART_V4=OK' -or $out -notmatch 'LINUX_MEDIA_CLI=OK' -or $out -notmatch 'LINUX_V34_TRACK_A=OK' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]' -or $out -notmatch 'LINUX_V40_PHASE41=OK' -or $out -notmatch 'LINUX_V40_PHASE42=OK' -or $out -notmatch 'LINUX_V40_PHASE43=OK') {
+    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=127 LEGACY_EXPORTS=72 RT_EXPORTS=55' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch 'R3_CONCURRENCY_OK.*vault_hits=1000009.*live_handles=0' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_QICART_V4=OK' -or $out -notmatch 'LINUX_MEDIA_CLI=OK' -or $out -notmatch 'LINUX_V34_TRACK_A=OK' -or $out -notmatch 'LINUX_PHASE3G_RUN=OK' -or $out -notmatch 'LINUX_RUN_ARTIFACT_MULTIARG=OK' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=37 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'LINUX_JQC1_TAMPER=OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]' -or $out -notmatch 'PCC_CERT bytes=[1-9].*tamper_3of3=PASS parity_3way=73/73 witness_arms=23/23 witness_parity=23/23' -or $out -notmatch 'LINUX_JINPCC_BYTES=[1-9]' -or $out -notmatch 'LINUX_V40_PHASE41=OK' -or $out -notmatch 'LINUX_V40_PHASE42=OK' -or $out -notmatch 'LINUX_V40_PHASE43=OK' -or $out -notmatch 'LINUX_V40_PHASE44=OK') {
         throw "WSL2 Linux verification failed (rc=$rc)"
     }
     Write-Host "`nWSL2_LINUX_VERIFY_OK (bare-metal non-WSL Linux & ARM64 Linux remain unverified)"

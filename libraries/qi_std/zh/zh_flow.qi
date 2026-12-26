@@ -1,0 +1,36 @@
+模块 zh_flow
+import flow
+
+// Qi v4.0 五族标准门面 · 第四族「流演」（Bounded Flow，直接映射 qi_std.flow）
+
+公开 函数 正数求和(列表值: List<Int>) -> 整数 {
+    返回 flow.sum_positive(列表值)
+}
+
+公开 函数 区间求和(列表值: List<Int>, 下限: 整数, 上限: 整数) -> 整数 {
+    返回 flow.sum_in_range(列表值, 下限, 上限)
+}
+
+公开 函数 达标计数(列表值: List<Int>, 阈值: 整数) -> 整数 {
+    返回 flow.count_gte(列表值, 阈值)
+}
+
+公开 函数 包含目标(列表值: List<Int>, 目标: 整数) -> 布尔 {
+    返回 flow.any_eq(列表值, 目标)
+}
+
+公开 函数 全部在区间内(列表值: List<Int>, 下限: 整数, 上限: 整数) -> 布尔 {
+    返回 flow.all_within(列表值, 下限, 上限)
+}
+
+公开 函数 取前正数(列表值: List<Int>, 上限数: 整数) -> List<Int> {
+    返回 flow.take_positive(列表值, 上限数)
+}
+
+公开 函数 有界缩放求和(列表值: List<Int>, 倍率: 整数, 上限数: 整数) -> 整数 {
+    返回 flow.scale_and_sum(列表值, 倍率, 上限数)
+}
+
+公开 函数 钳制步数(请求步数: 整数, 最大上限: 整数) -> 整数 {
+    返回 flow.clamp_steps(请求步数, 最大上限)
+}

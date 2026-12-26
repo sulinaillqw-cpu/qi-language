@@ -1,0 +1,50 @@
+module lower
+
+// =============================================================================
+// Qi v4.0 Family 5: Lower & Twin-Bridge Contract Primitives (`降维`)
+// Aligned 1:1 with `.qicart v4` 64-bit `cap_mask` & Jin 2.0 `122_qi_jin_fusion.lyi` silicon domains.
+// =============================================================================
+
+pub const CAP_PURE: Int = 0
+pub const CAP_READ: Int = 1
+pub const CAP_WRITE: Int = 2
+pub const CAP_NET: Int = 4
+pub const CAP_EXEC: Int = 8
+pub const CAP_GPU: Int = 16
+pub const CAP_AUDIO: Int = 32
+pub const CAP_MODEL: Int = 64
+
+pub fun cap_has(mask: Int, bit: Int) -> Bool {
+    return (mask & bit) == bit
+}
+
+pub fun cap_within(req_mask: Int, allow_mask: Int) -> Bool {
+    return (req_mask & allow_mask) == req_mask
+}
+
+pub fun cap_forbids(req_mask: Int, forbid_mask: Int) -> Bool {
+    return (req_mask & forbid_mask) == 0
+}
+
+// True iff `.qicart v4` capability mask permits Jin 2.0 `@forbid_domain(dgpu)` guarantee (bit16 == 0)
+pub fun cap_forbids_dgpu(cap_mask: Int) -> Bool {
+    return (cap_mask & 16) == 0
+}
+
+pub fun budget_us_to_cart_timeout_ms(budget_us: Int) -> Int {
+    if budget_us <= 0 { return 0 }
+    return (budget_us + 999) / 1000
+}
+
+// Canonical deterministic replay code packing: `action * 1000000 + reason_code`
+pub fun pack_verdict_code(action: Int, reason_code: Int) -> Int {
+    return action * 1000000 + reason_code
+}
+
+pub fun unpack_verdict_action(code: Int) -> Int {
+    return code / 1000000
+}
+
+pub fun unpack_verdict_reason(code: Int) -> Int {
+    return code % 1000000
+}

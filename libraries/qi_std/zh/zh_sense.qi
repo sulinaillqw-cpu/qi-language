@@ -1,0 +1,38 @@
+模块 zh_sense
+import sense
+
+// Qi v4.0 五族标准门面 · 第一族「感知」（Lift / Sense，直接映射 qi_std.sense）
+
+公开 常量 态_实证: 整数 = 0
+公开 常量 态_直觉: 整数 = 1
+公开 常量 态_假说: 整数 = 2
+公开 常量 态_模糊: 整数 = 3
+公开 常量 态_未知: 整数 = 4
+
+公开 函数 五态合法(态: 整数) -> 布尔 {
+    返回 sense.epi_is_valid(态)
+}
+
+公开 函数 允许提交(态: 整数) -> 布尔 {
+    返回 sense.epi_allows_commit(态)
+}
+
+公开 函数 是否不确定(态: 整数) -> 布尔 {
+    返回 sense.epi_is_uncertain(态)
+}
+
+公开 函数 安全合并五态(甲: 整数, 乙: 整数) -> 整数 {
+    返回 sense.epi_join(甲, 乙)
+}
+
+公开 函数 置信度升维五态(万分比: 整数, 有歧义: 布尔) -> 整数 {
+    返回 sense.lift_confidence_bp(万分比, 有歧义)
+}
+
+公开 函数 护栏文本归一化(源: 文本) -> 文本 {
+    返回 sense.normalize_guard_ascii(源)
+}
+
+公开 函数 忽略大小写含词(源: 文本, 词: 文本) -> 布尔 {
+    返回 sense.has_token_ci(源, 词)
+}

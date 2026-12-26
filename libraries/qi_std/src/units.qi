@@ -1,0 +1,78 @@
+module units
+
+// =============================================================================
+// Qi v4.0 Family 2: Units & Certified Bounds (`量纲`)
+// Zero-drift fixed-point physical conversions + certified error-ball arithmetic [mid +- rad].
+// =============================================================================
+
+pub fun yuan_to_cents(yuan: Int) -> Int {
+    return yuan * 100
+}
+
+pub fun cents_to_yuan_floor(cents: Int) -> Int {
+    return cents / 100
+}
+
+pub fun sec_to_us(sec: Int) -> Int {
+    return sec * 1000000
+}
+
+pub fun ms_to_us(ms: Int) -> Int {
+    return ms * 1000
+}
+
+pub fun us_to_ms_ceil(us: Int) -> Int {
+    if us <= 0 { return 0 }
+    return (us + 999) / 1000
+}
+
+pub fun meter_to_mm(m: Int) -> Int {
+    return m * 1000
+}
+
+pub fun cm_to_mm(cm: Int) -> Int {
+    return cm * 10
+}
+
+pub fun pct_to_bp(pct: Int) -> Int {
+    return pct * 100
+}
+
+pub fun bp_to_pct_floor(bp: Int) -> Int {
+    return bp / 100
+}
+
+pub fun kib_to_bytes(kib: Int) -> Int {
+    return kib * 1024
+}
+
+pub fun mib_to_bytes(mib: Int) -> Int {
+    return mib * 1048576
+}
+
+pub fun clamp_bound(v: Int, lo: Int, hi: Int) -> Int {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+pub fun in_range(v: Int, lo: Int, hi: Int) -> Bool {
+    return v >= lo && v <= hi
+}
+
+// Certified error ball [mid - rad, mid + rad] (rad >= 0)
+pub fun ball_contains(mid: Int, rad: Int, x: Int) -> Bool {
+    if rad < 0 { return false }
+    let d = if x >= mid { x - mid } else { mid - x }
+    return d <= rad
+}
+
+pub fun ball_overlaps(mid_a: Int, rad_a: Int, mid_b: Int, rad_b: Int) -> Bool {
+    if rad_a < 0 || rad_b < 0 { return false }
+    let d = if mid_a >= mid_b { mid_a - mid_b } else { mid_b - mid_a }
+    return d <= rad_a + rad_b
+}
+
+pub fun ball_within_cap(rad: Int, max_rad: Int) -> Bool {
+    return rad >= 0 && rad <= max_rad
+}

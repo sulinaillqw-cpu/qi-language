@@ -1,0 +1,19 @@
+import sense
+import 标准库.感知 as 感知
+
+fun main() {
+    assert(sense.epi_is_valid(sense.EPI_KNOWN) && !sense.epi_is_valid(5) && !sense.epi_is_valid(-1))
+    assert(sense.epi_allows_commit(0) && sense.epi_allows_commit(1) && !sense.epi_allows_commit(2) && !sense.epi_allows_commit(4))
+    assert(sense.epi_is_uncertain(3) && sense.epi_is_uncertain(4) && !sense.epi_is_uncertain(0))
+    assert(sense.epi_join(0, 2) == 2 && sense.epi_join(1, 3) == 3 && sense.epi_join(0, 99) == 4)
+    assert(sense.lift_confidence_bp(9800, false) == 0 && sense.lift_confidence_bp(9800, true) == 3 && sense.lift_confidence_bp(3000, false) == 4)
+    let norm = sense.normalize_guard_ascii("  ＦＦＭＰＥＧ\t" + string_from_char(8203) + "  --VeRsIoN  ")
+    assert(norm == "ffmpeg --version")
+    assert(sense.has_token_ci("Run FFMPEG now", "ffmpeg") && !sense.has_token_ci("safe", "ffmpeg"))
+    // Chinese five-family facade parity
+    assert(感知.允许提交(感知.态_实证) && !感知.允许提交(感知.态_假说))
+    assert(感知.安全合并五态(感知.态_直觉, 感知.态_模糊) == 感知.态_模糊)
+    assert(感知.置信度升维五态(8500, false) == 感知.态_直觉)
+    assert(感知.护栏文本归一化("  DROP\tTABLE  ") == "drop table")
+    assert(感知.忽略大小写含词("SQL DROP", "drop"))
+}

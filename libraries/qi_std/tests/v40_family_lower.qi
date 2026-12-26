@@ -1,0 +1,20 @@
+import lower
+import 标准库.降维 as 降维
+
+fun main() {
+    let ro = lower.CAP_READ
+    let ro_audio = lower.CAP_READ | lower.CAP_AUDIO
+    assert(lower.cap_has(ro_audio, lower.CAP_READ) && lower.cap_has(ro_audio, lower.CAP_AUDIO))
+    assert(lower.cap_within(ro, ro_audio) && !lower.cap_within(lower.CAP_GPU, ro_audio))
+    assert(lower.cap_forbids(ro, lower.CAP_GPU | lower.CAP_NET | lower.CAP_WRITE))
+    assert(lower.cap_forbids_dgpu(ro) && !lower.cap_forbids_dgpu(ro | lower.CAP_GPU))
+    assert(lower.budget_us_to_cart_timeout_ms(50) == 1 && lower.budget_us_to_cart_timeout_ms(2500) == 3)
+    let code = lower.pack_verdict_code(3, 9520)
+    assert(code == 3009520 && lower.unpack_verdict_action(code) == 3 && lower.unpack_verdict_reason(code) == 9520)
+    // Chinese five-family facade parity
+    assert(降维.权限包含(降维.权限_只读, 降维.权限_只读))
+    assert(降维.权限未越界(降维.权限_只读, 降维.权限_只读 | 降维.权限_音频))
+    assert(降维.严禁独显接触(降维.权限_只读) && !降维.严禁独显接触(降维.权限_显卡))
+    assert(降维.微秒转卡带超时毫秒(20) == 1 && 降维.打包裁决码(1, 9500) == 1009500)
+    assert(降维.解包裁决动作(1009500) == 1 && 降维.解包裁决原因(1009500) == 9500)
+}

@@ -1,0 +1,26 @@
+import green
+import 标准库.格林 as 格林
+
+fun main() {
+    assert(green.curl_delta_bp(1000, 1000) == 0)
+    assert(green.curl_delta_bp(1000, 950) == 500 && green.is_irrotational_bp(500, 500))
+    assert(green.curl_delta_bp(1000, 900) == 1000 && !green.is_irrotational_bp(1000, 500))
+    assert(green.boundary_conserved(100, 40, 60) && !green.boundary_conserved(100, 40, 55))
+    // Overflow-proof APW1 fingerprint on huge i64 inputs
+    let fp1 = green.apw1_fingerprint(4, 17, 998123)
+    let fp2 = green.apw1_fingerprint(900000000000000, 800000000000000, 700000000000000)
+    assert(fp1 != fp2)
+    let slots = List<Int>()
+    slots = green.apw1_ring_push(slots, 2, 0, fp1)
+    assert(green.apw1_ring_has(slots, fp1) && !green.apw1_ring_has(slots, fp2))
+    slots = green.apw1_ring_push(slots, 2, 1, fp2)
+    assert(list_length(slots) == 2 && green.apw1_ring_has(slots, fp2))
+    // Ring eviction overwrites oldest slot cleanly without unbounded growth
+    let fp3 = green.apw1_fingerprint(1, 2, 3)
+    slots = green.apw1_ring_push(slots, 2, 2, fp3)
+    assert(list_length(slots) == 2 && green.apw1_ring_has(slots, fp3) && !green.apw1_ring_has(slots, fp1))
+    // Chinese five-family facade parity
+    assert(格林.差值旋度万分比(2000, 1980) == 100 && 格林.无旋达标(100, 500))
+    assert(格林.边界守恒(50, 20, 30) && 格林.反相指纹64(4, 17, 998123) == fp1)
+    assert(格林.反相槽命中(slots, fp3))
+}

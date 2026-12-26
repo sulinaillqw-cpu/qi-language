@@ -1,0 +1,19 @@
+import flow
+import 标准库.流演 as 流演
+
+fun main() {
+    let xs = [-10, 5, 12, -3, 20, 8]
+    assert(flow.sum_positive(xs) == 45)
+    assert(flow.sum_in_range(xs, 1, 15) == 25)
+    assert(flow.count_gte(xs, 8) == 3)
+    assert(flow.any_eq(xs, 12) && !flow.any_eq(xs, 99))
+    assert(flow.all_within(xs, -20, 20) && !flow.all_within(xs, 0, 20))
+    let top2 = flow.take_positive(xs, 2)
+    assert(list_length(top2) == 2 && top2[0] == 5 && top2[1] == 12)
+    assert(flow.scale_and_sum([2, 3, 4, 100], 10, 3) == 90)
+    assert(flow.clamp_steps(500, 256) == 256 && flow.clamp_steps(-1, 256) == 0)
+    // Chinese five-family facade parity
+    assert(流演.正数求和(xs) == 45 && 流演.区间求和(xs, 1, 15) == 25)
+    assert(流演.达标计数(xs, 8) == 3 && 流演.包含目标(xs, 20) && 流演.全部在区间内(xs, -10, 20))
+    assert(流演.有界缩放求和([1, 2, 3, 4], 5, 2) == 15 && 流演.钳制步数(64, 128) == 64)
+}

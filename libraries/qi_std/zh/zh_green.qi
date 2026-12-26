@@ -1,0 +1,28 @@
+模块 zh_green
+import green
+
+// Qi v4.0 五族标准门面 · 第三族「格林」（Green / Conservation，直接映射 qi_std.green）
+
+公开 函数 差值旋度万分比(输入值: 整数, 输出值: 整数) -> 整数 {
+    返回 green.curl_delta_bp(输入值, 输出值)
+}
+
+公开 函数 无旋达标(旋度万分比: 整数, 阈值万分比: 整数) -> 布尔 {
+    返回 green.is_irrotational_bp(旋度万分比, 阈值万分比)
+}
+
+公开 函数 边界守恒(入流总量: 整数, 出流总量: 整数, 滞留量: 整数) -> 布尔 {
+    返回 green.boundary_conserved(入流总量, 出流总量, 滞留量)
+}
+
+公开 函数 反相指纹64(域码: 整数, 模式码: 整数, 特征哈希: 整数) -> 整数 {
+    返回 green.apw1_fingerprint(域码, 模式码, 特征哈希)
+}
+
+公开 函数 反相槽命中(槽位: List<Int>, 指纹: 整数) -> 布尔 {
+    返回 green.apw1_ring_has(槽位, 指纹)
+}
+
+公开 函数 反相槽写入(槽位: List<Int>, 容量上限: 整数, 累计写入: 整数, 指纹: 整数) -> List<Int> {
+    返回 green.apw1_ring_push(槽位, 容量上限, 累计写入, 指纹)
+}

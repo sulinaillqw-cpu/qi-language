@@ -86,8 +86,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative sha256 $QicLybc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [3/32] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
-Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
+Write-Host "=== [3/36] All 37/37 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Qi v4.0 Five Families + Cooperative async/await) ==="
+Assert-QiSuite (Join-Path $Root "libraries\qi_std") 37
 
 Write-Host "=== [4/35] All 19/19 libraries/qi_ext/* Official Extension Packages ==="
 foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy", "crypto_safety", "rel_query_guard", "prosody_intent", "phys_guard", "green_5d")) {
@@ -886,22 +886,22 @@ $QlibMods = [System.BitConverter]::ToUInt32($QlibBytes, 8)
 $QlibTotal = [System.BitConverter]::ToInt64($QlibBytes, 48)
 $QlibShaHex = ([System.BitConverter]::ToString($QlibBytes, 16, 32)).Replace("-", "").ToLowerInvariant()
 $RealQicSha = ((Get-FileHash -Algorithm SHA256 $QicLybc).Hash).ToLowerInvariant()
-if ($QlibMagic -ne "QLB1" -or $QlibVer -ne 1 -or $QlibMods -ne 14 -or $QlibTotal -ne $QlibBytes.Length -or $QlibShaHex -ne $RealQicSha) {
+if ($QlibMagic -ne "QLB1" -or $QlibVer -ne 1 -or $QlibMods -ne 19 -or $QlibTotal -ne $QlibBytes.Length -or $QlibShaHex -ne $RealQicSha) {
     throw "Gate 21 QLIB1 header/binding mismatch: magic=$QlibMagic ver=$QlibVer mods=$QlibMods total=$QlibTotal len=$($QlibBytes.Length) sha=$QlibShaHex vs qic=$RealQicSha"
 }
-# Dual-track parity: qi_std 32/32 with QI_TEST_QLIB=1 AND --no-qlib
+# Dual-track parity: qi_std 37/37 with QI_TEST_QLIB=1 AND --no-qlib
 $prevTestQlib = $env:QI_TEST_QLIB
 try {
     $env:QI_TEST_QLIB = "1"
     $qstdOut = (& $QiNative test --no-cache (Join-Path $Root "libraries\qi_std") 2>&1 | Out-String).Trim()
     Write-Host "  [QLIB qi_std] $qstdOut"
-    if ($LASTEXITCODE -ne 0 -or $qstdOut -notmatch "TEST_SUMMARY passed=32 failed=0 discovered=32\b") { throw "Gate 21 qi_std QLIB parity failed: $qstdOut" }
+    if ($LASTEXITCODE -ne 0 -or $qstdOut -notmatch "TEST_SUMMARY passed=37 failed=0 discovered=37\b") { throw "Gate 21 qi_std QLIB parity failed: $qstdOut" }
 } finally {
     if ($null -eq $prevTestQlib) { Remove-Item Env:QI_TEST_QLIB -ErrorAction SilentlyContinue } else { $env:QI_TEST_QLIB = $prevTestQlib }
 }
 $nstdOut = (& $QiNative test --no-cache --no-qlib (Join-Path $Root "libraries\qi_std") 2>&1 | Out-String).Trim()
 Write-Host "  [NOQLIB qi_std] $nstdOut"
-if ($LASTEXITCODE -ne 0 -or $nstdOut -notmatch "TEST_SUMMARY passed=32 failed=0 discovered=32\b") { throw "Gate 21 qi_std --no-qlib parity failed: $nstdOut" }
+if ($LASTEXITCODE -ne 0 -or $nstdOut -notmatch "TEST_SUMMARY passed=37 failed=0 discovered=37\b") { throw "Gate 21 qi_std --no-qlib parity failed: $nstdOut" }
 # Dual-track parity: crypto_safety replays (28/28 & 24/24) with --no-qlib (default qlib checked in Gate 20)
 foreach ($rp in @(
     @{ ds = "libraries\qi_ext\crypto_safety\golden_crypto_safety.jsonl"; n = 28 },
@@ -968,7 +968,7 @@ try {
     }
     & $QiNative policy-report (Join-Path $Root "libraries\qi_ext\corpus_contract\src\lib.qi") --json --strict | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Gate 21 corpus_contract policy-report --strict failed!" }
-    Write-Host "  [QLIB1_GATE_OK] mods=14 bytes=$($QlibBytes.Length) qlib_lybc=$lenQ noqlib_lybc=$lenN qi_std_dual=32/32 tamper_4of4=REJECT_FALLBACK generic_list=PASS bitmask_pol=PASS"
+    Write-Host "  [QLIB1_GATE_OK] mods=19 bytes=$($QlibBytes.Length) qlib_lybc=$lenQ noqlib_lybc=$lenN qi_std_dual=37/37 tamper_4of4=REJECT_FALLBACK generic_list=PASS bitmask_pol=PASS"
 } finally {
     if ($null -eq $prevQDbg) { Remove-Item Env:QI_QLIB_DEBUG -ErrorAction SilentlyContinue } else { $env:QI_QLIB_DEBUG = $prevQDbg }
     Remove-Item -Recurse -Force $TmpG21 -ErrorAction SilentlyContinue
@@ -1552,7 +1552,7 @@ New-Item -ItemType Directory -Force -Path $TmpG30 | Out-Null
 try {
     # 30.1 spec --ai --json unified version + media + v4 format check
     $sp30 = (& $QiNative spec --ai --json 2>&1 | Out-String) | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or $sp30.version -ne "3.4.0-native" -or ($sp30.cartridge_formats -notcontains "v4-binary-cap64")) {
+    if ($LASTEXITCODE -ne 0 -or $sp30.version -ne "4.0.0-native" -or ($sp30.cartridge_formats -notcontains "v4-binary-cap64")) {
         throw "Gate 30 spec --ai --json version/v4 mismatch: ver=$($sp30.version)"
     }
 
@@ -1667,7 +1667,7 @@ try {
     $piStrF = $piOutSt.fields | Where-Object { $_.name -eq "强度万分比" }
     $piRcSt = $piMan31.structs | Where-Object { $_.name -eq "参考音兼容裁决48" }
     $piRcF = $piRcSt.fields | Where-Object { $_.name -eq "原因码" }
-    if ($piMan31.compiler_version -ne "3.4.0-native" -or $piOutSt.bytes -ne 48 -or $piOutSt.align -ne 8 -or $piEmoF.min -ne 0 -or $piEmoF.max -ne 7 -or $piStrF.min -ne 0 -or $piStrF.max -ne 10000 -or $piRcF.min -ne 9300 -or $piRcF.max -ne 9399) {
+    if ($piMan31.compiler_version -ne "4.0.0-native" -or $piOutSt.bytes -ne 48 -or $piOutSt.align -ne 8 -or $piEmoF.min -ne 0 -or $piEmoF.max -ne 7 -or $piStrF.min -ne 0 -or $piStrF.max -ne 10000 -or $piRcF.min -ne 9300 -or $piRcF.max -ne 9399) {
         throw "Gate 31 A1 prosody_intent @范围 manifest check failed: $($piOutSt | ConvertTo-Json -Compress)"
     }
     $piRep31 = (& $QiNative policy-report $piQi31 --json --strict | ConvertFrom-Json)
@@ -1814,9 +1814,9 @@ pub fun main() -> Int {
     $rMan  = ($mcpResp | Where-Object { $_.id -eq 9 }).result.content[0].text | ConvertFrom-Json
     $rCok  = ($mcpResp | Where-Object { $_.id -eq 10 }).result.content[0].text | ConvertFrom-Json
     $rCbad = ($mcpResp | Where-Object { $_.id -eq 11 }).result.content[0].text | ConvertFrom-Json
-    if ($rInit.result.serverInfo.version -ne "3.4.0-native") { throw "Gate 31 MCP init version mismatch" }
+    if ($rInit.result.serverInfo.version -ne "4.0.0-native") { throw "Gate 31 MCP init version mismatch" }
     if ($rList.result.tools.Count -ne 10) { throw "Gate 31 MCP expected 10 tools, got $($rList.result.tools.Count)" }
-    if ($rSpec.version -ne "3.4.0-native" -or $rSpec.mcp_tools.Count -ne 10) { throw "Gate 31 MCP qi_spec mismatch" }
+    if ($rSpec.version -ne "4.0.0-native" -or $rSpec.mcp_tools.Count -ne 10) { throw "Gate 31 MCP qi_spec mismatch" }
     if (-not $rFix.ok -or $rFix.fixes_count -lt 3) { throw "Gate 31 MCP qi_fix failed: $($rFix | ConvertTo-Json -Compress)" }
     if ($rRep.tables_count -ne 1 -or $rRep.invariant_violations_count -ne 0 -or $rRep.tables[0].invariant_checked -lt 2) { throw "Gate 31 MCP qi_policy_report failed" }
     if ($rFmt -notmatch "pub fun main") { throw "Gate 31 MCP qi_fmt_to_qi failed: $rFmt" }
@@ -2103,4 +2103,56 @@ try {
     Remove-Item -Recurse -Force $TmpG35 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 35/35 ZERO-RUST ZERO-PYTHON QI V3.4+V4.0-P4.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [36/36] Qi v4.0 Phase 4.4 Finale Gate (4.0.0-native + Five-Family Stdlib + Promoted Production Libraries + qi-native new --v4 + qi.toml Dir Runner) ==="
+$TmpG36 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g36-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG36 | Out-Null
+try {
+    # 36.1 Version graduation & v4.0 spec card verification
+    $v36 = (& $QiNative --version 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $v36 -notmatch "^qi 4\.0\.0-native ") { throw "Gate 36 version banner mismatch: $v36" }
+    $sp36 = (& $QiNative spec --ai --json 2>&1 | Out-String) | ConvertFrom-Json
+    if ($sp36.version -ne "4.0.0-native" -or $sp36.v4_paradigm -ne "lift_5d_bulk_green_lower" -or $sp36.five_families.Count -ne 5 -or -not ($sp36.core_pillars -contains "five_family_stdlib") -or -not ($sp36.core_pillars -contains "qi_toml_v4_project")) {
+        throw "Gate 36 spec --ai --json v4.0 fields mismatch"
+    }
+
+    # 36.2 Promoted production libraries (rel_query_guard & gen_stop_guard) carry active 5D Bulk Anchors + Green Curl = 0 + bit-exact DLUT1
+    $prRq36 = (& $QiNative policy-report (Join-Path $Root "libraries\qi_ext\rel_query_guard\src\lib.qi") --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $prRq36.green_curl.bulk_anchors_count -ne 1 -or $prRq36.green_curl.curl_vortices -ne 0 -or -not $prRq36.green_curl.irrotational -or $prRq36.tables[0].exact_arms -ne 22) {
+        throw "Gate 36 promoted rel_query_guard v4.0 policy-report failed"
+    }
+    $prGs36 = (& $QiNative policy-report (Join-Path $Root "libraries\qi_ext\code_lint\src\gen_stop_guard.qi") --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $prGs36.green_curl.bulk_anchors_count -ne 1 -or $prGs36.green_curl.curl_vortices -ne 0 -or -not $prGs36.green_curl.irrotational) {
+        throw "Gate 36 promoted gen_stop_guard v4.0 policy-report failed"
+    }
+
+    # 36.3 `qi-native new <dir> --v4` + direct `qi.toml` project-directory check / run / build / test / policy-report / cartridge v4!
+    $proj36 = Join-Path $TmpG36 "demo_v4_app"
+    $new36 = (& $QiNative new $proj36 --v4 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $new36 -notmatch "NEW_PROJECT_OK.*template=v4") { throw "Gate 36 qi-native new --v4 failed: $new36" }
+    & $QiNative check --no-cache $proj36 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 36 qi-native check <project_dir> failed" }
+    $run36 = (& $QiNative run --no-cache --print-ret $proj36 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $run36 -ne "1009000") { throw "Gate 36 qi-native run <project_dir> expected 1009000, got rc=$LASTEXITCODE out=$run36" }
+    $ly36 = Join-Path $TmpG36 "demo_v4.lybc"
+    & $QiNative build --no-cache $proj36 -o $ly36 | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $ly36)) { throw "Gate 36 qi-native build <project_dir> failed" }
+    $tst36 = (& $QiNative test --no-cache $proj36 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $tst36 -notmatch "passed=1 failed=0") { throw "Gate 36 qi-native test <project_dir> failed: $tst36" }
+    $prNew36 = (& $QiNative policy-report (Join-Path $proj36 "src\main.qi") --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $prNew36.green_curl.bulk_anchors_count -ne 1 -or $prNew36.green_curl.curl_vortices -ne 0) {
+        throw "Gate 36 scaffolded v4 project policy-report failed"
+    }
+    $priv36 = Join-Path $TmpG36 "p36.priv"
+    $pub36  = Join-Path $TmpG36 "p36.pub"
+    $cart36 = Join-Path $TmpG36 "demo_v4.qicart"
+    & $QiNative cartridge keygen --private $priv36 --public $pub36 --force | Out-Null
+    $pk36 = (& $QiNative cartridge pack --format v4 --id demo-v4 --version 0.1.0 --source (Join-Path $proj36 "src\main.qi") --entry 裁决请求 --sign-key $priv36 --out $cart36 --force --json 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $pk36.ok -or $pk36.cap_mask -ne 1 -or $pk36.timeout_ms -ne 1) {
+        throw "Gate 36 scaffolded v4 project .qicart v4 pack failed"
+    }
+    Write-Host "  [V40_PHASE44_FINALE_GATE_OK] version=4.0.0-native five_families=5 qlib=19 qi_std=37/37 promoted_prod=rel_query+gen_stop new_v4_dir_runner=PASS"
+} finally {
+    Remove-Item -Recurse -Force $TmpG36 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 36/36 ZERO-RUST ZERO-PYTHON QI V4.0.0-NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

@@ -1,0 +1,83 @@
+module sense
+
+// =============================================================================
+// Qi v4.0 Family 1: Sense (`感知` / Lift)
+// Low-dimensional symbols -> 5-state epistemic cognition & security-normalized text.
+// Aligned with HZ55 Five-State (`实证=0, 直觉=1, 假说=2, 模糊=3, 未知=4`) and Jin 2.0 `qi_epi_*`.
+// =============================================================================
+
+pub const EPI_KNOWN: Int = 0
+pub const EPI_INTUITION: Int = 1
+pub const EPI_HYPOTHESIS: Int = 2
+pub const EPI_AMBIGUOUS: Int = 3
+pub const EPI_UNKNOWN: Int = 4
+
+pub fun epi_is_valid(state: Int) -> Bool {
+    return state >= 0 && state <= 4
+}
+
+pub fun epi_allows_commit(state: Int) -> Bool {
+    return state == 0 || state == 1
+}
+
+pub fun epi_is_uncertain(state: Int) -> Bool {
+    return state < 0 || state >= 3
+}
+
+// Conservative 5-state lattice join: unknown/ambiguous always dominate softer or known states!
+pub fun epi_join(a: Int, b: Int) -> Int {
+    if !epi_is_valid(a) || !epi_is_valid(b) {
+        return 4
+    }
+    if a > b { return a }
+    return b
+}
+
+// Promote confidence (in basis points 0..10000) + ambiguity flag to a fail-closed 5-state code
+pub fun lift_confidence_bp(conf_bp: Int, ambiguous: Bool) -> Int {
+    if conf_bp < 0 || conf_bp > 10000 { return 4 }
+    if ambiguous { return 3 }
+    if conf_bp >= 9500 { return 0 }
+    if conf_bp >= 8000 { return 1 }
+    if conf_bp >= 5000 { return 2 }
+    return 4
+}
+
+// Normalize ASCII text for security/command checks: lowercase + collapse tabs/newlines/spaces + trim
+pub fun normalize_guard_ascii(s: String) -> String {
+    let lo = string_to_lower_ascii(s)
+    let n = string_length(lo)
+    let out = ""
+    let i = 0
+    let prev_ws = true
+    while i < n {
+        let ch = string_char_at(lo, i)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 12288 {
+            if !prev_ws {
+                out = out + " "
+                prev_ws = true
+            }
+        } else if ch == 173 || ch == 8203 || ch == 8204 || ch == 8205 || ch == 65279 {
+            // Strip zero-width / soft-hyphen evasion characters
+        } else if ch >= 65281 && ch <= 65374 {
+            // Fold fullwidth ASCII to halfwidth lowercase
+            let hw = ch - 65248
+            let hw2 = if hw >= 65 && hw <= 90 { hw + 32 } else { hw }
+            out = out + string_from_char(hw2)
+            prev_ws = false
+        } else {
+            out = out + string_from_char(ch)
+            prev_ws = false
+        }
+        i = i + 1
+    }
+    let ol = string_length(out)
+    if ol > 0 && string_char_at(out, ol - 1) == 32 {
+        return string_slice_chars(out, 0, ol - 1)
+    }
+    return out
+}
+
+pub fun has_token_ci(haystack: String, needle: String) -> Bool {
+    return haystack.contains_ascii_ci(needle)
+}

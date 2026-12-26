@@ -1,0 +1,19 @@
+模块 zh_units
+import units
+
+// Qi v4.0 五族标准门面 · 第二族「量纲」（Units / Bounds，直接映射 qi_std.units）
+
+公开 函数 元转分(元: 整数) -> 整数 { 返回 units.yuan_to_cents(元) }
+公开 函数 分转元(分: 整数) -> 整数 { 返回 units.cents_to_yuan_floor(分) }
+公开 函数 秒转微秒(秒: 整数) -> 整数 { 返回 units.sec_to_us(秒) }
+公开 函数 毫秒转微秒(毫秒: 整数) -> 整数 { 返回 units.ms_to_us(毫秒) }
+公开 函数 微秒转毫秒上限(微秒: 整数) -> 整数 { 返回 units.us_to_ms_ceil(微秒) }
+公开 函数 米转毫米(米: 整数) -> 整数 { 返回 units.meter_to_mm(米) }
+公开 函数 厘米转毫米(厘米: 整数) -> 整数 { 返回 units.cm_to_mm(厘米) }
+公开 函数 百分比转万分比(百分比: 整数) -> 整数 { 返回 units.pct_to_bp(百分比) }
+公开 函数 万分比转百分比(万分比: 整数) -> 整数 { 返回 units.bp_to_pct_floor(万分比) }
+公开 函数 安全钳制(值: 整数, 下限: 整数, 上限: 整数) -> 整数 { 返回 units.clamp_bound(值, 下限, 上限) }
+公开 函数 在范围内(值: 整数, 下限: 整数, 上限: 整数) -> 布尔 { 返回 units.in_range(值, 下限, 上限) }
+公开 函数 误差球包含(中心: 整数, 半径: 整数, 目标: 整数) -> 布尔 { 返回 units.ball_contains(中心, 半径, 目标) }
+公开 函数 误差球相交(心甲: 整数, 径甲: 整数, 心乙: 整数, 径乙: 整数) -> 布尔 { 返回 units.ball_overlaps(心甲, 径甲, 心乙, 径乙) }
+公开 函数 误差球达标(半径: 整数, 上限: 整数) -> 布尔 { 返回 units.ball_within_cap(半径, 上限) }

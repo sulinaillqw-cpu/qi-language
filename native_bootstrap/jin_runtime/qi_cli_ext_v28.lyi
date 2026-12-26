@@ -413,7 +413,7 @@ end
 
 export func cmd_new(proj_name: Bytes, tmpl: Bytes) -> Int
     if byte_count(proj_name) == 0 then
-        err_ln("Usage: qi-native new <project-name> [--template basic|guardrail|policy|zh]")
+        err_ln("Usage: qi-native new <project-name> [--v4 | --template v4|basic|guardrail|policy|zh]")
         return 1
     end
     var _m0: Int = fs.fs_mkdir_p(proj_name)
@@ -421,19 +421,26 @@ export func cmd_new(proj_name: Bytes, tmpl: Bytes) -> Int
     var tst_dir: Bytes = concat2(proj_name, "/tests")
     var _m1: Int = fs.fs_mkdir_p(src_dir)
     var _m2: Int = fs.fs_mkdir_p(tst_dir)
-    var manifest: Bytes = concat3("[package]\nname = \"", proj_name, "\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    var manifest: Bytes = concat3("[package]\nname = \"", proj_name, "\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.qi\"\n")
     var _w0: Int = fm.write_file_overwrite(concat2(proj_name, "/qi.toml"), manifest)
     var main_src: Bytes = ""
-    if eq(tmpl, "zh") then
-        main_src = "模块 主程序\n\n@layout(c, size = 16)\n公开 结构体 风险请求 {\n    分数: 整数\n    等级: 整数\n}\n\n公开 策略表 风险裁决(分数: 整数, 等级: 整数) -> 整数 {\n    当 分数 >= 900 且 等级 >= 2 => 3\n    当 分数 >= 500 => 2\n    默认 => 0\n}\n\n公开 函数 main() -> 整数 {\n    返回 风险裁决(950, 2)\n}\n"
+    var test_src: Bytes = "module main_test\n\npub fun test_basic() -> Bool {\n    return (20 + 22) == 42\n}\n\npub fun main() -> Int {\n    if test_basic() { return 0 }\n    return 1\n}\n"
+    if eq(tmpl, "v4") then
+        main_src = "模块 主意图\n\n导入 标准库.感知 作为 感知\n导入 标准库.降维 作为 降维\n\n体锚 项目红线 {\n    预算上限 50微秒\n    允许权限 只读\n    禁止权限 显卡, 写文件, 网络\n    无旋 认知态 == 未知 或 认知态 == 模糊 => 放行位 == 0\n    守恒 放行位 == 1 仅当 环流旋度 <= 500 万分比\n}\n\n意图 裁决请求\n  锚定 项目红线\n  升维 请求帧32 {\n    认知态: 五态\n    环流旋度: 0..=10000 万分比\n    风险标志: 标志\n    步数: 步\n  }\n  降维 裁决结果24 {\n    动作: 0..=3 标志\n    原因码: 9000..=9099\n    放行位: 0..=1 标志\n  }\n  预算 20微秒，权限 只读\n\n  若 (风险标志 & 1) != 0   => 裁决结果24(动作: 0, 原因码: 9001, 放行位: 0)\n  若 认知态 == 未知        => 裁决结果24(动作: 2, 原因码: 9002, 放行位: 0)\n  若 认知态 == 模糊        => 裁决结果24(动作: 2, 原因码: 9003, 放行位: 0)\n  若 环流旋度 > 500 万分比 => 裁决结果24(动作: 2, 原因码: 9004, 放行位: 0)\n  若 认知态 == 实证        => 裁决结果24(动作: 1, 原因码: 9000, 放行位: 1)\n  其余                     => 裁决结果24(动作: 2, 原因码: 9009, 放行位: 0)\n结束\n\n公开 函数 main() -> 整数 {\n    令 态: 整数 = 感知.置信度升维五态(9800, 假)\n    令 裁: 裁决结果24 = 裁决请求(请求帧32(认知态: 态, 环流旋度: 120, 风险标志: 0, 步数: 1))\n    断言(裁.放行位 == 1 且 降维.严禁独显接触(降维.权限_只读))\n    返回 降维.打包裁决码(裁.动作, 裁.原因码)\n}\n"
+        test_src = "导入 标准库.流演 作为 流演\n\n公开 函数 main() -> 整数 {\n    令 样本: List<Int> = [-5, 10, 20, 30]\n    断言(流演.正数求和(样本) == 60)\n    断言(流演.达标计数(样本, 20) == 2)\n    返回 0\n}\n"
+        var gold_v4: Bytes = "{\"id\":\"v4_ok\",\"function\":\"main\",\"args\":[],\"expected\":1009000}\n"
+        var _wg: Int = fm.write_file_overwrite(concat2(proj_name, "/golden.jsonl"), gold_v4)
     else
-        if eq(tmpl, "policy") or eq(tmpl, "guardrail") then
-            main_src = "module main\n\n@layout(c, size = 16)\npub struct GuardInput {\n    risk_score: Int\n    privilege: Int\n}\n\npub policy table decide_action(risk_score: Int, privilege: Int) -> Int {\n    when risk_score >= 900, privilege >= 2 => 3\n    when risk_score >= 500 => 2\n    default => 0\n}\n\npub fun main() -> Int {\n    return decide_action(920, 2)\n}\n"
+        if eq(tmpl, "zh") then
+            main_src = "模块 主程序\n\n@layout(c, size = 16)\n公开 结构体 风险请求 {\n    分数: 整数\n    等级: 整数\n}\n\n公开 策略表 风险裁决(分数: 整数, 等级: 整数) -> 整数 {\n    当 分数 >= 900 且 等级 >= 2 => 3\n    当 分数 >= 500 => 2\n    默认 => 0\n}\n\n公开 函数 main() -> 整数 {\n    返回 风险裁决(950, 2)\n}\n"
         else
-            main_src = "module main\n\npub fun add(a: Int, b: Int) -> Int {\n    return a + b\n}\n\npub fun main() -> Int {\n    return add(20, 22)\n}\n"
+            if eq(tmpl, "policy") or eq(tmpl, "guardrail") then
+                main_src = "module main\n\n@layout(c, size = 16)\npub struct GuardInput {\n    risk_score: Int\n    privilege: Int\n}\n\npub policy table decide_action(risk_score: Int, privilege: Int) -> Int {\n    when risk_score >= 900, privilege >= 2 => 3\n    when risk_score >= 500 => 2\n    default => 0\n}\n\npub fun main() -> Int {\n    return decide_action(920, 2)\n}\n"
+            else
+                main_src = "module main\n\npub fun add(a: Int, b: Int) -> Int {\n    return a + b\n}\n\npub fun main() -> Int {\n    return add(20, 22)\n}\n"
+            end
         end
     end
-    var test_src: Bytes = "module main_test\n\npub fun test_basic() -> Bool {\n    return (20 + 22) == 42\n}\n\npub fun main() -> Int {\n    if test_basic() { return 0 }\n    return 1\n}\n"
     var _w1: Int = fm.write_file_overwrite(concat2(src_dir, "/main.qi"), main_src)
     var _w2: Int = fm.write_file_overwrite(concat2(tst_dir, "/main_test.qi"), test_src)
     out_ln(concat3("NEW_PROJECT_OK dir=", proj_name, concat2(" template=", tmpl)))
@@ -547,6 +554,8 @@ export func cmd_spec(as_json: Bool) -> Int
         out_ln("  * Open `量纲` (`QI4901`), native `五态` (`QI4902`), `格林` `无旋`/`守恒` (`QI4903`), cross-intent `体锚`/`bulk_anchor` (`QI4905`), Jin 2.0 `contract import` + `.qicart v4` + `qi.manifest/1` `green_curl_ok`.")
         out_ln("- 4D Bounded Flow, Streaming Cursor & Parallel Collapse (`| 筛 | 映 | 归约`, `游标`/`cursor`, `平行试探`/`explore`):")
         out_ln("  * Single-loop zero-alloc collection pipe fusion, mandatory positive `上限 N 步`/`max_steps N` stop-locked cursors, deterministic `平行试探` collapse with fail-closed `兜底`/`fallback` (`QI4904`).")
+        out_ln("- Five-Family Standard Facade (`标准库.感知`/`量纲`/`格林`/`流演`/`降维` & `qi_std.{sense,units,green,flow,lower}`, 19 precompiled `qi_std.qlib` modules):")
+        out_ln("  * Scaffold with `qi-native new <dir> --v4`, then run directly via `qi-native check|run|build <dir>` using `qi.toml`.")
         out_ln("- Zero-copy POD ABI: `@layout(c, size = N) pub struct ...` -> W^X x86-64 JIT & Universal AVX-512F DLUT1.")
         out_ln("- Zero-alloc text scan: `BytesView` + compile-time Auto-AC `.lybc v17` `.rodata_tbl` (AVX2 Teddy).")
         out_ln("- Policy audit & corpora: `policy-report --json --strict`, `jqc1 pack|verify`, `export-jqf1`, `pcc-bench --export-table`.")

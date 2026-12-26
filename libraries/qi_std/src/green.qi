@@ -1,0 +1,53 @@
+module green
+
+// =============================================================================
+// Qi v4.0 Family 3: Green Conservation & APW1 Anti-Phase Immunity (`格林`)
+// Runtime Green-Stokes boundary conservation checks + overflow-proof APW1 fingerprints.
+// =============================================================================
+
+pub fun abs_i64(x: Int) -> Int {
+    if x < 0 { return 0 - x }
+    return x
+}
+
+// Relative loop curl in basis points (0..10000+ bp) between forward `in_val` and closed-loop `out_val`
+pub fun curl_delta_bp(in_val: Int, out_val: Int) -> Int {
+    let diff = abs_i64(in_val - out_val)
+    if diff == 0 { return 0 }
+    let denom = abs_i64(in_val)
+    if denom == 0 { return 10000 }
+    if diff > 900000000000000 { return 10000 }
+    return (diff * 10000) / denom
+}
+
+pub fun is_irrotational_bp(curl_bp: Int, max_curl_bp: Int) -> Bool {
+    return curl_bp >= 0 && curl_bp <= max_curl_bp
+}
+
+// Strict boundary conservation: net flux `in_total - out_total - retained` MUST equal 0!
+pub fun boundary_conserved(in_total: Int, out_total: Int, retained: Int) -> Bool {
+    return (in_total - out_total) == retained
+}
+
+// 31-bit masked overflow-proof 64-bit APW1 anti-phase fingerprint (safe across full i64 domain!)
+pub fun apw1_fingerprint(domain_id: Int, pattern_id: Int, payload_hash: Int) -> Int {
+    let a = ((domain_id & 2147483647) * 1315423911) ^ ((pattern_id & 2147483647) * 2654435761)
+    let b = ((a ^ payload_hash) & 2147483647) * 2246822519
+    return b ^ (b >> 16)
+}
+
+pub fun apw1_ring_has(slots: List<Int>, fp: Int) -> Bool {
+    return slots | any(x => x == fp)
+}
+
+pub fun apw1_ring_push(slots: List<Int>, cap: Int, writes: Int, fp: Int) -> List<Int> {
+    let eff_cap = if cap <= 0 { 16 } else if cap > 256 { 256 } else { cap }
+    if apw1_ring_has(slots, fp) {
+        return slots
+    }
+    if list_length(slots) < eff_cap {
+        return list_append(slots, fp)
+    }
+    let idx = (if writes < 0 { 0 - writes } else { writes }) % eff_cap
+    return list_set(slots, idx, fp)
+}

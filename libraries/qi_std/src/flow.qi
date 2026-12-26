@@ -1,0 +1,45 @@
+module flow
+
+// =============================================================================
+// Qi v4.0 Family 4: Bounded Flow (`流演`)
+// Single-loop zero-intermediate-allocation bounded collection & stream primitives
+// powered natively by Qi v4.0 Phase 4.2 pipes (`| filter | map | fold | take | count | any | all`).
+// =============================================================================
+
+pub fun sum_positive(xs: List<Int>) -> Int {
+    return xs | filter(x => x > 0) | fold(0, (acc, v) => acc + v)
+}
+
+pub fun sum_in_range(xs: List<Int>, lo: Int, hi: Int) -> Int {
+    return xs | filter(x => x >= lo && x <= hi) | fold(0, (acc, v) => acc + v)
+}
+
+pub fun count_gte(xs: List<Int>, threshold: Int) -> Int {
+    return xs | filter(x => x >= threshold) | count
+}
+
+pub fun any_eq(xs: List<Int>, target: Int) -> Bool {
+    return xs | any(x => x == target)
+}
+
+pub fun all_within(xs: List<Int>, lo: Int, hi: Int) -> Bool {
+    return xs | all(x => x >= lo && x <= hi)
+}
+
+pub fun take_positive(xs: List<Int>, limit: Int) -> List<Int> {
+    if limit <= 0 { return List<Int>() }
+    let out: List<Int> = xs | filter(x => x > 0) | take(limit)
+    return out
+}
+
+pub fun scale_and_sum(xs: List<Int>, factor: Int, limit: Int) -> Int {
+    if limit <= 0 { return 0 }
+    return xs | take(limit) | map(x => x * factor) | fold(0, (acc, v) => acc + v)
+}
+
+pub fun clamp_steps(requested: Int, max_cap: Int) -> Int {
+    if max_cap <= 0 { return 0 }
+    if requested <= 0 { return 0 }
+    if requested > max_cap { return max_cap }
+    return requested
+}
