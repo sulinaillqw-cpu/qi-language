@@ -12,7 +12,7 @@ $name = "qi-enterprise-$version-windows-x64"
 $Destination = [IO.Path]::GetFullPath($Destination)
 $stage = Join-Path $root ("target/package-" + [guid]::NewGuid())
 $pkg = "$stage/$name"
-foreach ($d in @($Destination,"$pkg/bin","$pkg/examples","$pkg/docs","$pkg/native_bootstrap/jin_runtime","$pkg/sdk/python","$pkg/jin")) {
+foreach ($d in @($Destination,"$pkg/bin","$pkg/examples","$pkg/docs","$pkg/native_bootstrap/jin_runtime","$pkg/jin")) {
     [IO.Directory]::CreateDirectory($d) | Out-Null
 }
 try {
@@ -26,13 +26,13 @@ try {
     ($intro + '在解压目录运行 `./bin/qi.exe run examples/中文购物.qi`。更多用法见 [快速入门](docs/QUICKSTART.md)。') | Set-Content "$pkg/README.md" -Encoding utf8NoBOM
     Copy-Item -LiteralPath "$jin/NOTICE","$jin/LICENSE" -Destination "$pkg/jin"
     Get-ChildItem "$root/examples" -Filter '中文*.qi' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination "$pkg/examples" }
+    Get-ChildItem "$root/examples" -Filter 'intent_5d_*_v4.qi' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination "$pkg/examples" }
     if (Test-Path "$root/examples/qi_jin_minimal_starter") {
         Copy-Item -LiteralPath "$root/examples/qi_jin_minimal_starter" -Recurse -Destination "$pkg/examples"
     }
     ((Get-Content "$root/docs/QUICKSTART.md" -Raw) -split '<details>',2)[0] | Set-Content "$pkg/docs/QUICKSTART.md" -Encoding utf8NoBOM
     Copy-Item -LiteralPath "$root/docs/HZDOC.md","$root/docs/JIN_QI_TWINS.md" -Destination "$pkg/docs"
     Copy-Item -LiteralPath "$root/libraries","$root/policies" -Recurse -Destination $pkg
-    Copy-Item -LiteralPath "$root/sdk/python/qi_runtime","$root/sdk/python/test_native.py","$root/sdk/python/README.md","$root/sdk/python/pyproject.toml" -Recurse -Destination "$pkg/sdk/python" -Exclude '__pycache__','*.pyc'
     $components = [ordered]@{}
     Get-ChildItem "$pkg/bin" -File | ForEach-Object { $components[$_.Name]=(Get-FileHash $_.FullName).Hash }
     $manifest = [ordered]@{version=$version; target='windows-x64'; sha256=$components; jin=(Get-Content "$root/native_bootstrap/toolchain.lock.json" -Raw | ConvertFrom-Json)}

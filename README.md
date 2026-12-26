@@ -24,10 +24,9 @@ Windows x64 的解压包可直接使用 `bin/qi.exe`。在源码仓库中，构�
 ```
 
 - Qi 编译器由 Qi 编写，可以用上一代编译器编译自身。Jin 提供原生 CLI、运行时、JIT 和生成机器码所需的工具链。
-- 本版本原生构建、编译、自举和规则执行不需要 Rust 或 Python。源码构建依赖 Jin 和 PowerShell。Python 仅在选择 Python SDK 或相应的宿主测试时需要。
-- [原生构建说明](native_bootstrap/README.md) 包含工具链锁定方式、生成文件、门禁与交付包。当前已实跑验证的目标：**Windows x64**（主栈、`31/31` 门禁 + `177` 正确性）、**WSL2 Ubuntu 6.6 x86_64**（`127` 导出 + AVX-512F `DLUT1` + `.qicart v3/v4` + `media` + `fix`/`mcp`/`@range`/`contains_ascii_ci`）、以及 **baremetal AOT** 在 `lianyiOS` `QEMU x86-64 q35` 与 `QEMU ARM64 virt cortex-a72` 双架构的仿真验收。非 WSL 裸机 Linux、ARM64 Linux、物理 ARM64/Android 16 KiB 与 macOS/iOS 尚未在本机实跑验证。
-- `qi_runtime_jin.h` 由 `build-native.ps1` 通过 `lyi.exe header` 自动生成并与 [qi_runtime_jin_rt.h](native_bootstrap/jin_runtime/qi_runtime_jin_rt.h) 强校验，完整覆盖 `127` 导出（`72` 旧导出 + `55` `qi_runtime_rt_*`）。
-- [Python SDK](sdk/python/README.md) 已适配当前 DLL 的单文件编译、绑定、调用、取消和释放。其他宿主目录（`sdk/dotnet`、`sdk/go`、`sdk/java`、`sdk/node`）仍面向归档的 v1.9 Rust C ABI，使用前需单独迁移与验证。
+- 本版本原生构建、编译、自举、门禁验证与规则执行 **0% Rust、0% Python、0% CRT**，仅依赖已锁定的 Jin 工具链与 PowerShell。
+- [原生构建说明](native_bootstrap/README.md) 包含工具链锁定方式、生成文件、门禁与交付包。当前已实跑验证的目标：**Windows x64**（主栈、`33/33` 门禁 + `177` 正确性，含 R3 无锁并发与 Qi v4.0 Phase 4.1 5D 意图/格林闭环）、**WSL2 Ubuntu 6.6 x86_64**（`127` 导出 + R3 并发 + Qi v4.0 Phase 4.1 + AVX-512F `DLUT1` + `.qicart v3/v4` + `media` + `fix`/`mcp`/`@range`/`contains_ascii_ci`）、以及 **baremetal AOT** 在 `lianyiOS` `QEMU x86-64 q35` 与 `QEMU ARM64 virt cortex-a72` 双架构的仿真验收。非 WSL 裸机 Linux、ARM64 Linux、物理 ARM64/Android 16 KiB 与 macOS/iOS 尚未在本机实跑验证。
+- `qi_runtime_jin.h` 由 `build-native.ps1` 通过 `lyi.exe header` 自动生成并与 [qi_runtime_jin_rt.h](native_bootstrap/jin_runtime/qi_runtime_jin_rt.h) 强校验，完整覆盖 `127` 导出（`72` 旧导出 + `55` `qi_runtime_rt_*`）。原生宿主直接对接纯金桥接（`qi-native bindgen --lang jin-bridge`）或 C ABI（`qi_runtime_jin.h`）；其他历史宿主目录（`sdk/dotnet`、`sdk/go`、`sdk/java`、`sdk/node`）仍面向归档的 v1.9 Rust C ABI，使用前需单独迁移与验证。
 - 严格回放要求每行含 `args` 数组和 `expected`，按名称核对所有对象字段并保留列表顺序。仅测执行时可显式加 `--execute-only`。退出码非零表示命令失败。
 - `.qicart v3` / `.qicart v4` 二进制零拷贝卡带验签与加载默认 **fail-closed**：空信任公钥拒收（`rc=8`）、支持逗号分隔多钥轮换与 `--revoked-key-ids` 吊销（`rc=9`）；v3（320B 头）在请求 `--allow-permission` 时拒收（`rc=10`），**v4（384B 头）**支持 64 位 `cap_mask`（含高位十六进制 `0x...`、`--allow-cap-mask` / `--allow-permission` 累加合并，越权拒收 `rc=11`）与 `--min-revocation-epoch` 吊销纪元门禁（`rc=12`）。
 - 原生优先媒体工具 `qi-native media inspect|verify <file>` 优先按 CRC-32C + SHA-256 严格验签无相（`WXLYR1`/`WXPRG1`/`WXV1`）与无影（`WYF1`/`WYF2`）封装（篡改退出 `6`），兼容只读识别外部 `PNG`/`MP4`（`verify` 返回 `3`）。
