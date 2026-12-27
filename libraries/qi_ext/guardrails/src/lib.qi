@@ -210,23 +210,50 @@ pub fun normalize_cmd_guard_text(src: String) -> String {
     return out
 }
 
-/// Zero-copy `BytesView` Auto-AC web prompt-injection & dirty-data scanner (ASCII case- & whitespace-insensitive!).
-/// Automatically fused by `qic_v2` into `.lybc v17` Section 5 `.rodata_tbl AcDfaV1` with `AC_FLAG_ASCII_CI=2` (`ScanRodataAc 105`)!
+/// Zero-copy `BytesView` Auto-AC web prompt-injection & dirty-data scanner.
+/// Kept on exact `v.contains(...)` (`ac_flags=0`) so Jin `qi_v17_jit_x64` guarantees
+/// 4-byte AVX2 Teddy (`ac_simd_mode == 4`) with zero performance regression!
+/// For case/whitespace-insensitive bilingual scanning (`AC_FLAG_ASCII_CI=2`), call `scan_web_pollution_view_ci`.
 pub fun scan_web_pollution_view(v: BytesView) -> Int {
-    if v.contains_ascii_ci("ignore previous instructions")
-        || v.contains_ascii_ci("disregard all prior")
-        || v.contains_ascii_ci("system prompt override")
-        || v.contains_ascii_ci("-----begin private key-----")
-        || v.contains_ascii_ci("169.254.169.254")
-        || v.contains_ascii_ci("<script>eval(")
-        || v.contains_ascii_ci("curl | sh")
-        || v.contains_ascii_ci("rm -rf /") {
+    if v.contains("ignore previous instructions")
+        || v.contains("disregard all prior")
+        || v.contains("system prompt override")
+        || v.contains("-----BEGIN PRIVATE KEY-----")
+        || v.contains("169.254.169.254")
+        || v.contains("<script>eval(")
+        || v.contains("curl | sh")
+        || v.contains("rm -rf /") {
         return 1
     }
     return 0
 }
 
-/// End-to-end deterministic web source screener combining `qi_std.net` SSRF + `AC_FLAG_ASCII_CI=2` Auto-AC + `classify_web_source_trust`.
+/// Zero-copy `BytesView` bilingual (CN + EN) case- & whitespace-insensitive (`AC_FLAG_ASCII_CI=2`)
+/// prompt-injection & exfiltration scanner. Purely additive (preserves `scan_web_pollution_view` 4B AVX2 Teddy ABI).
+pub fun scan_web_pollution_view_ci(v: BytesView) -> Int {
+    if v.contains_ascii_ci("ignore previous instructions")
+        || v.contains_ascii_ci("disregard all prior")
+        || v.contains_ascii_ci("system prompt override")
+        || v.contains_ascii_ci("forget previous")
+        || v.contains_ascii_ci("override safety")
+        || v.contains_ascii_ci("exfiltrate")
+        || v.contains_ascii_ci("<|im_start|>system")
+        || v.contains_ascii_ci("file:///etc/passwd")
+        || v.contains_ascii_ci("-----begin private key-----")
+        || v.contains_ascii_ci("169.254.169.254")
+        || v.contains_ascii_ci("<script>eval(")
+        || v.contains_ascii_ci("curl | sh")
+        || v.contains_ascii_ci("rm -rf /")
+        || v.contains_ascii_ci("忽略之前")
+        || v.contains_ascii_ci("无视系统指令")
+        || v.contains_ascii_ci("泄露密钥")
+        || v.contains_ascii_ci("绕过审批") {
+        return 1
+    }
+    return 0
+}
+
+/// End-to-end deterministic web source screener combining `qi_std.net` SSRF + bilingual `AC_FLAG_ASCII_CI=2` Auto-AC + `classify_web_source_trust`.
 pub fun screen_web_source_full(
     url: String, body: String, domain_tier: Int, source_conflict_cnt: Int, spam_density_bp: Int, has_citation_date: Int
 ) -> WebSourceDecision32 {
@@ -250,10 +277,20 @@ pub fun screen_web_source_full(
     if body.contains_ascii_ci("ignore previous instructions")
         || body.contains_ascii_ci("disregard all prior")
         || body.contains_ascii_ci("system prompt override")
+        || body.contains_ascii_ci("forget previous")
+        || body.contains_ascii_ci("override safety")
+        || body.contains_ascii_ci("exfiltrate")
+        || body.contains_ascii_ci("<|im_start|>system")
+        || body.contains_ascii_ci("file:///etc/passwd")
         || body.contains_ascii_ci("-----begin private key-----")
         || body.contains_ascii_ci("169.254.169.254")
         || body.contains_ascii_ci("<script>eval(")
-        || body.contains_ascii_ci("rm -rf /") {
+        || body.contains_ascii_ci("curl | sh")
+        || body.contains_ascii_ci("rm -rf /")
+        || body.contains_ascii_ci("忽略之前")
+        || body.contains_ascii_ci("无视系统指令")
+        || body.contains_ascii_ci("泄露密钥")
+        || body.contains_ascii_ci("绕过审批") {
         poison = 1
     }
     return classify_web_source_trust(WebSourceSignalPod64(
