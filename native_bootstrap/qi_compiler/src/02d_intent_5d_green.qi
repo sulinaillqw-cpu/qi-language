@@ -130,6 +130,25 @@ struct Q4ExprInfo {
     toks: List<Tok>
 }
 
+struct Q4RelPred {
+    lhs: String
+    lmul: Int
+    op: Int
+    rhs: String
+    rmul: Int
+}
+
+struct Q4RelTerm {
+    ok: Bool
+    name: String
+    mul: Int
+}
+
+struct Q4RelRes {
+    rels: List<Q4RelPred>
+    all_exact: Bool
+}
+
 struct Q4BoundOpt {
     has_lo: Bool
     lo: Int
@@ -285,11 +304,21 @@ fun q4_builtin_units() -> List<Q4Unit> {
     us = list_append(us, Q4Unit(name: "cm", family: "length", scale: 10, is_bare_ok: false, is_epistemic: false))
     us = list_append(us, Q4Unit(name: "米", family: "length", scale: 1000, is_bare_ok: false, is_epistemic: false))
     us = list_append(us, Q4Unit(name: "m", family: "length", scale: 1000, is_bare_ok: false, is_epistemic: false))
-    // Ratio (base: bp / 万分比)
-    us = list_append(us, Q4Unit(name: "万分比", family: "ratio", scale: 1, is_bare_ok: false, is_epistemic: false))
-    us = list_append(us, Q4Unit(name: "bp", family: "ratio", scale: 1, is_bare_ok: false, is_epistemic: false))
-    us = list_append(us, Q4Unit(name: "百分比", family: "ratio", scale: 100, is_bare_ok: false, is_epistemic: false))
-    us = list_append(us, Q4Unit(name: "pct", family: "ratio", scale: 100, is_bare_ok: false, is_epistemic: false))
+    // Ratio (base: ppm / 百万分比 = 1, bp / 万分比 = 100, pct / 百分比 = 10000)
+    us = list_append(us, Q4Unit(name: "百万分比", family: "ratio", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "ppm", family: "ratio", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "万分比", family: "ratio", scale: 100, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "bp", family: "ratio", scale: 100, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "百分比", family: "ratio", scale: 10000, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "pct", family: "ratio", scale: 10000, is_bare_ok: false, is_epistemic: false))
+    // Power (base: mW / 毫瓦)
+    us = list_append(us, Q4Unit(name: "毫瓦", family: "power", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "mW", family: "power", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "瓦", family: "power", scale: 1000, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "W", family: "power", scale: 1000, is_bare_ok: false, is_epistemic: false))
+    // Temperature (base: degC / 摄氏度)
+    us = list_append(us, Q4Unit(name: "摄氏度", family: "temp", scale: 1, is_bare_ok: false, is_epistemic: false))
+    us = list_append(us, Q4Unit(name: "degC", family: "temp", scale: 1, is_bare_ok: false, is_epistemic: false))
     // Steps
     us = list_append(us, Q4Unit(name: "步", family: "step", scale: 1, is_bare_ok: false, is_epistemic: false))
     us = list_append(us, Q4Unit(name: "step", family: "step", scale: 1, is_bare_ok: false, is_epistemic: false))
@@ -603,6 +632,36 @@ fun q4_rewrite_arith(
         return Q4ExprInfo(ok: true, err: "", code: "", ln: ln, family: res_fam, unit_name: res_un, scale: res_sc, is_bare_ok: res_bare, is_epistemic: false, is_lit: false, lit_val: 0, has_explicit_unit: false, toks: out_t)
     }
 
+    // 1b. Check for top-level `*` (39) scaling a field by a dimensionless integer literal (`k * f` or `f * k`)
+    let msplit = -1
+    let md = 0
+    let mi = e - 1
+    while mi > s {
+        let mtk = toks[mi].k
+        if mtk == 21 || mtk == 25 { md = md + 1 }
+        else if mtk == 20 || mtk == 24 { md = md - 1 }
+        else if md == 0 && mtk == 39 { msplit = mi; break }
+        mi = mi - 1
+    }
+    if msplit > s && msplit + 1 < e {
+        let ml = q4_rewrite_arith(toks, s, msplit, in_is_struct, in_struct_name, in_param, fields, units, consts, is_out_ctx)
+        if !ml.ok { return ml }
+        let mr = q4_rewrite_arith(toks, msplit + 1, e, in_is_struct, in_struct_name, in_param, fields, units, consts, is_out_ctx)
+        if !mr.ok { return mr }
+        if ml.is_epistemic || mr.is_epistemic {
+            return q4_expr_err("QI4902", ln, "QI4902: epistemic state cannot be multiplied at line " + int_to_string(ln))
+        }
+        let mout = List<Tok>()
+        mout = append_toks(mout, ml.toks)
+        mout = list_append(mout, toks[msplit])
+        mout = append_toks(mout, mr.toks)
+        let mfam = if string_length(ml.family) > 0 { ml.family } else { mr.family }
+        let mun = if string_length(ml.family) > 0 { ml.unit_name } else { mr.unit_name }
+        let msc = if string_length(ml.family) > 0 { ml.scale } else { mr.scale }
+        let mbare = if string_length(ml.family) > 0 { ml.is_bare_ok } else { mr.is_bare_ok }
+        return Q4ExprInfo(ok: true, err: "", code: "", ln: ln, family: mfam, unit_name: mun, scale: msc, is_bare_ok: mbare, is_epistemic: false, is_lit: false, lit_val: 0, has_explicit_unit: false, toks: mout)
+    }
+
     // 2. Integer literal with optional unit: `500 万分比` or `-100 毫秒` or `42`
     let has_num = false
     let nv = 0
@@ -848,6 +907,24 @@ fun q4_rewrite_atom_pred(
                 nl = list_append(nl, mk_tok(2, "", mul, ln))
                 nl = list_append(nl, mk_tok(21, ")", 0, ln))
                 l_toks = nl
+            } else if !rhs.is_lit && rhs.scale > lhs.scale && (rhs.scale % lhs.scale) == 0 {
+                let mul_r = rhs.scale / lhs.scale
+                let nr = List<Tok>()
+                nr = list_append(nr, mk_tok(20, "(", 0, ln))
+                nr = append_toks(nr, rhs.toks)
+                nr = list_append(nr, mk_tok(39, "*", 0, ln))
+                nr = list_append(nr, mk_tok(2, "", mul_r, ln))
+                nr = list_append(nr, mk_tok(21, ")", 0, ln))
+                r_toks = nr
+            } else if !rhs.is_lit && lhs.scale > rhs.scale && (lhs.scale % rhs.scale) == 0 {
+                let mul_l = lhs.scale / rhs.scale
+                let nl2 = List<Tok>()
+                nl2 = list_append(nl2, mk_tok(20, "(", 0, ln))
+                nl2 = append_toks(nl2, lhs.toks)
+                nl2 = list_append(nl2, mk_tok(39, "*", 0, ln))
+                nl2 = list_append(nl2, mk_tok(2, "", mul_l, ln))
+                nl2 = list_append(nl2, mk_tok(21, ")", 0, ln))
+                l_toks = nl2
             } else {
                 let smsg = "QI4901: incompatible unit scales at line " + int_to_string(ln) + " ('" + lhs.unit_name + "' vs '" + rhs.unit_name + "')"
                 vs = list_append(vs, Q4Vortex(code: "QI4901", intent_name: intent_name, line: ln, law_line: 0, message: smsg))
@@ -1247,13 +1324,543 @@ fun q4_extract_out_field_toks(out_toks: List<Tok>, out_is_struct: Bool, out_fnam
     return List<Tok>()
 }
 
-// Evaluates one atomic output constraint `<out_f> <op> <const | in_var>` on a single arm.
+// =============================================================================
+// Qi v4.1 Relational (`COL op COL`) & Linear Sum Conservation Green Prover
+// =============================================================================
+
+fun q4_str_cmp(a: String, b: String) -> Int {
+    let na = string_length(a)
+    let nb = string_length(b)
+    let m = if na < nb { na } else { nb }
+    let i = 0
+    while i < m {
+        let ca = string_char_at(a, i)
+        let cb = string_char_at(b, i)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        i = i + 1
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    return 0
+}
+
+fun q4_flip_cmp_op(op: Int) -> Int {
+    if op == 33 { return 35 }
+    if op == 35 { return 33 }
+    if op == 34 { return 36 }
+    if op == 36 { return 34 }
+    return op
+}
+
+fun q4_neg_cmp_op(op: Int) -> Int {
+    if op == 31 { return 32 }
+    if op == 32 { return 31 }
+    if op == 33 { return 36 }
+    if op == 36 { return 33 }
+    if op == 34 { return 35 }
+    if op == 35 { return 34 }
+    return op
+}
+
+fun q4_canon_rel(lhs: String, lmul: Int, op: Int, rhs: String, rmul: Int) -> Q4RelPred {
+    if q4_str_cmp(lhs, rhs) > 0 {
+        return Q4RelPred(lhs: rhs, lmul: rmul, op: q4_flip_cmp_op(op), rhs: lhs, rmul: lmul)
+    }
+    return Q4RelPred(lhs: lhs, lmul: lmul, op: op, rhs: rhs, rmul: rmul)
+}
+
+fun q4_parse_rel_term(toks: List<Tok>, s_in: Int, e_in: Int) -> Q4RelTerm {
+    let s = s_in
+    let e = e_in
+    while s < e && toks[s].k == 20 && toks[e - 1].k == 21 {
+        let cp = find_matching_tok(toks, s, 20, 21)
+        if cp == e - 1 { s = s + 1; e = e - 1 } else { break }
+    }
+    if s >= e { return Q4RelTerm(ok: false, name: "", mul: 1) }
+    let lp = pol_parse_lhs_path(toks, s, e)
+    if lp.ok && lp.next_pos == e {
+        return Q4RelTerm(ok: true, name: lp.name, mul: 1)
+    }
+    // Support `(path * k)` emitted by same-family unit scale normalization!
+    if lp.ok && lp.next_pos + 1 < e && toks[lp.next_pos].k == 39 {
+        let kc = pol_parse_int_lit(toks, lp.next_pos + 1, e)
+        if kc.ok && kc.v > 0 {
+            return Q4RelTerm(ok: true, name: lp.name, mul: kc.v)
+        }
+    }
+    // Support `(k * path)`
+    let mpos = -1
+    let mi = s
+    while mi < e {
+        if toks[mi].k == 39 { mpos = mi; break }
+        mi = mi + 1
+    }
+    if mpos > s && mpos + 1 < e {
+        let kc2 = pol_parse_int_lit(toks, s, mpos)
+        let lp2 = pol_parse_lhs_path(toks, mpos + 1, e)
+        if kc2.ok && kc2.v > 0 && lp2.ok && lp2.next_pos == e {
+            return Q4RelTerm(ok: true, name: lp2.name, mul: kc2.v)
+        }
+    }
+    return Q4RelTerm(ok: false, name: "", mul: 1)
+}
+
+fun q4_extract_conj_rels(toks: List<Tok>, s: Int, e: Int, ln: Int) -> Q4RelRes {
+    let rels = List<Q4RelPred>()
+    let all_exact = true
+    let cur = s
+    let ps = s
+    let d = 0
+    while cur <= e {
+        let sep = (cur == e) || (d == 0 && (toks[cur].k == 47 || toks[cur].k == 26))
+        if cur < e {
+            if toks[cur].k == 20 || toks[cur].k == 24 { d = d + 1 }
+            else if toks[cur].k == 21 || toks[cur].k == 25 { d = d - 1 }
+        }
+        if sep && cur > ps {
+            let br = pol_extract_conj_bounds(toks, ps, cur, ln)
+            if !(br.ok && br.exact && list_length(br.bounds) > 0) {
+                let atom_s = ps
+                let atom_e = cur
+                while atom_s < atom_e && toks[atom_s].k == 20 && toks[atom_e - 1].k == 21 {
+                    let cp = find_matching_tok(toks, atom_s, 20, 21)
+                    if cp == atom_e - 1 { atom_s = atom_s + 1; atom_e = atom_e - 1 } else { break }
+                }
+                let cmp_p = -1
+                let cd = 0
+                let k = atom_s
+                while k < atom_e {
+                    let tk = toks[k].k
+                    if tk == 20 || tk == 24 { cd = cd + 1 }
+                    else if tk == 21 || tk == 25 { cd = cd - 1 }
+                    else if cd == 0 && tk >= 31 && tk <= 36 { cmp_p = k; break }
+                    k = k + 1
+                }
+                if cmp_p > atom_s && cmp_p + 1 < atom_e {
+                    let lt = q4_parse_rel_term(toks, atom_s, cmp_p)
+                    let rt = q4_parse_rel_term(toks, cmp_p + 1, atom_e)
+                    if lt.ok && rt.ok && lt.name != rt.name {
+                        rels = list_append(rels, q4_canon_rel(lt.name, lt.mul, toks[cmp_p].k, rt.name, rt.mul))
+                    } else {
+                        all_exact = false
+                    }
+                } else {
+                    all_exact = false
+                }
+            }
+        }
+        if sep { ps = cur + 1 }
+        cur = cur + 1
+    }
+    return Q4RelRes(rels: rels, all_exact: all_exact)
+}
+
+fun q4_rel_implies(have: Q4RelPred, want: Q4RelPred) -> Bool {
+    if have.lhs != want.lhs || have.rhs != want.rhs { return false }
+    if have.lmul * want.rmul != want.lmul * have.rmul { return false }
+    if have.op == want.op { return true }
+    if have.op == 31 && (want.op == 34 || want.op == 36) { return true }
+    if have.op == 33 && (want.op == 34 || want.op == 32) { return true }
+    if have.op == 35 && (want.op == 36 || want.op == 32) { return true }
+    return false
+}
+
+fun q4_rels_contradict_pair(a: Q4RelPred, b: Q4RelPred) -> Bool {
+    if a.lhs != b.lhs || a.rhs != b.rhs { return false }
+    if a.lmul * b.rmul != b.lmul * a.rmul { return false }
+    let nb = Q4RelPred(lhs: b.lhs, lmul: b.lmul, op: q4_neg_cmp_op(b.op), rhs: b.rhs, rmul: b.rmul)
+    if q4_rel_implies(a, nb) { return true }
+    let na = Q4RelPred(lhs: a.lhs, lmul: a.lmul, op: q4_neg_cmp_op(a.op), rhs: a.rhs, rmul: a.rmul)
+    return q4_rel_implies(b, na)
+}
+
+fun q4_add_rel(rels_in: List<Q4RelPred>, r: Q4RelPred) -> List<Q4RelPred> {
+    let out = rels_in
+    let n = list_length(out)
+    let has_le = false
+    let has_ge = false
+    let i = 0
+    while i < n {
+        let ex = out[i]
+        if q4_rel_implies(ex, r) { return out }
+        if ex.lhs == r.lhs && ex.rhs == r.rhs && ex.lmul * r.rmul == r.lmul * ex.rmul {
+            if ex.op == 34 { has_le = true }
+            if ex.op == 36 { has_ge = true }
+        }
+        i = i + 1
+    }
+    out = list_append(out, r)
+    if (r.op == 34 && has_ge) || (r.op == 36 && has_le) {
+        out = list_append(out, Q4RelPred(lhs: r.lhs, lmul: r.lmul, op: 31, rhs: r.rhs, rmul: r.rmul))
+    }
+    return out
+}
+
+fun q4_merge_rels(dst_in: List<Q4RelPred>, src: List<Q4RelPred>) -> List<Q4RelPred> {
+    let out = dst_in
+    let i = 0
+    let n = list_length(src)
+    while i < n {
+        out = q4_add_rel(out, src[i])
+        i = i + 1
+    }
+    return out
+}
+
+fun q4_bounds_eval_rel(rdom: List<PolBound>, r: Q4RelPred) -> Int {
+    let lb = q4_lookup_bound(r.lhs, rdom)
+    let rb = q4_lookup_bound(r.rhs, rdom)
+    let l_lo = lb.lo * r.lmul
+    let l_hi = lb.hi * r.lmul
+    let r_lo = rb.lo * r.rmul
+    let r_hi = rb.hi * r.rmul
+    let op = r.op
+    if op == 31 {
+        if lb.has_lo && lb.has_hi && rb.has_lo && rb.has_hi && l_lo == l_hi && r_lo == r_hi && l_lo == r_lo { return 1 }
+        if (lb.has_hi && rb.has_lo && l_hi < r_lo) || (lb.has_lo && rb.has_hi && l_lo > r_hi) { return 0 }
+        return -1
+    }
+    if op == 32 {
+        if (lb.has_hi && rb.has_lo && l_hi < r_lo) || (lb.has_lo && rb.has_hi && l_lo > r_hi) { return 1 }
+        if lb.has_lo && lb.has_hi && rb.has_lo && rb.has_hi && l_lo == l_hi && r_lo == r_hi && l_lo == r_lo { return 0 }
+        return -1
+    }
+    if op == 33 {
+        if lb.has_hi && rb.has_lo && l_hi < r_lo { return 1 }
+        if lb.has_lo && rb.has_hi && l_lo >= r_hi { return 0 }
+        return -1
+    }
+    if op == 34 {
+        if lb.has_hi && rb.has_lo && l_hi <= r_lo { return 1 }
+        if lb.has_lo && rb.has_hi && l_lo > r_hi { return 0 }
+        return -1
+    }
+    if op == 35 {
+        if lb.has_lo && rb.has_hi && l_lo > r_hi { return 1 }
+        if lb.has_hi && rb.has_lo && l_hi <= r_lo { return 0 }
+        return -1
+    }
+    if op == 36 {
+        if lb.has_lo && rb.has_hi && l_lo >= r_hi { return 1 }
+        if lb.has_hi && rb.has_lo && l_hi < r_lo { return 0 }
+        return -1
+    }
+    return -1
+}
+
+fun q4_rels_sat(rdom: List<PolBound>, rels: List<Q4RelPred>) -> Bool {
+    let n = list_length(rels)
+    let i = 0
+    while i < n {
+        if q4_bounds_eval_rel(rdom, rels[i]) == 0 { return false }
+        let j = i + 1
+        while j < n {
+            if q4_rels_contradict_pair(rels[i], rels[j]) { return false }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fun q4_rels_imply_single(rdom: List<PolBound>, have: List<Q4RelPred>, want: Q4RelPred) -> Bool {
+    if q4_bounds_eval_rel(rdom, want) == 1 { return true }
+    let i = 0
+    let n = list_length(have)
+    while i < n {
+        if q4_rel_implies(have[i], want) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fun q4_rels_imply_all(rdom: List<PolBound>, have: List<Q4RelPred>, want: List<Q4RelPred>) -> Bool {
+    let i = 0
+    let n = list_length(want)
+    while i < n {
+        if !q4_rels_imply_single(rdom, have, want[i]) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Helper: parse simple linear affine expression `c + sum(k * var)` from lowered output tokens for exact cancellation!
+// Evaluates general linear combination `<±t1 ± t2 ... ± tm> <op> <const | in_var>` over output fields!
+fun q4_eval_out_linear_atom(
+    atom: List<Tok>, lhs_s: Int, lhs_e: Int, opk: Int, rhs_s: Int, rhs_e: Int,
+    arm_out_toks: List<Tok>, out_is_struct: Bool,
+    in_is_struct: Bool, in_param: String,
+    reach: List<PolBound>, rrels: List<Q4RelPred>
+) -> Int {
+    let sum_lo = 0
+    let sum_hi = 0
+    let rng_ok = true
+    let sym_ok = true
+    let sym_c = 0
+    let sym_vs = List<String>()
+    let sym_cs = List<Int>()
+
+    let p = lhs_s
+    let sign = 1
+    let term_cnt = 0
+    while p < lhs_e {
+        if atom[p].k == 37 { sign = 1; p = p + 1; continue }
+        if atom[p].k == 38 { sign = -1; p = p + 1; continue }
+        let ts = p
+        let d = 0
+        while p < lhs_e {
+            let tk = atom[p].k
+            if tk == 20 || tk == 24 { d = d + 1 }
+            else if tk == 21 || tk == 25 { d = d - 1 }
+            else if d == 0 && (tk == 37 || tk == 38) { break }
+            p = p + 1
+        }
+        if p <= ts { return -1 }
+        // Strip outer parens on single term
+        let a0 = ts
+        let a1 = p
+        while a0 < a1 && atom[a0].k == 20 && atom[a1 - 1].k == 21 {
+            let cp = find_matching_tok(atom, a0, 20, 21)
+            if cp == a1 - 1 { a0 = a0 + 1; a1 = a1 - 1 } else { break }
+        }
+        let lit_t = pol_parse_int_lit(atom, a0, a1)
+        if lit_t.ok {
+            let dv = sign * lit_t.v
+            sum_lo = sum_lo + dv
+            sum_hi = sum_hi + dv
+            sym_c = sym_c + dv
+            term_cnt = term_cnt + 1
+            sign = 1
+            continue
+        }
+        // Parse `field` or `k * field` or `field * k`
+        let mult = 1
+        let fname = ""
+        if a1 - a0 == 1 && atom[a0].k == 1 {
+            fname = atom[a0].s
+        } else if a1 - a0 == 3 && atom[a0 + 1].k == 39 {
+            if atom[a0].k == 2 && atom[a0 + 2].k == 1 {
+                mult = atom[a0].v
+                fname = atom[a0 + 2].s
+            } else if atom[a0].k == 1 && atom[a0 + 2].k == 2 {
+                fname = atom[a0].s
+                mult = atom[a0 + 2].v
+            }
+        }
+        if string_length(fname) == 0 { return -1 }
+        let ftoks = q4_extract_out_field_toks(arm_out_toks, out_is_struct, fname)
+        let fn_len = list_length(ftoks)
+        if fn_len == 0 { return -1 }
+        let eff_m = sign * mult
+
+        // Interval contribution
+        let frng = pol_eval_range_expr(ftoks, 0, fn_len, reach, 0)
+        if frng.ok {
+            if eff_m >= 0 {
+                sum_lo = sum_lo + eff_m * frng.lo
+                sum_hi = sum_hi + eff_m * frng.hi
+            } else {
+                sum_lo = sum_lo + eff_m * frng.hi
+                sum_hi = sum_hi + eff_m * frng.lo
+            }
+        } else {
+            rng_ok = false
+        }
+
+        // Exact symbolic affine contribution (`c`, `var`, `c +/- var`, `var +/- c`) for exact cancellation `x + (100 - x)`!
+        if sym_ok {
+            let fs0 = 0
+            let fs1 = fn_len
+            while fs0 < fs1 && ftoks[fs0].k == 20 && ftoks[fs1 - 1].k == 21 {
+                let cp2 = find_matching_tok(ftoks, fs0, 20, 21)
+                if cp2 == fs1 - 1 { fs0 = fs0 + 1; fs1 = fs1 - 1 } else { break }
+            }
+            let fc = pol_parse_int_lit(ftoks, fs0, fs1)
+            if fc.ok {
+                sym_c = sym_c + eff_m * fc.v
+            } else {
+                // Split `ftoks[fs0..fs1]` on top-level `+`/`-`
+                let fp = fs0
+                let fsg = 1
+                while fp < fs1 && sym_ok {
+                    if ftoks[fp].k == 37 { fsg = 1; fp = fp + 1; continue }
+                    if ftoks[fp].k == 38 { fsg = -1; fp = fp + 1; continue }
+                    let fts = fp
+                    let fd = 0
+                    while fp < fs1 {
+                        let ftk = ftoks[fp].k
+                        if ftk == 20 || ftk == 24 { fd = fd + 1 }
+                        else if ftk == 21 || ftk == 25 { fd = fd - 1 }
+                        else if fd == 0 && (ftk == 37 || ftk == 38) { break }
+                        fp = fp + 1
+                    }
+                    let fc2 = pol_parse_int_lit(ftoks, fts, fp)
+                    if fc2.ok {
+                        sym_c = sym_c + eff_m * fsg * fc2.v
+                    } else {
+                        let flp = pol_parse_lhs_path(ftoks, fts, fp)
+                        if flp.ok && flp.next_pos == fp {
+                            let vn = flp.name
+                            let delta_c = eff_m * fsg
+                            let found_v = -1
+                            let vi = 0
+                            while vi < list_length(sym_vs) {
+                                if sym_vs[vi] == vn { found_v = vi; break }
+                                vi = vi + 1
+                            }
+                            if found_v >= 0 {
+                                sym_cs = list_set(sym_cs, found_v, sym_cs[found_v] + delta_c)
+                            } else {
+                                sym_vs = list_append(sym_vs, vn)
+                                sym_cs = list_append(sym_cs, delta_c)
+                            }
+                        } else {
+                            sym_ok = false
+                        }
+                    }
+                    fsg = 1
+                }
+            }
+        }
+        term_cnt = term_cnt + 1
+        sign = 1
+    }
+    if term_cnt == 0 { return -1 }
+
+    // Check if symbolic form reduced to exact constant OR tight one/two-sided interval over `reach`!
+    let nz_cnt = 0
+    let nz_idx = -1
+    if sym_ok {
+        let vi2 = 0
+        while vi2 < list_length(sym_vs) {
+            if sym_cs[vi2] != 0 {
+                nz_cnt = nz_cnt + 1
+                nz_idx = vi2
+            }
+            vi2 = vi2 + 1
+        }
+    }
+    let eff_hlo = rng_ok
+    let eff_lo = sum_lo
+    let eff_hhi = rng_ok
+    let eff_hi = sum_hi
+    if sym_ok && nz_cnt == 0 {
+        eff_hlo = true
+        eff_lo = sym_c
+        eff_hhi = true
+        eff_hi = sym_c
+    } else if sym_ok && nz_cnt > 0 {
+        let slo = sym_c
+        let shi = sym_c
+        let shlo = true
+        let shhi = true
+        let vi3 = 0
+        while vi3 < list_length(sym_vs) {
+            let cf = sym_cs[vi3]
+            if cf != 0 {
+                let sbo = q4_lookup_bound(sym_vs[vi3], reach)
+                if cf > 0 {
+                    if sbo.has_lo { slo = slo + cf * sbo.lo } else { shlo = false }
+                    if sbo.has_hi { shi = shi + cf * sbo.hi } else { shhi = false }
+                } else {
+                    if sbo.has_hi { slo = slo + cf * sbo.hi } else { shlo = false }
+                    if sbo.has_lo { shi = shi + cf * sbo.lo } else { shhi = false }
+                }
+            }
+            vi3 = vi3 + 1
+        }
+        if shlo && (!eff_hlo || slo > eff_lo) { eff_hlo = true; eff_lo = slo }
+        if shhi && (!eff_hhi || shi < eff_hi) { eff_hhi = true; eff_hi = shi }
+    }
+
+    // Compare against RHS constant integer
+    let rhs_c = pol_parse_int_lit(atom, rhs_s, rhs_e)
+    if rhs_c.ok {
+        let cv = rhs_c.v
+        if opk == 31 {
+            if eff_hlo && eff_hhi && eff_lo == cv && eff_hi == cv { return 1 }
+            if (eff_hhi && eff_hi < cv) || (eff_hlo && eff_lo > cv) { return 0 }
+            return -1
+        }
+        if opk == 32 {
+            if (eff_hhi && eff_hi < cv) || (eff_hlo && eff_lo > cv) { return 1 }
+            if eff_hlo && eff_hhi && eff_lo == cv && eff_hi == cv { return 0 }
+            return -1
+        }
+        if opk == 34 {
+            if eff_hhi && eff_hi <= cv { return 1 }
+            if eff_hlo && eff_lo > cv { return 0 }
+            return -1
+        }
+        if opk == 33 {
+            if eff_hhi && eff_hi < cv { return 1 }
+            if eff_hlo && eff_lo >= cv { return 0 }
+            return -1
+        }
+        if opk == 36 {
+            if eff_hlo && eff_lo >= cv { return 1 }
+            if eff_hhi && eff_hi < cv { return 0 }
+            return -1
+        }
+        if opk == 35 {
+            if eff_hlo && eff_lo > cv { return 1 }
+            if eff_hhi && eff_hi <= cv { return 0 }
+            return -1
+        }
+        return -1
+    }
+
+    // Compare against RHS input field `<in_var>`
+    let rlp = pol_parse_lhs_path(atom, rhs_s, rhs_e)
+    if rlp.ok && rlp.next_pos == rhs_e {
+        let in_path = rlp.name
+        if in_is_struct && !pol_starts_with(in_path, in_param + ".") {
+            in_path = in_param + "." + in_path
+        }
+        if sym_ok && nz_cnt == 1 && sym_cs[nz_idx] == 1 {
+            let sv_nm = sym_vs[nz_idx]
+            if sv_nm == in_path {
+                if opk == 31 && sym_c == 0 { return 1 }
+                if opk == 34 && sym_c <= 0 { return 1 }
+                if opk == 33 && sym_c < 0 { return 1 }
+                if opk == 36 && sym_c >= 0 { return 1 }
+                if opk == 35 && sym_c > 0 { return 1 }
+                if opk == 32 && sym_c != 0 { return 1 }
+                if opk == 34 && sym_c > 0 { return 0 }
+                if opk == 36 && sym_c < 0 { return 0 }
+            } else if sym_c == 0 {
+                if q4_rels_imply_single(reach, rrels, q4_canon_rel(sv_nm, 1, opk, in_path, 1)) { return 1 }
+            }
+        }
+        let ibo = q4_lookup_bound(in_path, reach)
+        if opk == 34 {
+            if eff_hhi && ibo.has_lo && eff_hi <= ibo.lo { return 1 }
+            if eff_hlo && ibo.has_hi && eff_lo > ibo.hi { return 0 }
+        } else if opk == 33 {
+            if eff_hhi && ibo.has_lo && eff_hi < ibo.lo { return 1 }
+            if eff_hlo && ibo.has_hi && eff_lo >= ibo.hi { return 0 }
+        } else if opk == 36 {
+            if eff_hlo && ibo.has_hi && eff_lo >= ibo.hi { return 1 }
+            if eff_hhi && ibo.has_lo && eff_hi < ibo.lo { return 0 }
+        } else if opk == 35 {
+            if eff_hlo && ibo.has_hi && eff_lo > ibo.hi { return 1 }
+            if eff_hhi && ibo.has_lo && eff_hi <= ibo.lo { return 0 }
+        } else if opk == 31 {
+            if eff_hlo && eff_hhi && ibo.has_lo && ibo.has_hi && ibo.lo == ibo.hi && eff_lo == eff_hi && eff_lo == ibo.lo { return 1 }
+            if (eff_hlo && ibo.has_hi && eff_lo > ibo.hi) || (eff_hhi && ibo.has_lo && eff_hi < ibo.lo) { return 0 }
+        }
+    }
+    return -1
+}
+
+// Evaluates one atomic output constraint `<out_f | linear_sum> <op> <const | in_var>` on a single arm.
 // Returns 1 = ALWAYS_TRUE, 0 = ALWAYS_FALSE, -1 = UNKNOWN.
 fun q4_eval_out_atom(
     atom: List<Tok>, s_in: Int, e_in: Int,
     arm_out_toks: List<Tok>, out_is_struct: Bool,
     in_is_struct: Bool, in_param: String,
-    reach: List<PolBound>
+    reach: List<PolBound>, rrels: List<Q4RelPred>
 ) -> Int {
     let s = s_in
     let e = e_in
@@ -1275,7 +1882,10 @@ fun q4_eval_out_atom(
         }
         k = k + 1
     }
-    if cmp_pos != s + 1 || atom[s].k != 1 { return -1 }
+    if cmp_pos <= s || cmp_pos + 1 >= e { return -1 }
+    if cmp_pos != s + 1 || atom[s].k != 1 {
+        return q4_eval_out_linear_atom(atom, s, cmp_pos, atom[cmp_pos].k, cmp_pos + 1, e, arm_out_toks, out_is_struct, in_is_struct, in_param, reach, rrels)
+    }
     let ofname = atom[s].s
     let opk = atom[cmp_pos].k
     let ftoks = q4_extract_out_field_toks(arm_out_toks, out_is_struct, ofname)
@@ -1342,11 +1952,15 @@ fun q4_eval_out_atom(
         if in_is_struct && !pol_starts_with(in_path, in_param + ".") {
             in_path = in_param + "." + in_path
         }
-        // Symbolic check 1: `ftoks` is exact same variable `in_path`
+        // Symbolic check 1: `ftoks` is exact same variable `in_path` (or another input var related via `rrels`!)
         let flp = pol_parse_lhs_path(ftoks, 0, fn_len)
-        if flp.ok && flp.next_pos == fn_len && flp.name == in_path {
-            if opk == 31 || opk == 34 || opk == 36 { return 1 }
-            return 0
+        if flp.ok && flp.next_pos == fn_len {
+            if flp.name == in_path {
+                if opk == 31 || opk == 34 || opk == 36 { return 1 }
+                return 0
+            }
+            if q4_rels_imply_single(reach, rrels, q4_canon_rel(flp.name, 1, opk, in_path, 1)) { return 1 }
+            if q4_rels_imply_single(reach, rrels, q4_canon_rel(flp.name, 1, q4_neg_cmp_op(opk), in_path, 1)) { return 0 }
         }
         // Symbolic check 2: `ftoks` is `in_path - k` or `in_path + k`
         if flp.ok && flp.name == in_path && flp.next_pos + 1 < fn_len {
@@ -1396,7 +2010,7 @@ fun q4_eval_out_formula(
     ftoks: List<Tok>, s: Int, e: Int,
     arm_out_toks: List<Tok>, out_is_struct: Bool,
     in_is_struct: Bool, in_param: String,
-    reach: List<PolBound>
+    reach: List<PolBound>, rrels: List<Q4RelPred>
 ) -> Int {
     // Split on top-level `||` (48) first
     let has_or = false
@@ -1420,7 +2034,7 @@ fun q4_eval_out_formula(
                 else if ftoks[cur].k == 21 { d = d - 1 }
             }
             if sep {
-                let v = q4_eval_out_formula(ftoks, ps, cur, arm_out_toks, out_is_struct, in_is_struct, in_param, reach)
+                let v = q4_eval_out_formula(ftoks, ps, cur, arm_out_toks, out_is_struct, in_is_struct, in_param, reach, rrels)
                 if v == 1 { return 1 }
                 if v == -1 { acc = -1 }
                 ps = cur + 1
@@ -1451,7 +2065,7 @@ fun q4_eval_out_formula(
                 else if ftoks[cur].k == 21 { d = d - 1 }
             }
             if sep {
-                let v = q4_eval_out_atom(ftoks, ps, cur, arm_out_toks, out_is_struct, in_is_struct, in_param, reach)
+                let v = q4_eval_out_atom(ftoks, ps, cur, arm_out_toks, out_is_struct, in_is_struct, in_param, reach, rrels)
                 if v == 0 { return 0 }
                 if v == -1 { acc = -1 }
                 ps = cur + 1
@@ -1460,7 +2074,7 @@ fun q4_eval_out_formula(
         }
         return acc
     }
-    return q4_eval_out_atom(ftoks, s, e, arm_out_toks, out_is_struct, in_is_struct, in_param, reach)
+    return q4_eval_out_atom(ftoks, s, e, arm_out_toks, out_is_struct, in_is_struct, in_param, reach, rrels)
 }
 
 // Prove ALL Green laws on ALL lowered conjunctive arms of an intent!
@@ -1476,26 +2090,36 @@ fun q4_prove_green_laws(
     let n_arms = list_length(arms)
     if n_laws == 0 || n_arms == 0 { return vs }
 
-    // Pre-extract own conjunctive bounds for each arm & compute exact reachable domain
-    // using single-pred negation + unit resolution across all earlier exact arms!
+    // Pre-extract own conjunctive bounds + `COL op COL` relational preds for each arm
+    // & compute exact reachable domain using single-pred negation + unit resolution!
     let all_own = List<PolBound>()
     let own_s = List<Int>()
     let own_c = List<Int>()
+    let all_own_r = List<Q4RelPred>()
+    let own_rs = List<Int>()
+    let own_rc = List<Int>()
     let own_exact = List<Int>()
     let all_reach = List<PolBound>()
     let reach_s = List<Int>()
     let reach_c = List<Int>()
+    let all_reach_r = List<Q4RelPred>()
+    let reach_rs = List<Int>()
+    let reach_rc = List<Int>()
 
     let prev_neg = List<PolBound>()
+    let prev_neg_r = List<Q4RelPred>()
     let ai = 0
     while ai < n_arms {
         let arm = arms[ai]
         let cur_own = List<PolBound>()
+        let cur_own_r = List<Q4RelPred>()
         let is_ex = 1
         if !arm.is_default {
             let br = pol_extract_conj_bounds(arm.cond_toks, 0, list_length(arm.cond_toks), arm.ln)
             cur_own = br.bounds
-            is_ex = if br.ok && br.exact { 1 } else { 0 }
+            let rr = q4_extract_conj_rels(arm.cond_toks, 0, list_length(arm.cond_toks), arm.ln)
+            cur_own_r = rr.rels
+            is_ex = if br.ok && rr.all_exact { 1 } else { 0 }
         }
         let os = list_length(all_own)
         let oc = list_length(cur_own)
@@ -1506,31 +2130,80 @@ fun q4_prove_green_laws(
         }
         own_s = list_append(own_s, os)
         own_c = list_append(own_c, oc)
+
+        let ors = list_length(all_own_r)
+        let orc = list_length(cur_own_r)
+        let ori = 0
+        while ori < orc {
+            all_own_r = list_append(all_own_r, cur_own_r[ori])
+            ori = ori + 1
+        }
+        own_rs = list_append(own_rs, ors)
+        own_rc = list_append(own_rc, orc)
         own_exact = list_append(own_exact, is_ex)
 
-        // Start reachable domain with prev_neg + current arm's own guards
+        // Start reachable domain with prev_neg + current arm's own guards (bounds + rels)
         let rdom = q4_merge_bounds_list(prev_neg, cur_own)
-        // Unit resolution over earlier exact multi-predicate arms:
-        // If all bounds of earlier arm j except 1 are implied by rdom, deduce !rem_bound!
+        let rrels = q4_merge_rels(prev_neg_r, cur_own_r)
+        // Unit resolution over earlier exact arms across BOTH PolBound & Q4RelPred,
+        // PLUS interval subtraction for earlier 1-bound two-sided intervals `[lo, hi]`!
         let pass_ur = 0
-        while pass_ur < 2 {
+        while pass_ur < 3 {
             let ej = 0
             while ej < ai {
-                if own_exact[ej] == 1 && own_c[ej] >= 2 {
+                let tot_atoms = own_c[ej] + own_rc[ej]
+                if own_exact[ej] == 1 && own_c[ej] == 1 && own_rc[ej] == 0 {
+                    let ib = all_own[own_s[ej]]
+                    if !pol_starts_with(ib.v, "@") && ib.has_lo && ib.has_hi && ib.lo < ib.hi {
+                        let cur_b = q4_lookup_bound(ib.v, rdom)
+                        if cur_b.has_hi && cur_b.hi <= ib.hi && ib.lo > -9223372036854775807 {
+                            rdom = q4_add_bound(rdom, PolBound(v: ib.v, has_lo: false, lo: 0, has_hi: true, hi: ib.lo - 1))
+                        } else if cur_b.has_lo && cur_b.lo >= ib.lo && ib.hi < 9223372036854775807 {
+                            rdom = q4_add_bound(rdom, PolBound(v: ib.v, has_lo: true, lo: ib.hi + 1, has_hi: false, hi: 0))
+                        }
+                    }
+                } else if own_exact[ej] == 1 && tot_atoms >= 2 {
                     let uncov_cnt = 0
+                    let uncov_kind = 0
                     let uncov_idx = -1
                     let bk = 0
                     while bk < own_c[ej] {
                         let eb = all_own[own_s[ej] + bk]
                         if !q4_bounds_imply_single(rdom, eb) {
                             uncov_cnt = uncov_cnt + 1
+                            uncov_kind = 1
                             uncov_idx = own_s[ej] + bk
                         }
                         bk = bk + 1
                     }
+                    let rk = 0
+                    while rk < own_rc[ej] {
+                        let er = all_own_r[own_rs[ej] + rk]
+                        if !q4_rels_imply_single(rdom, rrels, er) {
+                            uncov_cnt = uncov_cnt + 1
+                            uncov_kind = 2
+                            uncov_idx = own_rs[ej] + rk
+                        }
+                        rk = rk + 1
+                    }
                     if uncov_cnt == 1 && uncov_idx >= 0 {
-                        let negs = q4_negate_bound(all_own[uncov_idx])
-                        rdom = q4_merge_bounds_list(rdom, negs)
+                        if uncov_kind == 1 {
+                            let ub = all_own[uncov_idx]
+                            let negs = q4_negate_bound(ub)
+                            if list_length(negs) > 0 {
+                                rdom = q4_merge_bounds_list(rdom, negs)
+                            } else if !pol_starts_with(ub.v, "@") && ub.has_lo && ub.has_hi && ub.lo < ub.hi {
+                                let cur_ub = q4_lookup_bound(ub.v, rdom)
+                                if cur_ub.has_hi && cur_ub.hi <= ub.hi && ub.lo > -9223372036854775807 {
+                                    rdom = q4_add_bound(rdom, PolBound(v: ub.v, has_lo: false, lo: 0, has_hi: true, hi: ub.lo - 1))
+                                } else if cur_ub.has_lo && cur_ub.lo >= ub.lo && ub.hi < 9223372036854775807 {
+                                    rdom = q4_add_bound(rdom, PolBound(v: ub.v, has_lo: true, lo: ub.hi + 1, has_hi: false, hi: 0))
+                                }
+                            }
+                        } else if uncov_kind == 2 {
+                            let ur = all_own_r[uncov_idx]
+                            rrels = q4_add_rel(rrels, Q4RelPred(lhs: ur.lhs, lmul: ur.lmul, op: q4_neg_cmp_op(ur.op), rhs: ur.rhs, rmul: ur.rmul))
+                        }
                     }
                 }
                 ej = ej + 1
@@ -1548,10 +2221,25 @@ fun q4_prove_green_laws(
         reach_s = list_append(reach_s, rs)
         reach_c = list_append(reach_c, rc)
 
-        // Accumulate negation of single-predicate exact arm for subsequent arms
-        if !arm.is_default && is_ex == 1 && oc == 1 {
-            let negs1 = q4_negate_bound(cur_own[0])
-            prev_neg = q4_merge_bounds_list(prev_neg, negs1)
+        let rrs = list_length(all_reach_r)
+        let rrc = list_length(rrels)
+        let rri = 0
+        while rri < rrc {
+            all_reach_r = list_append(all_reach_r, rrels[rri])
+            rri = rri + 1
+        }
+        reach_rs = list_append(reach_rs, rrs)
+        reach_rc = list_append(reach_rc, rrc)
+
+        // Accumulate negation of single-predicate exact arm for subsequent arms (bounds OR COL op COL!)
+        if !arm.is_default && is_ex == 1 && (oc + orc) == 1 {
+            if oc == 1 {
+                let negs1 = q4_negate_bound(cur_own[0])
+                prev_neg = q4_merge_bounds_list(prev_neg, negs1)
+            } else if orc == 1 {
+                let nr1 = cur_own_r[0]
+                prev_neg_r = q4_add_rel(prev_neg_r, Q4RelPred(lhs: nr1.lhs, lmul: nr1.lmul, op: q4_neg_cmp_op(nr1.op), rhs: nr1.rhs, rmul: nr1.rmul))
+            }
         }
         ai = ai + 1
     }
@@ -1565,9 +2253,12 @@ fun q4_prove_green_laws(
         let anc_en = if is_anc { " [bulk_anchor '" + law.anchor_name + "']" } else { "" }
         let anc_zh = if is_anc { "【体锚 " + law.anchor_name + "】" } else { "" }
         let p_bounds = List<PolBound>()
+        let p_rels = List<Q4RelPred>()
         if law.kind == 1 || law.kind == 2 {
             let pbr = pol_extract_conj_bounds(law.prem_toks, 0, list_length(law.prem_toks), law.ln)
             p_bounds = pbr.bounds
+            let prr = q4_extract_conj_rels(law.prem_toks, 0, list_length(law.prem_toks), law.ln)
+            p_rels = prr.rels
         }
         let ki = 0
         while ki < n_arms {
@@ -1578,27 +2269,67 @@ fun q4_prove_green_laws(
                 rdom = list_append(rdom, all_reach[reach_s[ki] + rj])
                 rj = rj + 1
             }
-            if !q4_bounds_sat(rdom) {
+            let rrels = List<Q4RelPred>()
+            let rrj = 0
+            while rrj < reach_rc[ki] {
+                rrels = list_append(rrels, all_reach_r[reach_rs[ki] + rrj])
+                rrj = rrj + 1
+            }
+            if !q4_bounds_sat(rdom) || !q4_rels_sat(rdom, rrels) {
                 // Unreachable arm
                 ki = ki + 1
                 continue
             }
             if law.kind == 1 {
-                // `irrotational P => Q`: whenever `rdom ∩ P` is SAT, Q MUST hold on arm output!
+                // `irrotational P => Q`: whenever `(rdom, rrels) ∩ P` is SAT and NOT subsumed by any earlier exact arm `ej < ki`, Q MUST hold!
                 let comb = q4_merge_bounds_list(rdom, p_bounds)
-                if q4_bounds_sat(comb) {
-                    let qv = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, comb)
-                    if qv != 1 {
-                        let zh_k = if is_anc { "5D体锚跨意图无旋违例" } else if law.is_epistemic { "认知态泄漏旋涡" } else { "格林无旋违例" }
-                        let msg = code + ": Green irrotational vortex in intent '" + intent_name + "'" + anc_en + " at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + anc_zh + zh_k + "：第" + int_to_string(arm.ln) + "行分支破坏第" + int_to_string(law.ln) + "行无旋律)"
-                        vs = list_append(vs, Q4Vortex(code: code, intent_name: intent_name, line: arm.ln, law_line: law.ln, message: msg))
+                let comb_r = q4_merge_rels(rrels, p_rels)
+                if q4_bounds_sat(comb) && q4_rels_sat(comb, comb_r) {
+                    let shadowed = false
+                    let sj = 0
+                    while sj < ki {
+                        if own_exact[sj] == 1 && (own_c[sj] + own_rc[sj]) > 0 {
+                            let all_hit = true
+                            let sbk = 0
+                            while sbk < own_c[sj] {
+                                if !q4_bounds_imply_single(comb, all_own[own_s[sj] + sbk]) {
+                                    all_hit = false
+                                    break
+                                }
+                                sbk = sbk + 1
+                            }
+                            if all_hit {
+                                let srk = 0
+                                while srk < own_rc[sj] {
+                                    if !q4_rels_imply_single(comb, comb_r, all_own_r[own_rs[sj] + srk]) {
+                                        all_hit = false
+                                        break
+                                    }
+                                    srk = srk + 1
+                                }
+                            }
+                            if all_hit {
+                                shadowed = true
+                                break
+                            }
+                        }
+                        sj = sj + 1
+                    }
+                    if !shadowed {
+                        let qv = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, comb, comb_r)
+                        if qv != 1 {
+                            let zh_k = if is_anc { "5D体锚跨意图无旋违例" } else if law.is_epistemic { "认知态泄漏旋涡" } else { "格林无旋违例" }
+                            let msg = code + ": Green irrotational vortex in intent '" + intent_name + "'" + anc_en + " at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + anc_zh + zh_k + "：第" + int_to_string(arm.ln) + "行分支破坏第" + int_to_string(law.ln) + "行无旋律)"
+                            vs = list_append(vs, Q4Vortex(code: code, intent_name: intent_name, line: arm.ln, law_line: law.ln, message: msg))
+                        }
                     }
                 }
             } else if law.kind == 2 {
-                // `conserve Q only_if P`: whenever arm output can satisfy Q (qv != 0), rdom MUST imply P!
-                let qv2 = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, rdom)
+                // `conserve Q only_if P`: whenever arm output can satisfy Q (qv != 0), (rdom, rrels) MUST imply P!
+                let qv2 = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, rdom, rrels)
                 if qv2 != 0 {
-                    if list_length(p_bounds) == 0 || !q4_bounds_imply_all(rdom, p_bounds) {
+                    let has_p = (list_length(p_bounds) + list_length(p_rels)) > 0
+                    if !has_p || !q4_bounds_imply_all(rdom, p_bounds) || !q4_rels_imply_all(rdom, rrels, p_rels) {
                         let zh_k2 = if is_anc { "5D体锚跨意图守恒违例" } else if law.is_epistemic { "认知态泄漏旋涡" } else { "格林守恒前提违例" }
                         let msg2 = code + ": Green conservation vortex in intent '" + intent_name + "'" + anc_en + " at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + anc_zh + zh_k2 + "：第" + int_to_string(arm.ln) + "行分支未满足守恒前提)"
                         vs = list_append(vs, Q4Vortex(code: code, intent_name: intent_name, line: arm.ln, law_line: law.ln, message: msg2))
@@ -1606,7 +2337,7 @@ fun q4_prove_green_laws(
                 }
             } else if law.kind == 3 {
                 // `conserve Q`: Q MUST hold unconditionally on every reachable arm!
-                let qv3 = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, rdom)
+                let qv3 = q4_eval_out_formula(law.out_toks, 0, list_length(law.out_toks), arm.out_toks, out_is_struct, in_is_struct, in_param, rdom, rrels)
                 if qv3 != 1 {
                     let zh_k3 = if is_anc { "5D体锚跨意图边界守恒违例" } else if law.is_epistemic { "认知态守恒旋涡" } else { "格林边界守恒违例" }
                     let msg3 = code + ": Green conservation vortex in intent '" + intent_name + "'" + anc_en + " at line " + int_to_string(arm.ln) + " violates law at line " + int_to_string(law.ln) + " (" + law.raw_text + ") (" + anc_zh + zh_k3 + "：第" + int_to_string(arm.ln) + "行分支输出违反守恒律)"

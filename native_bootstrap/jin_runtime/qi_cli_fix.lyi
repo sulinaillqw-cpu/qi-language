@@ -729,3 +729,130 @@ export func fix_missing_zh_end(src: Bytes, err_msg: Bytes, out_cnt: Buffer) -> B
     end
     return src
 end
+
+# Pass 6: Deterministic Qi v4.0/v4.1 fixes (zero business-logic guessing):
+#   a) Exact Chinese v4.0 epistemic/bulk-anchor typos outside strings/comments:
+#      `实证态`->`实证`, `直觉态`->`直觉`, `假说态`->`假说`, `模糊态`->`模糊`, `未知态`->`未知`, `体锚点`->`体锚`
+#   b) Append a single missing `结束`/`end` at EOF for unterminated `意图`/`intent`/`游标`/`cursor` blocks
+export func fix_v4_constructs(src: Bytes, err_msg: Bytes, out_cnt: Buffer) -> Bytes
+    store_int(out_cnt, 0, 0)
+    var n: Int = byte_count(src)
+    var out: Buffer = buffer_new(n + 128)
+    var _bi: Int = bb.init(out)
+    var cnt: Int = 0
+    var i: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(src, i))
+        if c == 34 then
+            var _q0: Int = bb.push_byte(out, c)
+            i = i + 1
+            while i < n do
+                var sc: Int = to_int(byte_at(src, i))
+                var _qs: Int = bb.push_byte(out, sc)
+                if sc == 92 and i + 1 < n then
+                    var _q2: Int = bb.push_byte(out, to_int(byte_at(src, i + 1)))
+                    i = i + 2
+                else
+                    i = i + 1
+                    if sc == 34 then break end
+                end
+            end
+            continue
+        end
+        if c == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
+            while i < n and to_int(byte_at(src, i)) != 10 do
+                var _cm: Int = bb.push_byte(out, to_int(byte_at(src, i)))
+                i = i + 1
+            end
+            continue
+        end
+        var prev_ok: Bool = (i == 0)
+        if not prev_ok then
+            var pc: Int = to_int(byte_at(src, i - 1))
+            if not is_ident_byte(pc) then prev_ok = true end
+        end
+        if prev_ok and c >= 128 then
+            if match_at(src, i, "实证态") and (i + 9 >= n or not is_ident_byte(to_int(byte_at(src, i + 9)))) then
+                var _r1: Int = bb.push_bytes(out, "实证")
+                cnt = cnt + 1
+                i = i + 9
+                continue
+            end
+            if match_at(src, i, "直觉态") and (i + 9 >= n or not is_ident_byte(to_int(byte_at(src, i + 9)))) then
+                var _r2: Int = bb.push_bytes(out, "直觉")
+                cnt = cnt + 1
+                i = i + 9
+                continue
+            end
+            if match_at(src, i, "假说态") and (i + 9 >= n or not is_ident_byte(to_int(byte_at(src, i + 9)))) then
+                var _r3: Int = bb.push_bytes(out, "假说")
+                cnt = cnt + 1
+                i = i + 9
+                continue
+            end
+            if match_at(src, i, "模糊态") and (i + 9 >= n or not is_ident_byte(to_int(byte_at(src, i + 9)))) then
+                var _r4: Int = bb.push_bytes(out, "模糊")
+                cnt = cnt + 1
+                i = i + 9
+                continue
+            end
+            if match_at(src, i, "未知态") and (i + 9 >= n or not is_ident_byte(to_int(byte_at(src, i + 9)))) then
+                var _r5: Int = bb.push_bytes(out, "未知")
+                cnt = cnt + 1
+                i = i + 9
+                continue
+            end
+            if match_at(src, i, "体锚点") and (i + 9 >= n or is_hspace_byte(to_int(byte_at(src, i + 9)))) then
+                var _r6: Int = bb.push_bytes(out, "体锚")
+                cnt = cnt + 1
+                i = i + 9
+                continue
+            end
+        end
+        var _p: Int = bb.push_byte(out, c)
+        i = i + 1
+    end
+    var cur_s: Bytes = src
+    if cnt > 0 then
+        cur_s = bb.to_bytes(out)
+    end
+    if bu.find_sub(err_msg, "unterminated intent") >= 0 or bu.find_sub(err_msg, "unterminated cursor") >= 0 or bu.find_sub(err_msg, "意图块缺少") >= 0 or bu.find_sub(err_msg, "游标块缺少") >= 0 then
+        var cn: Int = byte_count(cur_s)
+        var v4_opens: Int = 0
+        var v4_closes: Int = 0
+        var is_zh_v4: Bool = false
+        var pos: Int = 0
+        while pos < cn do
+            var nl: Int = pos
+            while nl < cn and to_int(byte_at(cur_s, nl)) != 10 do
+                nl = nl + 1
+            end
+            var ln: Bytes = trim_b(slice_b(cur_s, pos, nl))
+            if bu.str_eq(ln, "结束") or bu.str_eq(ln, "end") then
+                v4_closes = v4_closes + 1
+            else
+                if bu.starts_with(ln, "意图 ") or bu.starts_with(ln, "游标 ") or bu.starts_with(ln, "公开 游标 ") then
+                    v4_opens = v4_opens + 1
+                    is_zh_v4 = true
+                else
+                    if bu.starts_with(ln, "intent ") or bu.starts_with(ln, "cursor ") or bu.starts_with(ln, "pub cursor ") then
+                        v4_opens = v4_opens + 1
+                    end
+                end
+            end
+            pos = nl + 1
+        end
+        if v4_opens - v4_closes == 1 then
+            var tail: Bytes = "end\n"
+            if is_zh_v4 then tail = "结束\n" end
+            cnt = cnt + 1
+            if cn > 0 and to_int(byte_at(cur_s, cn - 1)) == 10 then
+                cur_s = bu.concat2(cur_s, tail)
+            else
+                cur_s = bu.concat3(cur_s, "\n", tail)
+            end
+        end
+    end
+    store_int(out_cnt, 0, cnt)
+    return cur_s
+end

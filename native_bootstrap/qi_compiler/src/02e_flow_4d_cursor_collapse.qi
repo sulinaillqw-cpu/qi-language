@@ -19,12 +19,28 @@ struct Q42StateField {
 }
 
 struct Q42PipeStage {
-    kind: Int      // 1=filter, 2=map, 3=fold, 4=take, 5=count, 6=any, 7=all
+    kind: Int      // 1=filter, 2=map, 3=fold, 4=take, 5=count, 6=any, 7=all, 8=take_while, 9=sum, 10=min, 11=max
     ln: Int
     var1: String
     var2: String
     init_toks: List<Tok>
     body_toks: List<Tok>
+}
+
+struct Q42ExprPipeRes {
+    ok: Bool
+    err: String
+    changed: Bool
+    seq: Int
+    hoisted: List<Tok>
+    expr_toks: List<Tok>
+}
+
+struct Q42StreamRes {
+    ok: Bool
+    err: String
+    seq: Int
+    toks: List<Tok>
 }
 
 struct Q42PipeParse {
@@ -119,6 +135,10 @@ fun q42_pipe_stage_kind(s: String) -> Int {
     if s == "计数" || s == "count" { return 5 }
     if s == "任一" || s == "any" { return 6 }
     if s == "全部" || s == "all" { return 7 }
+    if s == "取当" || s == "take_while" { return 8 }
+    if s == "求和" || s == "sum" { return 9 }
+    if s == "最小" || s == "min" { return 10 }
+    if s == "最大" || s == "max" { return 11 }
     return 0
 }
 
@@ -501,6 +521,8 @@ fun q42_lower_cursor(toks: List<Tok>, start_i: Int, is_pub: Bool) -> Q42ScanRes 
     let fn_new = cname + (if is_zh { "_新建" } else { "_new" })
     let fn_ver = cname + (if is_zh { "_裁决" } else { "_verdict" })
     let fn_stp = cname + (if is_zh { "_已停止" } else { "_is_stopped" })
+    let fn_steps = cname + (if is_zh { "_已步进" } else { "_steps" })
+    let fn_reset = cname + (if is_zh { "_重置" } else { "_reset" })
     let fn_raw = cname + (if is_zh { "_步进原态" } else { "_raw_step" })
     let fn_adv = cname + (if is_zh { "_推进" } else { "_step" })
     let fn_scan_l = cname + (if is_zh { "_扫行" } else { "_scan_lines" })
@@ -584,6 +606,50 @@ fun q42_lower_cursor(toks: List<Tok>, start_i: Int, is_pub: Bool) -> Q42ScanRes 
     out = list_append(out, mk_tok(1, "__cur", 0, cln))
     out = list_append(out, mk_tok(28, ".", 0, cln))
     out = list_append(out, mk_tok(1, "__qi_stopped", 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+
+    // 3c. `pub fun <Name>_已步进/__steps(__cur: <Name>状态) -> Int`
+    out = list_append(out, mk_tok(14, "pub", 0, cln))
+    out = list_append(out, mk_tok(4, "fun", 0, cln))
+    out = list_append(out, mk_tok(1, fn_steps, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(29, "->", 0, cln))
+    out = list_append(out, mk_tok(1, "Int", 0, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(28, ".", 0, cln))
+    out = list_append(out, mk_tok(1, "__qi_steps", 0, cln))
+    out = list_append(out, mk_tok(23, "}", 0, cln))
+
+    // 3d. `pub fun <Name>_重置/__reset(__cur: <Name>状态) -> <Name>状态`
+    out = list_append(out, mk_tok(14, "pub", 0, cln))
+    out = list_append(out, mk_tok(4, "fun", 0, cln))
+    out = list_append(out, mk_tok(1, fn_reset, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    out = list_append(out, mk_tok(1, "__cur", 0, cln))
+    out = list_append(out, mk_tok(27, ":", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(21, ")", 0, cln))
+    out = list_append(out, mk_tok(29, "->", 0, cln))
+    out = list_append(out, mk_tok(1, st_struct, 0, cln))
+    out = list_append(out, mk_tok(22, "{", 0, cln))
+    out = list_append(out, mk_tok(10, "return", 0, cln))
+    out = list_append(out, mk_tok(1, fn_new, 0, cln))
+    out = list_append(out, mk_tok(20, "(", 0, cln))
+    pi = 0
+    while pi < list_length(params) {
+        if pi > 0 { out = list_append(out, mk_tok(26, ",", 0, cln)) }
+        out = list_append(out, mk_tok(1, "__cur", 0, cln))
+        out = list_append(out, mk_tok(28, ".", 0, cln))
+        out = list_append(out, mk_tok(1, params[pi].name, 0, cln))
+        pi = pi + 1
+    }
+    out = list_append(out, mk_tok(21, ")", 0, cln))
     out = list_append(out, mk_tok(23, "}", 0, cln))
 
     // 4. `pub fun <Name>_新建(params...) -> <Name>状态`
@@ -1088,12 +1154,81 @@ fun q42_parse_pipe_stages(toks: List<Tok>, pipe_start: Int, lim: Int) -> Q42Pipe
             stages = list_append(stages, Q42PipeStage(kind: 5, ln: ln, var1: "", var2: "", init_toks: List<Tok>(), body_toks: List<Tok>()))
             continue
         }
+        if sk == 9 {
+            // `求和` / `sum` (optional `()` or `(x => expr)`)
+            if p < lim && toks[p].k == 20 {
+                let cp9 = find_matching_tok(toks, p, 20, 21)
+                if cp9 < 0 || cp9 >= lim {
+                    return Q42PipeParse(ok: false, err: "QI4904: unterminated sum/求和 '(' at line " + int_to_string(ln), end_pos: p, stages: stages)
+                }
+                if cp9 == p + 1 {
+                    stages = list_append(stages, Q42PipeStage(kind: 9, ln: ln, var1: "", var2: "", init_toks: List<Tok>(), body_toks: List<Tok>()))
+                    p = cp9 + 1
+                    continue
+                }
+                let vs9 = p + 1
+                let vnm9 = ""
+                let ar9 = -1
+                if vs9 + 2 < cp9 && toks[vs9].k == 1 && toks[vs9 + 1].k == 52 {
+                    vnm9 = toks[vs9].s
+                    ar9 = vs9 + 1
+                } else if vs9 + 4 < cp9 && toks[vs9].k == 20 && toks[vs9 + 1].k == 1 && toks[vs9 + 2].k == 21 && toks[vs9 + 3].k == 52 {
+                    vnm9 = toks[vs9 + 1].s
+                    ar9 = vs9 + 3
+                }
+                if ar9 < 0 {
+                    return Q42PipeParse(ok: false, err: "QI4904: invalid sum/求和 syntax at line " + int_to_string(ln) + " (应写作: 求和() 或 求和(x => 表达式))", end_pos: cp9 + 1, stages: stages)
+                }
+                stages = list_append(stages, Q42PipeStage(kind: 9, ln: ln, var1: vnm9, var2: "", init_toks: List<Tok>(), body_toks: q4_slice_toks(toks, ar9 + 1, cp9)))
+                p = cp9 + 1
+                continue
+            }
+            stages = list_append(stages, Q42PipeStage(kind: 9, ln: ln, var1: "", var2: "", init_toks: List<Tok>(), body_toks: List<Tok>()))
+            continue
+        }
         if p >= lim || toks[p].k != 20 {
             return Q42PipeParse(ok: false, err: "QI4904: expected '(' after pipe stage at line " + int_to_string(ln), end_pos: p, stages: stages)
         }
         let cp = find_matching_tok(toks, p, 20, 21)
         if cp < 0 || cp >= lim {
             return Q42PipeParse(ok: false, err: "QI4904: unterminated pipe stage '(' at line " + int_to_string(ln), end_pos: p, stages: stages)
+        }
+        if sk == 10 || sk == 11 {
+            // `最小(fallback[, x => expr])` / `最大(fallback[, x => expr])`
+            if cp == p + 1 {
+                return Q42PipeParse(ok: false, err: "QI4904: min/max (最小/最大) requires explicit fail-closed fallback value at line " + int_to_string(ln) + " (必须提供空集兜底值，例如 最小(0))", end_pos: cp + 1, stages: stages)
+            }
+            let comma_m = -1
+            let dm = 0
+            let cm = p + 1
+            while cm < cp {
+                if toks[cm].k == 20 || toks[cm].k == 24 || toks[cm].k == 22 { dm = dm + 1 }
+                else if toks[cm].k == 21 || toks[cm].k == 25 || toks[cm].k == 23 { dm = dm - 1 }
+                else if dm == 0 && toks[cm].k == 26 { comma_m = cm; break }
+                cm = cm + 1
+            }
+            if comma_m < 0 {
+                stages = list_append(stages, Q42PipeStage(kind: sk, ln: ln, var1: "", var2: "", init_toks: q4_slice_toks(toks, p + 1, cp), body_toks: List<Tok>()))
+                p = cp + 1
+                continue
+            }
+            let fb_t = q4_slice_toks(toks, p + 1, comma_m)
+            let vsm = comma_m + 1
+            let vnmm = ""
+            let arm = -1
+            if vsm + 2 < cp && toks[vsm].k == 1 && toks[vsm + 1].k == 52 {
+                vnmm = toks[vsm].s
+                arm = vsm + 1
+            } else if vsm + 4 < cp && toks[vsm].k == 20 && toks[vsm + 1].k == 1 && toks[vsm + 2].k == 21 && toks[vsm + 3].k == 52 {
+                vnmm = toks[vsm + 1].s
+                arm = vsm + 3
+            }
+            if arm < 0 {
+                return Q42PipeParse(ok: false, err: "QI4904: invalid min/max key lambda at line " + int_to_string(ln), end_pos: cp + 1, stages: stages)
+            }
+            stages = list_append(stages, Q42PipeStage(kind: sk, ln: ln, var1: vnmm, var2: "", init_toks: fb_t, body_toks: q4_slice_toks(toks, arm + 1, cp)))
+            p = cp + 1
+            continue
         }
         if sk == 4 {
             // `取前(N)` / `take(N)`
@@ -1168,12 +1303,13 @@ fun q42_emit_fused_pipe(src_toks: List<Tok>, stages: List<Q42PipeStage>, explici
     out = append_toks(out, src_toks)
 
     // Initialize accumulator `__qp_res_K`
+    let v_has = "__qp_has_" + sx
     out = list_append(out, mk_tok(6, "let", 0, ln))
     out = list_append(out, mk_tok(1, v_res, 0, ln))
-    if last_k == 3 {
+    if last_k == 3 || last_k == 10 || last_k == 11 {
         out = list_append(out, mk_tok(30, "=", 0, ln))
         out = append_toks(out, stages[nst - 1].init_toks)
-    } else if last_k == 5 {
+    } else if last_k == 5 || last_k == 9 {
         out = list_append(out, mk_tok(30, "=", 0, ln))
         out = list_append(out, mk_tok(2, "", 0, ln))
     } else if last_k == 6 {
@@ -1199,6 +1335,13 @@ fun q42_emit_fused_pipe(src_toks: List<Tok>, stages: List<Q42PipeStage>, explici
             out = list_append(out, mk_tok(20, "(", 0, ln))
             out = list_append(out, mk_tok(21, ")", 0, ln))
         }
+    }
+
+    if last_k == 10 || last_k == 11 {
+        out = list_append(out, mk_tok(6, "let", 0, ln))
+        out = list_append(out, mk_tok(1, v_has, 0, ln))
+        out = list_append(out, mk_tok(30, "=", 0, ln))
+        out = list_append(out, mk_tok(12, "false", 0, ln))
     }
 
     if has_take {
@@ -1324,12 +1467,68 @@ fun q42_emit_fused_pipe(src_toks: List<Tok>, stages: List<Q42PipeStage>, explici
             out = list_append(out, mk_tok(12, "false", 0, st.ln))
             out = list_append(out, mk_tok(65, "break", 0, st.ln))
             out = list_append(out, mk_tok(23, "}", 0, st.ln))
+        } else if st.kind == 8 {
+            // `take_while` / `取当`: `if !(pred(cur_var)) { break }`
+            let twb = q42_rename_ident(st.body_toks, st.var1, cur_var)
+            out = list_append(out, mk_tok(7, "if", 0, st.ln))
+            out = list_append(out, mk_tok(49, "!", 0, st.ln))
+            out = list_append(out, mk_tok(20, "(", 0, st.ln))
+            out = append_toks(out, twb)
+            out = list_append(out, mk_tok(21, ")", 0, st.ln))
+            out = list_append(out, mk_tok(22, "{", 0, st.ln))
+            out = list_append(out, mk_tok(65, "break", 0, st.ln))
+            out = list_append(out, mk_tok(23, "}", 0, st.ln))
+        } else if st.kind == 9 {
+            // `sum` / `求和`: `__qp_res_K = __qp_res_K + (cur_var or expr(cur_var))`
+            out = list_append(out, mk_tok(1, v_res, 0, st.ln))
+            out = list_append(out, mk_tok(30, "=", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_res, 0, st.ln))
+            out = list_append(out, mk_tok(37, "+", 0, st.ln))
+            if string_length(st.var1) > 0 {
+                let smb = q42_rename_ident(st.body_toks, st.var1, cur_var)
+                out = list_append(out, mk_tok(20, "(", 0, st.ln))
+                out = append_toks(out, smb)
+                out = list_append(out, mk_tok(21, ")", 0, st.ln))
+            } else {
+                out = list_append(out, mk_tok(1, cur_var, 0, st.ln))
+            }
+        } else if st.kind == 10 || st.kind == 11 {
+            // `min` / `max`: `let __qp_mv_K = val; if !__qp_has_K || __qp_mv_K <|> __qp_res_K { __qp_res_K = __qp_mv_K; __qp_has_K = true }`
+            let v_mv = "__qp_mv_" + sx
+            out = list_append(out, mk_tok(6, "let", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_mv, 0, st.ln))
+            out = list_append(out, mk_tok(30, "=", 0, st.ln))
+            if string_length(st.var1) > 0 {
+                let mmb = q42_rename_ident(st.body_toks, st.var1, cur_var)
+                out = append_toks(out, mmb)
+            } else {
+                out = list_append(out, mk_tok(1, cur_var, 0, st.ln))
+            }
+            out = list_append(out, mk_tok(7, "if", 0, st.ln))
+            out = list_append(out, mk_tok(49, "!", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_has, 0, st.ln))
+            out = list_append(out, mk_tok(48, "||", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_mv, 0, st.ln))
+            if st.kind == 10 {
+                out = list_append(out, mk_tok(33, "<", 0, st.ln))
+            } else {
+                out = list_append(out, mk_tok(35, ">", 0, st.ln))
+            }
+            out = list_append(out, mk_tok(1, v_res, 0, st.ln))
+            out = list_append(out, mk_tok(22, "{", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_res, 0, st.ln))
+            out = list_append(out, mk_tok(30, "=", 0, st.ln))
+            out = list_append(out, mk_tok(1, v_mv, 0, st.ln))
+            out = list_append(out, mk_tok(1, v_has, 0, st.ln))
+            out = list_append(out, mk_tok(30, "=", 0, st.ln))
+            out = list_append(out, mk_tok(11, "true", 0, st.ln))
+            out = list_append(out, mk_tok(23, "}", 0, st.ln))
         }
         si = si + 1
     }
 
-    // If last stage is non-terminal (`filter` / `map` / `take`), append `cur_var` to output list!
-    if last_k == 1 || last_k == 2 || last_k == 4 {
+    // If last stage is non-terminal (`filter` / `map` / `take` / `take_while`), append `cur_var` to output list!
+    if last_k == 1 || last_k == 2 || last_k == 4 || last_k == 8 {
         out = list_append(out, mk_tok(1, v_res, 0, ln))
         out = list_append(out, mk_tok(30, "=", 0, ln))
         out = list_append(out, mk_tok(1, "list_append", 0, ln))
@@ -1600,6 +1799,443 @@ fun q42_find_rhs_pipe(toks: List<Tok>, rhs_s: Int, n: Int) -> Int {
     return -1
 }
 
+// Helper: check if token kind is an expression boundary when walking backwards from `|` to find pipe source
+fun q42_is_expr_boundary(tk: Int) -> Bool {
+    if tk >= 30 && tk <= 50 { return true }
+    if tk == 52 || tk == 55 || tk == 56 || tk == 58 { return true }
+    if tk >= 80 && tk <= 89 { return true }
+    if tk == 20 || tk == 22 || tk == 24 || tk == 26 || tk == 27 || tk == 29 { return true }
+    if tk == 6 || tk == 7 || tk == 8 || tk == 9 || tk == 10 || tk == 14 { return true }
+    return false
+}
+
+// Helper: find matching open delimiter scanning backwards from a close delimiter `pos`
+fun q42_find_open_back(toks: List<Tok>, close_pos: Int, open_k: Int, close_k: Int) -> Int {
+    let d = 1
+    let p = close_pos - 1
+    while p >= 0 {
+        let tk = toks[p].k
+        if tk == close_k { d = d + 1 }
+        else if tk == open_k {
+            d = d - 1
+            if d == 0 { return p }
+        }
+        p = p - 1
+    }
+    return -1
+}
+
+// Helper: find opening `{` of an `if` / `while` condition starting at `start`
+fun q42_find_cond_brace(toks: List<Tok>, start: Int, n: Int) -> Int {
+    let p = start
+    let d = 0
+    while p < n {
+        let tk = toks[p].k
+        if tk == 20 || tk == 24 { d = d + 1 }
+        else if tk == 21 || tk == 25 {
+            if d > 0 { d = d - 1 }
+        } else if d == 0 && tk == 22 {
+            return p
+        } else if d == 0 && (tk == 23 || tk == 58 || tk == 99) {
+            return -1
+        }
+        p = p + 1
+    }
+    return -1
+}
+
+// Helper: check if slice `[s, e)` contains any pipe stage at any nesting depth
+fun q42_slice_has_pipe(toks: List<Tok>, s: Int, e: Int) -> Bool {
+    let p = s
+    while p + 1 < e {
+        if q42_is_pipe_at(toks, p, e) { return true }
+        p = p + 1
+    }
+    return false
+}
+
+// Helper: find end of single-line / balanced RHS expression for `let`/`return`/`assign` fallback pipe extraction
+fun q42_find_stmt_rhs_end(toks: List<Tok>, rhs_s: Int, n: Int) -> Int {
+    let p = rhs_s
+    let d = 0
+    while p < n {
+        let tk = toks[p].k
+        if tk == 20 || tk == 22 || tk == 24 { d = d + 1 }
+        else if tk == 21 || tk == 23 || tk == 25 {
+            if d == 0 { return p }
+            d = d - 1
+        } else if d == 0 {
+            if tk == 58 || tk == 99 { return p }
+            if p > rhs_s && toks[p].ln != toks[p - 1].ln {
+                if !q42_is_pipe_at(toks, p, n) { return p }
+            }
+        }
+        p = p + 1
+    }
+    return n
+}
+
+// Helper: extract ALL 4D pipes inside an arbitrary expression slice (including inside `if`, `while`, `assert`, `!(...)`, `(a|sum()) + (b|sum())`)!
+fun q42_extract_expr_pipes(etoks: List<Tok>, seq_in: Int) -> Q42ExprPipeRes {
+    let cur = etoks
+    let hoisted = List<Tok>()
+    let seq = seq_in
+    let changed = false
+    let guard = 0
+    while guard < 32 {
+        let len = list_length(cur)
+        let p = 0
+        let found = -1
+        while p + 1 < len {
+            if p > 0 && q42_is_pipe_at(cur, p, len) {
+                found = p
+                break
+            }
+            p = p + 1
+        }
+        if found < 0 { break }
+
+        // Walk backward from `found - 1` to locate the start of the pipe source expression
+        let src_s = found - 1
+        while src_s >= 0 {
+            let tk = cur[src_s].k
+            if tk == 21 {
+                let op = q42_find_open_back(cur, src_s, 20, 21)
+                if op < 0 { break }
+                src_s = op - 1
+                continue
+            }
+            if tk == 25 {
+                let op2 = q42_find_open_back(cur, src_s, 24, 25)
+                if op2 < 0 { break }
+                src_s = op2 - 1
+                continue
+            }
+            if tk == 23 {
+                let op3 = q42_find_open_back(cur, src_s, 22, 23)
+                if op3 < 0 { break }
+                src_s = op3 - 1
+                continue
+            }
+            if q42_is_expr_boundary(tk) {
+                src_s = src_s + 1
+                break
+            }
+            src_s = src_s - 1
+        }
+        if src_s < 0 { src_s = 0 }
+        if src_s >= found {
+            return Q42ExprPipeRes(ok: false, err: "QI4904: missing source expression before pipe at line " + int_to_string(cur[found].ln), changed: changed, seq: seq, hoisted: hoisted, expr_toks: cur)
+        }
+
+        let pr = q42_parse_pipe_stages(cur, found, len)
+        if !pr.ok {
+            return Q42ExprPipeRes(ok: false, err: pr.err, changed: changed, seq: seq, hoisted: hoisted, expr_toks: cur)
+        }
+        seq = seq + 1
+        let src_t = q4_slice_toks(cur, src_s, found)
+        let fused = q42_emit_fused_pipe(src_t, pr.stages, List<Tok>(), seq, cur[found].ln)
+        hoisted = append_toks(hoisted, fused)
+
+        let nxt = q4_slice_toks(cur, 0, src_s)
+        nxt = list_append(nxt, mk_tok(1, "__qp_res_" + int_to_string(seq), 0, cur[found].ln))
+        let tail = q4_slice_toks(cur, pr.end_pos, len)
+        nxt = append_toks(nxt, tail)
+        cur = nxt
+        changed = true
+        guard = guard + 1
+    }
+    return Q42ExprPipeRes(ok: true, err: "", changed: changed, seq: seq, hoisted: hoisted, expr_toks: cur)
+}
+
+// Helper: find closing `}` of an `if ... { ... } (else if ... { ... })* (else { ... })?` chain starting at `if_pos`
+fun q42_find_if_chain_end(toks: List<Tok>, if_pos: Int, n: Int) -> Int {
+    let p = if_pos
+    while p < n {
+        let bp = q42_find_cond_brace(toks, p + 1, n)
+        if bp < 0 { return -1 }
+        let be = find_matching_tok(toks, bp, 22, 23)
+        if be < 0 { return -1 }
+        if be + 1 < n && toks[be + 1].k == 8 {
+            if be + 2 < n && toks[be + 2].k == 7 {
+                p = be + 2
+                continue
+            }
+            if be + 2 < n && toks[be + 2].k == 22 {
+                let ee = find_matching_tok(toks, be + 2, 22, 23)
+                return ee
+            }
+        }
+        return be
+    }
+    return -1
+}
+
+// Recursive statement-stream Pass 0.5b: lowers `explore` & 4D pipes in `let`/`return`/`assign`/`if`/`else if`/`while`/`assert`!
+fun q42_lower_stmt_stream(mid: List<Tok>, seq_in: Int) -> Q42StreamRes {
+    let n = list_length(mid)
+    let out = List<Tok>()
+    let seq = seq_in
+    let i = 0
+    while i < n {
+        let t = mid[i]
+        // Case A: `let name [: Type] = <explore | pipe>`
+        if t.k == 6 && i + 2 < n && mid[i + 1].k == 1 {
+            let vname = mid[i + 1].s
+            let eq_p = i + 2
+            let exp_ty = List<Tok>()
+            if eq_p < n && mid[eq_p].k == 27 {
+                let te = q42_parse_type_end(mid, eq_p + 1, n)
+                exp_ty = q4_slice_toks(mid, eq_p + 1, te)
+                eq_p = te
+            }
+            if eq_p < n && mid[eq_p].k == 30 && eq_p + 1 < n {
+                let rhs = eq_p + 1
+                // A1: `let name = 平行试探 { ... } ...`
+                if mid[rhs].k == 1 && q42_is_explore_kw(mid[rhs].s) && rhs + 1 < n && mid[rhs + 1].k == 22 {
+                    seq = seq + 1
+                    let er = q42_lower_explore(mid, rhs, n, seq)
+                    if !er.ok { return Q42StreamRes(ok: false, err: er.err, seq: seq, toks: List<Tok>()) }
+                    out = append_toks(out, er.toks)
+                    out = list_append(out, mk_tok(6, "let", 0, t.ln))
+                    out = list_append(out, mk_tok(1, vname, 0, t.ln))
+                    if list_length(exp_ty) > 0 {
+                        out = list_append(out, mk_tok(27, ":", 0, t.ln))
+                        out = append_toks(out, exp_ty)
+                    }
+                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
+                    out = list_append(out, mk_tok(1, "__qe_best_" + int_to_string(seq), 0, t.ln))
+                    i = er.next_pos
+                    continue
+                }
+                // A2: `let name = <src> | 筛(...) | ...`
+                let pp = q42_find_rhs_pipe(mid, rhs, n)
+                if pp > rhs {
+                    seq = seq + 1
+                    let pr = q42_parse_pipe_stages(mid, pp, n)
+                    if !pr.ok { return Q42StreamRes(ok: false, err: pr.err, seq: seq, toks: List<Tok>()) }
+                    let src_t = q4_slice_toks(mid, rhs, pp)
+                    let fused = q42_emit_fused_pipe(src_t, pr.stages, exp_ty, seq, t.ln)
+                    out = append_toks(out, fused)
+                    out = list_append(out, mk_tok(6, "let", 0, t.ln))
+                    out = list_append(out, mk_tok(1, vname, 0, t.ln))
+                    if list_length(exp_ty) > 0 {
+                        out = list_append(out, mk_tok(27, ":", 0, t.ln))
+                        out = append_toks(out, exp_ty)
+                    }
+                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
+                    out = list_append(out, mk_tok(1, "__qp_res_" + int_to_string(seq), 0, t.ln))
+                    i = pr.end_pos
+                    continue
+                }
+                // A3: Embedded pipe inside RHS expression (e.g. `let ok = !(xs | any(...))`, `let s = (a|sum()) + (b|sum())`)
+                if mid[rhs].k != 7 && !(mid[rhs].k == 1 && mid[rhs].s == "match") {
+                    let re = q42_find_stmt_rhs_end(mid, rhs, n)
+                    if re > rhs && q42_slice_has_pipe(mid, rhs, re) {
+                        let ex = q42_extract_expr_pipes(q4_slice_toks(mid, rhs, re), seq)
+                        if !ex.ok { return Q42StreamRes(ok: false, err: ex.err, seq: seq, toks: List<Tok>()) }
+                        if ex.changed {
+                            seq = ex.seq
+                            out = append_toks(out, ex.hoisted)
+                            out = list_append(out, mk_tok(6, "let", 0, t.ln))
+                            out = list_append(out, mk_tok(1, vname, 0, t.ln))
+                            if list_length(exp_ty) > 0 {
+                                out = list_append(out, mk_tok(27, ":", 0, t.ln))
+                                out = append_toks(out, exp_ty)
+                            }
+                            out = list_append(out, mk_tok(30, "=", 0, t.ln))
+                            out = append_toks(out, ex.expr_toks)
+                            i = re
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        // Case B: `return <explore | pipe>`
+        if t.k == 10 && i + 1 < n {
+            let rhs2 = i + 1
+            if mid[rhs2].k == 1 && q42_is_explore_kw(mid[rhs2].s) && rhs2 + 1 < n && mid[rhs2 + 1].k == 22 {
+                seq = seq + 1
+                let er2 = q42_lower_explore(mid, rhs2, n, seq)
+                if !er2.ok { return Q42StreamRes(ok: false, err: er2.err, seq: seq, toks: List<Tok>()) }
+                out = append_toks(out, er2.toks)
+                out = list_append(out, mk_tok(10, "return", 0, t.ln))
+                out = list_append(out, mk_tok(1, "__qe_best_" + int_to_string(seq), 0, t.ln))
+                i = er2.next_pos
+                continue
+            }
+            let pp2 = q42_find_rhs_pipe(mid, rhs2, n)
+            if pp2 > rhs2 {
+                seq = seq + 1
+                let pr2 = q42_parse_pipe_stages(mid, pp2, n)
+                if !pr2.ok { return Q42StreamRes(ok: false, err: pr2.err, seq: seq, toks: List<Tok>()) }
+                let src_t2 = q4_slice_toks(mid, rhs2, pp2)
+                let fused2 = q42_emit_fused_pipe(src_t2, pr2.stages, List<Tok>(), seq, t.ln)
+                out = append_toks(out, fused2)
+                out = list_append(out, mk_tok(10, "return", 0, t.ln))
+                out = list_append(out, mk_tok(1, "__qp_res_" + int_to_string(seq), 0, t.ln))
+                i = pr2.end_pos
+                continue
+            }
+            if mid[rhs2].k != 7 && !(mid[rhs2].k == 1 && mid[rhs2].s == "match") {
+                let re2 = q42_find_stmt_rhs_end(mid, rhs2, n)
+                if re2 > rhs2 && q42_slice_has_pipe(mid, rhs2, re2) {
+                    let ex2 = q42_extract_expr_pipes(q4_slice_toks(mid, rhs2, re2), seq)
+                    if !ex2.ok { return Q42StreamRes(ok: false, err: ex2.err, seq: seq, toks: List<Tok>()) }
+                    if ex2.changed {
+                        seq = ex2.seq
+                        out = append_toks(out, ex2.hoisted)
+                        out = list_append(out, mk_tok(10, "return", 0, t.ln))
+                        out = append_toks(out, ex2.expr_toks)
+                        i = re2
+                        continue
+                    }
+                }
+            }
+        }
+        // Case C: `name = <explore | pipe>` (reassignment)
+        if t.k == 1 && i + 2 < n && mid[i + 1].k == 30 {
+            let pk_a = if i > 0 { mid[i - 1].k } else { 0 }
+            if pk_a != 6 && pk_a != 16 && pk_a != 20 && pk_a != 26 {
+                let rhs3 = i + 2
+                if mid[rhs3].k == 1 && q42_is_explore_kw(mid[rhs3].s) && rhs3 + 1 < n && mid[rhs3 + 1].k == 22 {
+                    seq = seq + 1
+                    let er3 = q42_lower_explore(mid, rhs3, n, seq)
+                    if !er3.ok { return Q42StreamRes(ok: false, err: er3.err, seq: seq, toks: List<Tok>()) }
+                    out = append_toks(out, er3.toks)
+                    out = list_append(out, mk_tok(1, t.s, 0, t.ln))
+                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
+                    out = list_append(out, mk_tok(1, "__qe_best_" + int_to_string(seq), 0, t.ln))
+                    i = er3.next_pos
+                    continue
+                }
+                let pp3 = q42_find_rhs_pipe(mid, rhs3, n)
+                if pp3 > rhs3 {
+                    seq = seq + 1
+                    let pr3 = q42_parse_pipe_stages(mid, pp3, n)
+                    if !pr3.ok { return Q42StreamRes(ok: false, err: pr3.err, seq: seq, toks: List<Tok>()) }
+                    let src_t3 = q4_slice_toks(mid, rhs3, pp3)
+                    let fused3 = q42_emit_fused_pipe(src_t3, pr3.stages, List<Tok>(), seq, t.ln)
+                    out = append_toks(out, fused3)
+                    out = list_append(out, mk_tok(1, t.s, 0, t.ln))
+                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
+                    out = list_append(out, mk_tok(1, "__qp_res_" + int_to_string(seq), 0, t.ln))
+                    i = pr3.end_pos
+                    continue
+                }
+                if mid[rhs3].k != 7 && !(mid[rhs3].k == 1 && mid[rhs3].s == "match") {
+                    let re3 = q42_find_stmt_rhs_end(mid, rhs3, n)
+                    if re3 > rhs3 && q42_slice_has_pipe(mid, rhs3, re3) {
+                        let ex3 = q42_extract_expr_pipes(q4_slice_toks(mid, rhs3, re3), seq)
+                        if !ex3.ok { return Q42StreamRes(ok: false, err: ex3.err, seq: seq, toks: List<Tok>()) }
+                        if ex3.changed {
+                            seq = ex3.seq
+                            out = append_toks(out, ex3.hoisted)
+                            out = list_append(out, mk_tok(1, t.s, 0, t.ln))
+                            out = list_append(out, mk_tok(30, "=", 0, t.ln))
+                            out = append_toks(out, ex3.expr_toks)
+                            i = re3
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        // Case D0: `else if <cond_with_pipe> { ... } [else ...]` -> lazy `else { <lowered if chain> }`
+        if t.k == 8 && i + 1 < n && mid[i + 1].k == 7 {
+            let ebp = q42_find_cond_brace(mid, i + 2, n)
+            if ebp > i + 2 && q42_slice_has_pipe(mid, i + 2, ebp) {
+                let cend = q42_find_if_chain_end(mid, i + 1, n)
+                if cend > ebp {
+                    let sub_res = q42_lower_stmt_stream(q4_slice_toks(mid, i + 1, cend + 1), seq)
+                    if !sub_res.ok { return sub_res }
+                    seq = sub_res.seq
+                    out = list_append(out, mk_tok(8, "else", 0, t.ln))
+                    out = list_append(out, mk_tok(22, "{", 0, t.ln))
+                    out = append_toks(out, sub_res.toks)
+                    out = list_append(out, mk_tok(23, "}", 0, t.ln))
+                    i = cend + 1
+                    continue
+                }
+            }
+        }
+        // Case D1: `if <cond_with_pipe> { ... }` (statement-position `if`, not preceded by `else`, `=`, `return`, `(`, `,`)
+        if t.k == 7 {
+            let pk_if = if i > 0 { mid[i - 1].k } else { 0 }
+            if pk_if != 8 && pk_if != 30 && pk_if != 10 && pk_if != 20 && pk_if != 26 && pk_if != 27 {
+                let bp_if = q42_find_cond_brace(mid, i + 1, n)
+                if bp_if > i + 1 && q42_slice_has_pipe(mid, i + 1, bp_if) {
+                    let ex_if = q42_extract_expr_pipes(q4_slice_toks(mid, i + 1, bp_if), seq)
+                    if !ex_if.ok { return Q42StreamRes(ok: false, err: ex_if.err, seq: seq, toks: List<Tok>()) }
+                    if ex_if.changed {
+                        seq = ex_if.seq
+                        out = append_toks(out, ex_if.hoisted)
+                        out = list_append(out, mk_tok(7, "if", 0, t.ln))
+                        out = append_toks(out, ex_if.expr_toks)
+                        i = bp_if
+                        continue
+                    }
+                }
+            }
+        }
+        // Case D2: `while <cond_with_pipe> { body }` -> `while true { <hoisted>; if !(<cond>) { break }; <body_lowered> }`
+        if t.k == 9 {
+            let bp_w = q42_find_cond_brace(mid, i + 1, n)
+            if bp_w > i + 1 && q42_slice_has_pipe(mid, i + 1, bp_w) {
+                let we = find_matching_tok(mid, bp_w, 22, 23)
+                if we > bp_w {
+                    let ex_w = q42_extract_expr_pipes(q4_slice_toks(mid, i + 1, bp_w), seq)
+                    if !ex_w.ok { return Q42StreamRes(ok: false, err: ex_w.err, seq: seq, toks: List<Tok>()) }
+                    if ex_w.changed {
+                        seq = ex_w.seq
+                        let wb = q42_lower_stmt_stream(q4_slice_toks(mid, bp_w + 1, we), seq)
+                        if !wb.ok { return wb }
+                        seq = wb.seq
+                        out = list_append(out, mk_tok(9, "while", 0, t.ln))
+                        out = list_append(out, mk_tok(11, "true", 0, t.ln))
+                        out = list_append(out, mk_tok(22, "{", 0, t.ln))
+                        out = append_toks(out, ex_w.hoisted)
+                        out = list_append(out, mk_tok(7, "if", 0, t.ln))
+                        out = list_append(out, mk_tok(49, "!", 0, t.ln))
+                        out = list_append(out, mk_tok(20, "(", 0, t.ln))
+                        out = append_toks(out, ex_w.expr_toks)
+                        out = list_append(out, mk_tok(21, ")", 0, t.ln))
+                        out = list_append(out, mk_tok(22, "{", 0, t.ln))
+                        out = list_append(out, mk_tok(65, "break", 0, t.ln))
+                        out = list_append(out, mk_tok(23, "}", 0, t.ln))
+                        out = append_toks(out, wb.toks)
+                        out = list_append(out, mk_tok(23, "}", 0, t.ln))
+                        i = we + 1
+                        continue
+                    }
+                }
+            }
+        }
+        // Case E: `assert(<expr_with_pipe>)` / `断言(<expr_with_pipe>)`
+        if t.k == 1 && (t.s == "assert" || t.s == "断言") && i + 1 < n && mid[i + 1].k == 20 {
+            let acp = find_matching_tok(mid, i + 1, 20, 21)
+            if acp > i + 2 && q42_slice_has_pipe(mid, i + 2, acp) {
+                let ex_a = q42_extract_expr_pipes(q4_slice_toks(mid, i + 2, acp), seq)
+                if !ex_a.ok { return Q42StreamRes(ok: false, err: ex_a.err, seq: seq, toks: List<Tok>()) }
+                if ex_a.changed {
+                    seq = ex_a.seq
+                    out = append_toks(out, ex_a.hoisted)
+                    out = list_append(out, t)
+                    out = list_append(out, mk_tok(20, "(", 0, t.ln))
+                    out = append_toks(out, ex_a.expr_toks)
+                    out = list_append(out, mk_tok(21, ")", 0, t.ln))
+                    i = acp + 1
+                    continue
+                }
+            }
+        }
+        out = list_append(out, t)
+        i = i + 1
+    }
+    return Q42StreamRes(ok: true, err: "", seq: seq, toks: out)
+}
+
 fun desugar_qi_v42_flow(toks: List<Tok>) -> LexOut {
     if !q42_has_flow_constructs(toks) {
         return LexOut(ok: true, err: "", toks: toks)
@@ -1629,125 +2265,10 @@ fun desugar_qi_v42_flow(toks: List<Tok>) -> LexOut {
         i = i + 1
     }
 
-    // Pass 0.5b: Lower 4D `平行试探`/`explore` & bounded pipes (`| 筛 | 映 | 归约`) in `let` / `return` / `assign`!
-    let n = list_length(mid)
-    let out = List<Tok>()
-    let seq = 0
-    i = 0
-    while i < n {
-        let t = mid[i]
-        // Case A: `let name [: Type] = <explore | pipe>`
-        if t.k == 6 && i + 2 < n && mid[i + 1].k == 1 {
-            let vname = mid[i + 1].s
-            let eq_p = i + 2
-            let exp_ty = List<Tok>()
-            if eq_p < n && mid[eq_p].k == 27 {
-                let te = q42_parse_type_end(mid, eq_p + 1, n)
-                exp_ty = q4_slice_toks(mid, eq_p + 1, te)
-                eq_p = te
-            }
-            if eq_p < n && mid[eq_p].k == 30 && eq_p + 1 < n {
-                let rhs = eq_p + 1
-                // A1: `let name = 平行试探 { ... } ...`
-                if mid[rhs].k == 1 && q42_is_explore_kw(mid[rhs].s) && rhs + 1 < n && mid[rhs + 1].k == 22 {
-                    seq = seq + 1
-                    let er = q42_lower_explore(mid, rhs, n, seq)
-                    if !er.ok { return LexOut(ok: false, err: er.err, toks: List<Tok>()) }
-                    out = append_toks(out, er.toks)
-                    out = list_append(out, mk_tok(6, "let", 0, t.ln))
-                    out = list_append(out, mk_tok(1, vname, 0, t.ln))
-                    if list_length(exp_ty) > 0 {
-                        out = list_append(out, mk_tok(27, ":", 0, t.ln))
-                        out = append_toks(out, exp_ty)
-                    }
-                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
-                    out = list_append(out, mk_tok(1, "__qe_best_" + int_to_string(seq), 0, t.ln))
-                    i = er.next_pos
-                    continue
-                }
-                // A2: `let name = <src> | 筛(...) | ...`
-                let pp = q42_find_rhs_pipe(mid, rhs, n)
-                if pp > rhs {
-                    seq = seq + 1
-                    let pr = q42_parse_pipe_stages(mid, pp, n)
-                    if !pr.ok { return LexOut(ok: false, err: pr.err, toks: List<Tok>()) }
-                    let src_t = q4_slice_toks(mid, rhs, pp)
-                    let fused = q42_emit_fused_pipe(src_t, pr.stages, exp_ty, seq, t.ln)
-                    out = append_toks(out, fused)
-                    out = list_append(out, mk_tok(6, "let", 0, t.ln))
-                    out = list_append(out, mk_tok(1, vname, 0, t.ln))
-                    if list_length(exp_ty) > 0 {
-                        out = list_append(out, mk_tok(27, ":", 0, t.ln))
-                        out = append_toks(out, exp_ty)
-                    }
-                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
-                    out = list_append(out, mk_tok(1, "__qp_res_" + int_to_string(seq), 0, t.ln))
-                    i = pr.end_pos
-                    continue
-                }
-            }
-        }
-        // Case B: `return <explore | pipe>`
-        if t.k == 10 && i + 1 < n {
-            let rhs2 = i + 1
-            if mid[rhs2].k == 1 && q42_is_explore_kw(mid[rhs2].s) && rhs2 + 1 < n && mid[rhs2 + 1].k == 22 {
-                seq = seq + 1
-                let er2 = q42_lower_explore(mid, rhs2, n, seq)
-                if !er2.ok { return LexOut(ok: false, err: er2.err, toks: List<Tok>()) }
-                out = append_toks(out, er2.toks)
-                out = list_append(out, mk_tok(10, "return", 0, t.ln))
-                out = list_append(out, mk_tok(1, "__qe_best_" + int_to_string(seq), 0, t.ln))
-                i = er2.next_pos
-                continue
-            }
-            let pp2 = q42_find_rhs_pipe(mid, rhs2, n)
-            if pp2 > rhs2 {
-                seq = seq + 1
-                let pr2 = q42_parse_pipe_stages(mid, pp2, n)
-                if !pr2.ok { return LexOut(ok: false, err: pr2.err, toks: List<Tok>()) }
-                let src_t2 = q4_slice_toks(mid, rhs2, pp2)
-                let fused2 = q42_emit_fused_pipe(src_t2, pr2.stages, List<Tok>(), seq, t.ln)
-                out = append_toks(out, fused2)
-                out = list_append(out, mk_tok(10, "return", 0, t.ln))
-                out = list_append(out, mk_tok(1, "__qp_res_" + int_to_string(seq), 0, t.ln))
-                i = pr2.end_pos
-                continue
-            }
-        }
-        // Case C: `name = <explore | pipe>` (reassignment)
-        if t.k == 1 && i + 2 < n && mid[i + 1].k == 30 {
-            let pk_a = if i > 0 { mid[i - 1].k } else { 0 }
-            if pk_a != 6 && pk_a != 16 && pk_a != 20 && pk_a != 26 {
-                let rhs3 = i + 2
-                if mid[rhs3].k == 1 && q42_is_explore_kw(mid[rhs3].s) && rhs3 + 1 < n && mid[rhs3 + 1].k == 22 {
-                    seq = seq + 1
-                    let er3 = q42_lower_explore(mid, rhs3, n, seq)
-                    if !er3.ok { return LexOut(ok: false, err: er3.err, toks: List<Tok>()) }
-                    out = append_toks(out, er3.toks)
-                    out = list_append(out, mk_tok(1, t.s, 0, t.ln))
-                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
-                    out = list_append(out, mk_tok(1, "__qe_best_" + int_to_string(seq), 0, t.ln))
-                    i = er3.next_pos
-                    continue
-                }
-                let pp3 = q42_find_rhs_pipe(mid, rhs3, n)
-                if pp3 > rhs3 {
-                    seq = seq + 1
-                    let pr3 = q42_parse_pipe_stages(mid, pp3, n)
-                    if !pr3.ok { return LexOut(ok: false, err: pr3.err, toks: List<Tok>()) }
-                    let src_t3 = q4_slice_toks(mid, rhs3, pp3)
-                    let fused3 = q42_emit_fused_pipe(src_t3, pr3.stages, List<Tok>(), seq, t.ln)
-                    out = append_toks(out, fused3)
-                    out = list_append(out, mk_tok(1, t.s, 0, t.ln))
-                    out = list_append(out, mk_tok(30, "=", 0, t.ln))
-                    out = list_append(out, mk_tok(1, "__qp_res_" + int_to_string(seq), 0, t.ln))
-                    i = pr3.end_pos
-                    continue
-                }
-            }
-        }
-        out = list_append(out, t)
-        i = i + 1
+    // Pass 0.5b: Lower 4D `平行试探`/`explore` & bounded pipes in all statements (`let`/`return`/`assign`/`if`/`else if`/`while`/`assert`)!
+    let sr = q42_lower_stmt_stream(mid, 0)
+    if !sr.ok {
+        return LexOut(ok: false, err: sr.err, toks: List<Tok>())
     }
-    return LexOut(ok: true, err: "", toks: out)
+    return LexOut(ok: true, err: "", toks: sr.toks)
 }

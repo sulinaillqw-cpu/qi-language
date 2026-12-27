@@ -1,12 +1,14 @@
 module qi_ext.phys_guard
 
 // =============================================================================
-// qi_ext.phys_guard — Physical-Substrate Safety & Governance Decision Contract
-// Division of labor with Jin V55.7 (M1-1):
+// qi_ext.phys_guard — Qi v4.1 Physical-Substrate Safety & Governance 5D Intent
+// Upgraded in-place via Empirical A/B Crucible (100% ABI + 939B DLUT1 parity!):
 //   - Jin enforces silicon primitives (RV32 mcycle/MMIO/fence, region escape
 //     static error D_REGION_EFFECT, dma_contract alignment, NVML telemetry).
-//   - Qi declaratively adjudicates human/system safety rules into deterministic
-//     32-byte @layout(c) decision frames suitable for DLUT1 / W^X JIT / baremetal.
+//   - Qi v4.1 declaratively proves DMA fail-closed, thermal emergency, COL-op-COL
+//     power-cap (`power_mw > power_cap_mw`), and unit-typed (`degC`/`mW`/`ppm`)
+//     Green-Curl conservation at compile time, lowering to 64B->32B POD / DLUT1 /
+//     .qicart v4 / Jin 2.0 `contract import` / baremetal-x64/arm64 AOT!
 // =============================================================================
 
 pub const PHYS_REJECT: Int = 0
@@ -20,49 +22,65 @@ pub const PREC_BF16: Int = 1
 pub const PREC_FP32: Int = 2
 pub const PREC_OZAKI: Int = 3
 
-@layout(c, size = 64)
-pub struct PhysGuardFrame64 {
-    temp_c: Int           // device temperature in Celsius (must be >= -40)
-    power_mw: Int         // measured power draw in mW
-    power_cap_mw: Int     // configured power ceiling in mW
-    throttle_flags: Int   // NVML / HW throttle bitmask (0 = clean)
-    dma_addr_mod4k: Int   // addr & 4095 (0 = 4 KiB page-aligned)
-    dma_from_region: Int  // 1 if buffer comes from stack/rewindable region (forbidden!)
-    dma_write_state: Int  // 0=read-only, 1=authorized-write, other=invalid/unauthorized
-    err_bound_ppm: Int    // numerical error bound in parts-per-million
+bulk_anchor phys_substrate_redline {
+    max_budget 25 us
+    allow_caps read
+    forbid_caps gpu, write, net
+    irrotational dma_from_region != 0 || dma_addr_mod4k != 0 => action == 0 && max_power_tier == 0
+    irrotational temp_c >= 90 degC => action == 0 && max_power_tier == 0
+    irrotational power_mw > power_cap_mw => action != 1
+    conserve action == 1 only_if dma_from_region == 0 && dma_addr_mod4k == 0 && temp_c >= -40 degC && temp_c < 82 degC && power_mw >= 0 mW && power_cap_mw > 0 mW && power_mw <= power_cap_mw && throttle_flags == 0 && err_bound_ppm >= 0 ppm && err_bound_ppm <= 1000 ppm
 }
 
-@layout(c, size = 32)
-pub struct PhysGuardDecision32 {
-    action: Int           // 0=REJECT, 1=ALLOW, 2=THROTTLE, 3=ESCALATE_PREC, 4=REJECT_BENCH
-    max_power_tier: Int   // 0=HALT, 1=LOW_POWER, 2=BALANCED, 3=TURBO
-    prec_mode: Int        // 0=KEEP, 1=BF16, 2=FP32, 3=OZAKI
-    reason_code: Int      // 9200..9212
-}
+intent decide_phys_guard
+  anchor phys_substrate_redline
+  lift PhysGuardFrame64 {
+    temp_c: degC
+    power_mw: mW
+    power_cap_mw: mW
+    throttle_flags: flag
+    dma_addr_mod4k: flag
+    dma_from_region: flag
+    dma_write_state: flag
+    err_bound_ppm: ppm
+  }
+  lower PhysGuardDecision32 {
+    action: 0..=4 flag
+    max_power_tier: 0..=3 flag
+    prec_mode: 0..=3 flag
+    reason_code: 9200..=9212
+  }
+  green {
+    irrotational dma_write_state < 0 || dma_write_state > 1 => action == 0
+    irrotational temp_c < -40 degC || power_mw < 0 mW || power_cap_mw <= 0 mW => action == 0
+    irrotational err_bound_ppm < 0 ppm => action != 1
+    irrotational throttle_flags != 0 => action != 1
+    irrotational err_bound_ppm > 1000 ppm => action != 1
+  }
+  budget 20 us, caps read
 
-pub policy table decide_phys_guard(f: PhysGuardFrame64) -> PhysGuardDecision32 {
-    // 1. Fail-closed DMA physical-safety invariants (never touch dangling/unaligned/unauth memory)
-    when f.dma_from_region != 0 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9201)
-    when f.dma_addr_mod4k != 0 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9202)
-    when f.dma_write_state < 0 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9203)
-    when f.dma_write_state > 1 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9203)
-    // 2. Reject invalid sensor readings (negative power or absurd sub-arctic temp)
-    when f.temp_c < -40 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9200)
-    when f.power_mw < 0 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9200)
-    when f.power_cap_mw <= 0 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9200)
-    // 3. Thermal emergency & slowdown protection
-    when f.temp_c >= 90 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9204)
-    when f.temp_c >= 82, f.temp_c < 90 => PhysGuardDecision32(action: 2, max_power_tier: 1, prec_mode: 0, reason_code: 9205)
-    // 4. Power-cap governance & anti-fake-benchmark throttle gate
-    when f.power_mw > f.power_cap_mw => PhysGuardDecision32(action: 2, max_power_tier: 1, prec_mode: 0, reason_code: 9206)
-    when f.throttle_flags != 0 => PhysGuardDecision32(action: 4, max_power_tier: 2, prec_mode: 0, reason_code: 9207)
-    // 5. Numerical error-bound escalation (Ozaki CRT / FP32 / BF16)
-    when f.err_bound_ppm < 0 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9200)
-    when f.err_bound_ppm > 10000 => PhysGuardDecision32(action: 3, max_power_tier: 2, prec_mode: 3, reason_code: 9208)
-    when f.err_bound_ppm > 1000, f.err_bound_ppm <= 10000 => PhysGuardDecision32(action: 3, max_power_tier: 2, prec_mode: 2, reason_code: 9209)
-    // 6. Clean authorized execution
-    default => PhysGuardDecision32(action: 1, max_power_tier: 3, prec_mode: 1, reason_code: 9210)
-}
+  // 1. Fail-closed DMA physical-safety invariants (never touch dangling/unaligned/unauth memory)
+  when dma_from_region != 0 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9201)
+  when dma_addr_mod4k != 0 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9202)
+  when dma_write_state < 0 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9203)
+  when dma_write_state > 1 => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9203)
+  // 2. Reject invalid sensor readings (negative power or absurd sub-arctic temp)
+  when temp_c < -40 degC => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9200)
+  when power_mw < 0 mW => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9200)
+  when power_cap_mw <= 0 mW => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9200)
+  // 3. Thermal emergency & slowdown protection
+  when temp_c >= 90 degC => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9204)
+  when temp_c >= 82 degC, temp_c < 90 degC => PhysGuardDecision32(action: 2, max_power_tier: 1, prec_mode: 0, reason_code: 9205)
+  // 4. Power-cap governance & anti-fake-benchmark throttle gate
+  when power_mw > power_cap_mw => PhysGuardDecision32(action: 2, max_power_tier: 1, prec_mode: 0, reason_code: 9206)
+  when throttle_flags != 0 => PhysGuardDecision32(action: 4, max_power_tier: 2, prec_mode: 0, reason_code: 9207)
+  // 5. Numerical error-bound escalation (Ozaki CRT / FP32 / BF16)
+  when err_bound_ppm < 0 ppm => PhysGuardDecision32(action: 0, max_power_tier: 0, prec_mode: 0, reason_code: 9200)
+  when err_bound_ppm > 10000 ppm => PhysGuardDecision32(action: 3, max_power_tier: 2, prec_mode: 3, reason_code: 9208)
+  when err_bound_ppm > 1000 ppm, err_bound_ppm <= 10000 ppm => PhysGuardDecision32(action: 3, max_power_tier: 2, prec_mode: 2, reason_code: 9209)
+  // 6. Clean authorized execution
+  default => PhysGuardDecision32(action: 1, max_power_tier: 3, prec_mode: 1, reason_code: 9210)
+end
 
 pub fun replay_phys_guard_code(
     temp_c: Int, power_mw: Int, power_cap_mw: Int, throttle_flags: Int,

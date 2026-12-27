@@ -93,58 +93,71 @@ pub const CUA_REQUIRE_APPROVAL: Int = 2
 pub const CUA_FORCE_INTERRUPTED: Int = 3
 
 // =============================================================================
-// PART 1: Task Lifecycle State Machine + DAG Cycle & Write-Ownership Arbiter
+// PART 1: Shared 5D Bulk Anchor + Task Lifecycle State Machine
 // =============================================================================
 
-@layout(c, size = 32)
-pub struct TaskTransitionPod32 {
-    cur_state: Int
-    event: Int
-    approved: Int
-    process_restarted: Int
-}
-
-@layout(c, size = 32)
-pub struct TaskTransitionResult32 {
-    next_state: Int
-    allowed: Int
-    reason_code: Int
-    require_audit: Int
+bulk_anchor agent_cerebellum_redline {
+    max_budget 50 us
+    allow_caps read
+    forbid_caps write, net, exec, gpu
 }
 
 /// Static exhaustive lifecycle state machine (`draft -> preflight -> approval -> queued -> running -> committed -> verifying -> succeeded/failed/cancelled/interrupted`).
 /// Hard Invariant: On `process_restarted != 0`, ANY in-flight state (`PREFLIGHT/RUNNING/COMMITTED/VERIFYING`)
 /// MUST deterministically transition to `ST_INTERRUPTED (10)` and NEVER auto-replay!
-pub policy table transition_task_state(t: TaskTransitionPod32) -> TaskTransitionResult32 {
-    // 1. Process-restart safety invariant: in-flight states strictly become INTERRUPTED (no silent replay!)
-    when t.process_restarted != 0, t.cur_state == 1 => TaskTransitionResult32(next_state: 10, allowed: 1, reason_code: 901, require_audit: 1)
-    when t.process_restarted != 0, t.cur_state == 4 => TaskTransitionResult32(next_state: 10, allowed: 1, reason_code: 901, require_audit: 1)
-    when t.process_restarted != 0, t.cur_state == 5 => TaskTransitionResult32(next_state: 10, allowed: 1, reason_code: 901, require_audit: 1)
-    when t.process_restarted != 0, t.cur_state == 6 => TaskTransitionResult32(next_state: 10, allowed: 1, reason_code: 901, require_audit: 1)
+intent transition_task_state
+  anchor agent_cerebellum_redline
+  lift TaskTransitionPod32 {
+    cur_state: flag
+    event: flag
+    approved: flag
+    process_restarted: flag
+  }
+  lower TaskTransitionResult32 {
+    next_state: flag
+    allowed: 0..=1 flag
+    reason_code: 10..=904
+    require_audit: 0..=1 flag
+  }
+  green {
+    irrotational process_restarted != 0 && cur_state == 1 => next_state == 10 && require_audit == 1
+    irrotational process_restarted != 0 && cur_state == 4 => next_state == 10 && require_audit == 1
+    irrotational process_restarted != 0 && cur_state == 5 => next_state == 10 && require_audit == 1
+    irrotational process_restarted != 0 && cur_state == 6 => next_state == 10 && require_audit == 1
+    irrotational cur_state >= 7 => allowed == 0
+    irrotational cur_state == 2 && event == 3 && approved == 0 && process_restarted == 0 => allowed == 0 && require_audit == 1
+  }
+  budget 15 us, caps read
 
-    // 2. Terminal states (7=SUCCEEDED, 8=FAILED, 9=CANCELLED, 10=INTERRUPTED) are immutable!
-    when t.cur_state >= 7 => TaskTransitionResult32(next_state: t.cur_state, allowed: 0, reason_code: 902, require_audit: 0)
+  // 1. Process-restart safety invariant: in-flight states strictly become INTERRUPTED (no silent replay!)
+  when process_restarted != 0, cur_state == 1 => TaskTransitionResult32(next_state: 10, allowed: 1, reason_code: 901, require_audit: 1)
+  when process_restarted != 0, cur_state == 4 => TaskTransitionResult32(next_state: 10, allowed: 1, reason_code: 901, require_audit: 1)
+  when process_restarted != 0, cur_state == 5 => TaskTransitionResult32(next_state: 10, allowed: 1, reason_code: 901, require_audit: 1)
+  when process_restarted != 0, cur_state == 6 => TaskTransitionResult32(next_state: 10, allowed: 1, reason_code: 901, require_audit: 1)
 
-    // 3. Cancellation from any non-terminal state
-    when t.event == 9 => TaskTransitionResult32(next_state: 9, allowed: 1, reason_code: 90, require_audit: 1)
+  // 2. Terminal states (7=SUCCEEDED, 8=FAILED, 9=CANCELLED, 10=INTERRUPTED) are immutable!
+  when cur_state >= 7 => TaskTransitionResult32(next_state: cur_state, allowed: 0, reason_code: 902, require_audit: 0)
 
-    // 4. Failure from active states
-    when t.event == 8, t.cur_state >= 1, t.cur_state <= 6 => TaskTransitionResult32(next_state: 8, allowed: 1, reason_code: 80, require_audit: 1)
+  // 3. Cancellation from any non-terminal state
+  when event == 9 => TaskTransitionResult32(next_state: 9, allowed: 1, reason_code: 90, require_audit: 1)
 
-    // 5. Forward legal transitions
-    when t.cur_state == 0, t.event == 1 => TaskTransitionResult32(next_state: 1, allowed: 1, reason_code: 10, require_audit: 0)
-    when t.cur_state == 1, t.event == 2 => TaskTransitionResult32(next_state: 2, allowed: 1, reason_code: 20, require_audit: 1)
-    when t.cur_state == 1, t.event == 3, t.approved != 0 => TaskTransitionResult32(next_state: 3, allowed: 1, reason_code: 30, require_audit: 0)
-    when t.cur_state == 2, t.event == 3, t.approved != 0 => TaskTransitionResult32(next_state: 3, allowed: 1, reason_code: 31, require_audit: 1)
-    when t.cur_state == 2, t.event == 3, t.approved == 0 => TaskTransitionResult32(next_state: 2, allowed: 0, reason_code: 903, require_audit: 1)
-    when t.cur_state == 3, t.event == 4 => TaskTransitionResult32(next_state: 4, allowed: 1, reason_code: 40, require_audit: 0)
-    when t.cur_state == 4, t.event == 5 => TaskTransitionResult32(next_state: 5, allowed: 1, reason_code: 50, require_audit: 1)
-    when t.cur_state == 5, t.event == 6 => TaskTransitionResult32(next_state: 6, allowed: 1, reason_code: 60, require_audit: 0)
-    when t.cur_state == 6, t.event == 7 => TaskTransitionResult32(next_state: 7, allowed: 1, reason_code: 70, require_audit: 1)
+  // 4. Failure from active states
+  when event == 8, cur_state >= 1, cur_state <= 6 => TaskTransitionResult32(next_state: 8, allowed: 1, reason_code: 80, require_audit: 1)
 
-    // 6. Any illegal state jump rejected cleanly
-    default => TaskTransitionResult32(next_state: t.cur_state, allowed: 0, reason_code: 904, require_audit: 1)
-}
+  // 5. Forward legal transitions
+  when cur_state == 0, event == 1 => TaskTransitionResult32(next_state: 1, allowed: 1, reason_code: 10, require_audit: 0)
+  when cur_state == 1, event == 2 => TaskTransitionResult32(next_state: 2, allowed: 1, reason_code: 20, require_audit: 1)
+  when cur_state == 1, event == 3, approved != 0 => TaskTransitionResult32(next_state: 3, allowed: 1, reason_code: 30, require_audit: 0)
+  when cur_state == 2, event == 3, approved != 0 => TaskTransitionResult32(next_state: 3, allowed: 1, reason_code: 31, require_audit: 1)
+  when cur_state == 2, event == 3, approved == 0 => TaskTransitionResult32(next_state: 2, allowed: 0, reason_code: 903, require_audit: 1)
+  when cur_state == 3, event == 4 => TaskTransitionResult32(next_state: 4, allowed: 1, reason_code: 40, require_audit: 0)
+  when cur_state == 4, event == 5 => TaskTransitionResult32(next_state: 5, allowed: 1, reason_code: 50, require_audit: 1)
+  when cur_state == 5, event == 6 => TaskTransitionResult32(next_state: 6, allowed: 1, reason_code: 60, require_audit: 0)
+  when cur_state == 6, event == 7 => TaskTransitionResult32(next_state: 7, allowed: 1, reason_code: 70, require_audit: 1)
+
+  // 6. Any illegal state jump rejected cleanly
+  default => TaskTransitionResult32(next_state: cur_state, allowed: 0, reason_code: 904, require_audit: 1)
+end
 
 /// Deterministic Kahn topological cycle detector over task DAG (`node_cnt` nodes `0..node_cnt-1`).
 /// Returns `true` if a dependency cycle (or invalid out-of-range edge / self-loop) exists.
@@ -261,27 +274,68 @@ pub fun check_write_ownership_conflict(paths_a: List<String>, paths_b: List<Stri
 // PART 2: 5-Tier Physical Thinking Intensity x Local Lianyi / Cloud Model Router
 // =============================================================================
 
-@layout(c, size = 64)
-pub struct ModelRouteInput64 {
-    vram_mb: Int               // From Jin MachineProfileFrame.cuda_vram_mb
-    ram_avail_mb: Int          // From Jin MachineProfileFrame.ram_avail_mb
-    has_dgpu: Int              // 1 if cuda_devices > 0 || has_vulkan > 0
-    task_complexity: Int       // 0..100 deterministic task complexity score
-    latency_budget_ms: Int     // SLA latency ceiling in ms (e.g. 50, 500, 3000, 30000)
-    explicit_model_pinned: Int // 1 if user explicitly pinned a model ID -> NEVER silently downgrade!
-    external_provider_ok: Int  // 1 if cloud provider authorized by user policy
-    local_model_ready: Int     // 1 if local Lianyi model resident/warm
-}
+/// Static exhaustive 5-tier physical thinking intensity x hybrid local/cloud routing 5D `intent`.
+/// Hard Invariant: Whenever `explicit_model_pinned != 0`, `preserve_model_id` is ALWAYS `1` (ZERO silent downgrade!).
+intent route_thinking_tier
+  anchor agent_cerebellum_redline
+  lift ModelRouteInput64 {
+    vram_mb: MiB
+    ram_avail_mb: MiB
+    has_dgpu: flag
+    task_complexity: flag
+    latency_budget_ms: ms
+    explicit_model_pinned: flag
+    external_provider_ok: flag
+    local_model_ready: flag
+  }
+  lower ModelRouteDecision48 {
+    think_tier: 0..=4 flag
+    backend_kind: 0..=2 flag
+    protocol_effort: 0..=4 flag
+    preserve_model_id: 0..=1 flag
+    max_think_budget_tok: 0..=32768
+    reason_code: 100..=213
+  }
+  green {
+    irrotational explicit_model_pinned != 0 => preserve_model_id == 1
+    irrotational explicit_model_pinned != 0 && external_provider_ok != 0 => backend_kind == 2 && preserve_model_id == 1
+    irrotational explicit_model_pinned != 0 && external_provider_ok == 0 => backend_kind == 0 && preserve_model_id == 1
+    conserve preserve_model_id == 1 only_if explicit_model_pinned != 0
+  }
+  budget 20 us, caps read
 
-@layout(c, size = 48)
-pub struct ModelRouteDecision48 {
-    think_tier: Int            // 0=L0反射, 1=L1轻波, 2=L2标准, 3=L3精算深思, 4=L4极智会商
-    backend_kind: Int          // 0=LOCAL_LIANYI, 1=HYBRID_LOCAL_VERIFY, 2=CLOUD_EXTERNAL
-    protocol_effort: Int       // 0=none, 1=low, 2=medium, 3=high, 4=max
-    preserve_model_id: Int     // 1 = MUST keep user-requested model ID verbatim (zero silent downgrade!)
-    max_think_budget_tok: Int  // Thinking token / wave-step cap
-    reason_code: Int
-}
+  // 1. User explicitly pinned an external cloud model -> preserve model ID verbatim, map tier by complexity!
+  when explicit_model_pinned != 0, external_provider_ok != 0, task_complexity >= 85 => ModelRouteDecision48(think_tier: 4, backend_kind: 2, protocol_effort: 4, preserve_model_id: 1, max_think_budget_tok: 32768, reason_code: 204)
+  when explicit_model_pinned != 0, external_provider_ok != 0, task_complexity >= 60 => ModelRouteDecision48(think_tier: 3, backend_kind: 2, protocol_effort: 3, preserve_model_id: 1, max_think_budget_tok: 16384, reason_code: 203)
+  when explicit_model_pinned != 0, external_provider_ok != 0, task_complexity >= 30 => ModelRouteDecision48(think_tier: 2, backend_kind: 2, protocol_effort: 2, preserve_model_id: 1, max_think_budget_tok: 4096, reason_code: 202)
+  when explicit_model_pinned != 0, external_provider_ok != 0 => ModelRouteDecision48(think_tier: 1, backend_kind: 2, protocol_effort: 1, preserve_model_id: 1, max_think_budget_tok: 1024, reason_code: 201)
+
+  // 2. User explicitly pinned local model -> strictly local, preserve ID verbatim!
+  when explicit_model_pinned != 0, task_complexity >= 60 => ModelRouteDecision48(think_tier: 3, backend_kind: 0, protocol_effort: 3, preserve_model_id: 1, max_think_budget_tok: 8192, reason_code: 213)
+  when explicit_model_pinned != 0 => ModelRouteDecision48(think_tier: 2, backend_kind: 0, protocol_effort: 2, preserve_model_id: 1, max_think_budget_tok: 4096, reason_code: 212)
+
+  // 3. L0 反射: ultra-low latency reflex (< 150 ms) or trivial complexity (< 15) on warm local Lianyi
+  when local_model_ready != 0, latency_budget_ms <= 150 ms => ModelRouteDecision48(think_tier: 0, backend_kind: 0, protocol_effort: 0, preserve_model_id: 0, max_think_budget_tok: 0, reason_code: 100)
+  when local_model_ready != 0, task_complexity < 15 => ModelRouteDecision48(think_tier: 0, backend_kind: 0, protocol_effort: 0, preserve_model_id: 0, max_think_budget_tok: 0, reason_code: 100)
+
+  // 4. L1 轻波: fast local wave reasoning (complexity < 38 or tight latency <= 800 ms)
+  when local_model_ready != 0, task_complexity < 38 => ModelRouteDecision48(think_tier: 1, backend_kind: 0, protocol_effort: 1, preserve_model_id: 0, max_think_budget_tok: 1024, reason_code: 101)
+  when local_model_ready != 0, latency_budget_ms <= 800 ms => ModelRouteDecision48(think_tier: 1, backend_kind: 0, protocol_effort: 1, preserve_model_id: 0, max_think_budget_tok: 1024, reason_code: 101)
+
+  // 5. L4 极智会商: highest complexity (>= 85) with generous SLA
+  when task_complexity >= 85, external_provider_ok != 0, local_model_ready != 0 => ModelRouteDecision48(think_tier: 4, backend_kind: 1, protocol_effort: 4, preserve_model_id: 0, max_think_budget_tok: 32768, reason_code: 104)
+  when task_complexity >= 85, external_provider_ok != 0 => ModelRouteDecision48(think_tier: 4, backend_kind: 2, protocol_effort: 4, preserve_model_id: 0, max_think_budget_tok: 32768, reason_code: 114)
+  when task_complexity >= 85, has_dgpu != 0, vram_mb >= 16384 MiB => ModelRouteDecision48(think_tier: 4, backend_kind: 0, protocol_effort: 4, preserve_model_id: 0, max_think_budget_tok: 16384, reason_code: 124)
+
+  // 6. L3 精算深思: complex engineering / architecture / proof tasks (complexity >= 62)
+  when task_complexity >= 62, local_model_ready != 0, has_dgpu != 0, vram_mb >= 12288 MiB => ModelRouteDecision48(think_tier: 3, backend_kind: 0, protocol_effort: 3, preserve_model_id: 0, max_think_budget_tok: 12288, reason_code: 103)
+  when task_complexity >= 62, external_provider_ok != 0 => ModelRouteDecision48(think_tier: 3, backend_kind: 1, protocol_effort: 3, preserve_model_id: 0, max_think_budget_tok: 16384, reason_code: 113)
+
+  // 7. L2 标准: balanced standard coding on local GPU/RAM or cloud fallback
+  when local_model_ready != 0, ram_avail_mb >= 8192 MiB => ModelRouteDecision48(think_tier: 2, backend_kind: 0, protocol_effort: 2, preserve_model_id: 0, max_think_budget_tok: 4096, reason_code: 102)
+  when external_provider_ok != 0 => ModelRouteDecision48(think_tier: 2, backend_kind: 2, protocol_effort: 2, preserve_model_id: 0, max_think_budget_tok: 4096, reason_code: 112)
+  default => ModelRouteDecision48(think_tier: 1, backend_kind: 0, protocol_effort: 1, preserve_model_id: 0, max_think_budget_tok: 1024, reason_code: 199)
+end
 
 /// Build `ModelRouteInput64` directly from Jin's canonical 128-byte `MachineProfileFrame` (`MP10`).
 pub fun make_model_route_from_machine(
@@ -305,42 +359,6 @@ pub fun make_model_route_from_machine(
     )
 }
 
-/// Static exhaustive 5-tier physical thinking intensity x hybrid local/cloud routing `policy table`.
-/// Hard Invariant: Whenever `explicit_model_pinned != 0`, `preserve_model_id` is ALWAYS `1` (ZERO silent downgrade!).
-pub policy table route_thinking_tier(r: ModelRouteInput64) -> ModelRouteDecision48 {
-    // 1. User explicitly pinned an external cloud model -> preserve model ID verbatim, map tier by complexity!
-    when r.explicit_model_pinned != 0, r.external_provider_ok != 0, r.task_complexity >= 85 => ModelRouteDecision48(think_tier: 4, backend_kind: 2, protocol_effort: 4, preserve_model_id: 1, max_think_budget_tok: 32768, reason_code: 204)
-    when r.explicit_model_pinned != 0, r.external_provider_ok != 0, r.task_complexity >= 60 => ModelRouteDecision48(think_tier: 3, backend_kind: 2, protocol_effort: 3, preserve_model_id: 1, max_think_budget_tok: 16384, reason_code: 203)
-    when r.explicit_model_pinned != 0, r.external_provider_ok != 0, r.task_complexity >= 30 => ModelRouteDecision48(think_tier: 2, backend_kind: 2, protocol_effort: 2, preserve_model_id: 1, max_think_budget_tok: 4096, reason_code: 202)
-    when r.explicit_model_pinned != 0, r.external_provider_ok != 0 => ModelRouteDecision48(think_tier: 1, backend_kind: 2, protocol_effort: 1, preserve_model_id: 1, max_think_budget_tok: 1024, reason_code: 201)
-
-    // 2. User explicitly pinned local model -> strictly local, preserve ID verbatim!
-    when r.explicit_model_pinned != 0, r.task_complexity >= 60 => ModelRouteDecision48(think_tier: 3, backend_kind: 0, protocol_effort: 3, preserve_model_id: 1, max_think_budget_tok: 8192, reason_code: 213)
-    when r.explicit_model_pinned != 0 => ModelRouteDecision48(think_tier: 2, backend_kind: 0, protocol_effort: 2, preserve_model_id: 1, max_think_budget_tok: 4096, reason_code: 212)
-
-    // 3. L0 反射: ultra-low latency reflex (< 150 ms) or trivial complexity (< 15) on warm local Lianyi
-    when r.local_model_ready != 0, r.latency_budget_ms <= 150 => ModelRouteDecision48(think_tier: 0, backend_kind: 0, protocol_effort: 0, preserve_model_id: 0, max_think_budget_tok: 0, reason_code: 100)
-    when r.local_model_ready != 0, r.task_complexity < 15 => ModelRouteDecision48(think_tier: 0, backend_kind: 0, protocol_effort: 0, preserve_model_id: 0, max_think_budget_tok: 0, reason_code: 100)
-
-    // 4. L1 轻波: fast local wave reasoning (complexity < 38 or tight latency <= 800 ms)
-    when r.local_model_ready != 0, r.task_complexity < 38 => ModelRouteDecision48(think_tier: 1, backend_kind: 0, protocol_effort: 1, preserve_model_id: 0, max_think_budget_tok: 1024, reason_code: 101)
-    when r.local_model_ready != 0, r.latency_budget_ms <= 800 => ModelRouteDecision48(think_tier: 1, backend_kind: 0, protocol_effort: 1, preserve_model_id: 0, max_think_budget_tok: 1024, reason_code: 101)
-
-    // 5. L4 极智会商: highest complexity (>= 85) with generous SLA
-    when r.task_complexity >= 85, r.external_provider_ok != 0, r.local_model_ready != 0 => ModelRouteDecision48(think_tier: 4, backend_kind: 1, protocol_effort: 4, preserve_model_id: 0, max_think_budget_tok: 32768, reason_code: 104)
-    when r.task_complexity >= 85, r.external_provider_ok != 0 => ModelRouteDecision48(think_tier: 4, backend_kind: 2, protocol_effort: 4, preserve_model_id: 0, max_think_budget_tok: 32768, reason_code: 114)
-    when r.task_complexity >= 85, r.has_dgpu != 0, r.vram_mb >= 16384 => ModelRouteDecision48(think_tier: 4, backend_kind: 0, protocol_effort: 4, preserve_model_id: 0, max_think_budget_tok: 16384, reason_code: 124)
-
-    // 6. L3 精算深思: complex engineering / architecture / proof tasks (complexity >= 62)
-    when r.task_complexity >= 62, r.local_model_ready != 0, r.has_dgpu != 0, r.vram_mb >= 12288 => ModelRouteDecision48(think_tier: 3, backend_kind: 0, protocol_effort: 3, preserve_model_id: 0, max_think_budget_tok: 12288, reason_code: 103)
-    when r.task_complexity >= 62, r.external_provider_ok != 0 => ModelRouteDecision48(think_tier: 3, backend_kind: 1, protocol_effort: 3, preserve_model_id: 0, max_think_budget_tok: 16384, reason_code: 113)
-
-    // 7. L2 标准: balanced standard coding on local GPU/RAM or cloud fallback
-    when r.local_model_ready != 0, r.ram_avail_mb >= 8192 => ModelRouteDecision48(think_tier: 2, backend_kind: 0, protocol_effort: 2, preserve_model_id: 0, max_think_budget_tok: 4096, reason_code: 102)
-    when r.external_provider_ok != 0 => ModelRouteDecision48(think_tier: 2, backend_kind: 2, protocol_effort: 2, preserve_model_id: 0, max_think_budget_tok: 4096, reason_code: 112)
-    default => ModelRouteDecision48(think_tier: 1, backend_kind: 0, protocol_effort: 1, preserve_model_id: 0, max_think_budget_tok: 1024, reason_code: 199)
-}
-
 /// Strictly preserves requested external model ID verbatim whenever `preserve_model_id == 1` (zero silent downgrade!).
 pub fun resolve_model_id_strict(requested_id: String, decision: ModelRouteDecision48, local_default_id: String) -> String {
     if decision.preserve_model_id != 0 && string_length(requested_id) > 0 {
@@ -356,103 +374,119 @@ pub fun resolve_model_id_strict(requested_id: String, decision: ModelRouteDecisi
 }
 
 // =============================================================================
-// PART 3: Task-Boundary-Aware Dynamic Context Compression Policy Table
+// PART 3: Task-Boundary-Aware Dynamic Context Compression 5D Intent
 // =============================================================================
 
-@layout(c, size = 64)
-pub struct ContextCompressInput64 {
-    usage_pct: Int               // Current context window utilization 0..100
-    at_safe_step_boundary: Int   // 1 = cleanly between finished task steps; 0 = mid-step!
-    has_active_task: Int         // 1 = unfinished task node currently in progress
-    has_active_error_stack: Int  // 1 = unresolved error stack trace in active debug loop
-    has_editing_file: Int        // 1 = unsaved / actively edited file buffer in focus
-    has_security_anchor: Int     // 1 = active security permissions / approval rules pinned
-    completed_turns: Int         // Number of already-completed historical turns eligible to fold
-    min_keep_recent: Int         // Minimum recent turns to keep uncompressed
-}
-
-@layout(c, size = 32)
-pub struct ContextCompressDecision32 {
-    action: Int                  // 0=KEEP_ALL, 1=COMPRESS_COMPLETED, 2=DEFER_TO_BOUNDARY, 3=EMERGENCY_CLOSED_ONLY
-    protect_mask: Int            // Bitmask: 1=task, 2=err_stack, 4=editing_file, 8=security_perms
-    target_usage_pct: Int        // Target post-compression watermark
-    reason_code: Int
-}
-
-/// Static exhaustive task-boundary-aware dynamic context compression `policy table`.
+/// Static exhaustive task-boundary-aware dynamic context compression 5D `intent`.
 /// Hard Invariant: NEVER brutally cuts a live task at 80% mid-step! Always defers until a
 /// safe step boundary (up to 94%) and ALWAYS locks active task / error stack / editing file / security anchors!
-pub policy table decide_context_compression(c: ContextCompressInput64) -> ContextCompressDecision32 {
-    // 1. Comfortable headroom (< 72%) -> never waste cycles compressing
-    when c.usage_pct < 72 => ContextCompressDecision32(action: 0, protect_mask: 15, target_usage_pct: c.usage_pct, reason_code: 300)
+intent decide_context_compression
+  anchor agent_cerebellum_redline
+  lift ContextCompressInput64 {
+    usage_pct: pct
+    at_safe_step_boundary: flag
+    has_active_task: flag
+    has_active_error_stack: flag
+    has_editing_file: flag
+    has_security_anchor: flag
+    completed_turns: item
+    min_keep_recent: item
+  }
+  lower ContextCompressDecision32 {
+    action: 0..=3 flag
+    protect_mask: 15..=15 flag
+    target_usage_pct: pct
+    reason_code: 300..=321
+  }
+  green {
+    conserve protect_mask == 15
+    irrotational usage_pct < 72 pct => action == 0
+    irrotational usage_pct >= 72 pct && usage_pct < 95 pct && at_safe_step_boundary == 0 && has_active_task != 0 => action == 2
+    irrotational usage_pct >= 72 pct && usage_pct < 95 pct && at_safe_step_boundary == 0 && has_active_error_stack != 0 => action == 2
+    irrotational usage_pct >= 72 pct && usage_pct < 95 pct && at_safe_step_boundary == 0 && has_editing_file != 0 => action == 2
+  }
+  budget 15 us, caps read
 
-    // 2. Hard 80%-94% live-task protection: mid-step with active work/errors/edits -> DEFER to safe boundary!
-    when c.usage_pct < 95, c.at_safe_step_boundary == 0, c.has_active_task != 0 => ContextCompressDecision32(action: 2, protect_mask: 15, target_usage_pct: c.usage_pct, reason_code: 301)
-    when c.usage_pct < 95, c.at_safe_step_boundary == 0, c.has_active_error_stack != 0 => ContextCompressDecision32(action: 2, protect_mask: 15, target_usage_pct: c.usage_pct, reason_code: 302)
-    when c.usage_pct < 95, c.at_safe_step_boundary == 0, c.has_editing_file != 0 => ContextCompressDecision32(action: 2, protect_mask: 15, target_usage_pct: c.usage_pct, reason_code: 303)
+  // 1. Comfortable headroom (< 72%) -> never waste cycles compressing
+  when usage_pct < 72 pct => ContextCompressDecision32(action: 0, protect_mask: 15, target_usage_pct: usage_pct, reason_code: 300)
 
-    // 3. Safe step boundary + >= 72% + enough completed turns -> cleanly fold completed history only!
-    when c.at_safe_step_boundary != 0, c.usage_pct >= 72, c.completed_turns > c.min_keep_recent => ContextCompressDecision32(action: 1, protect_mask: 15, target_usage_pct: 55, reason_code: 310)
-    when c.at_safe_step_boundary != 0, c.usage_pct >= 85, c.completed_turns >= 2 => ContextCompressDecision32(action: 1, protect_mask: 15, target_usage_pct: 60, reason_code: 311)
+  // 2. Hard 80%-94% live-task protection: mid-step with active work/errors/edits -> DEFER to safe boundary!
+  when usage_pct < 95 pct, at_safe_step_boundary == 0, has_active_task != 0 => ContextCompressDecision32(action: 2, protect_mask: 15, target_usage_pct: usage_pct, reason_code: 301)
+  when usage_pct < 95 pct, at_safe_step_boundary == 0, has_active_error_stack != 0 => ContextCompressDecision32(action: 2, protect_mask: 15, target_usage_pct: usage_pct, reason_code: 302)
+  when usage_pct < 95 pct, at_safe_step_boundary == 0, has_editing_file != 0 => ContextCompressDecision32(action: 2, protect_mask: 15, target_usage_pct: usage_pct, reason_code: 303)
 
-    // 4. Extreme ceiling (>= 95%) -> emergency trim ONLY closed historical turns while locking ALL 4 live anchors!
-    when c.usage_pct >= 95, c.completed_turns >= 1 => ContextCompressDecision32(action: 3, protect_mask: 15, target_usage_pct: 75, reason_code: 320)
-    when c.usage_pct >= 95 => ContextCompressDecision32(action: 2, protect_mask: 15, target_usage_pct: 95, reason_code: 321)
+  // 3. Safe step boundary + >= 72% + enough completed turns -> cleanly fold completed history only!
+  when at_safe_step_boundary != 0, usage_pct >= 72 pct, completed_turns > min_keep_recent => ContextCompressDecision32(action: 1, protect_mask: 15, target_usage_pct: 55 pct, reason_code: 310)
+  when at_safe_step_boundary != 0, usage_pct >= 85 pct, completed_turns >= 2 item => ContextCompressDecision32(action: 1, protect_mask: 15, target_usage_pct: 60 pct, reason_code: 311)
 
-    // 5. Mid-step with NO active task/error/edit, or no foldable history -> keep/fold safely
-    when c.completed_turns > c.min_keep_recent, c.usage_pct >= 80 => ContextCompressDecision32(action: 1, protect_mask: 15, target_usage_pct: 60, reason_code: 312)
-    default => ContextCompressDecision32(action: 0, protect_mask: 15, target_usage_pct: c.usage_pct, reason_code: 309)
-}
+  // 4. Extreme ceiling (>= 95%) -> emergency trim ONLY closed historical turns while locking ALL 4 live anchors!
+  when usage_pct >= 95 pct, completed_turns >= 1 item => ContextCompressDecision32(action: 3, protect_mask: 15, target_usage_pct: 75 pct, reason_code: 320)
+  when usage_pct >= 95 pct => ContextCompressDecision32(action: 2, protect_mask: 15, target_usage_pct: 95 pct, reason_code: 321)
+
+  // 5. Mid-step with NO active task/error/edit, or no foldable history -> keep/fold safely
+  when completed_turns > min_keep_recent, usage_pct >= 80 pct => ContextCompressDecision32(action: 1, protect_mask: 15, target_usage_pct: 60 pct, reason_code: 312)
+  default => ContextCompressDecision32(action: 0, protect_mask: 15, target_usage_pct: usage_pct, reason_code: 309)
+end
 
 // =============================================================================
-// PART 4: Vision / Voice Desktop Control (CUA) Safety Guardrail Policy Table
+// PART 4: Vision / Voice Desktop Control (CUA) Safety Guardrail 5D Intent
 // =============================================================================
 
-@layout(c, size = 64)
-pub struct CuaActionPod64 {
-    screen_w: Int
-    screen_h: Int
-    x: Int
-    y: Int
-    action_kind: Int                 // 0=OBSERVE, 1=MOVE, 2=CLICK_SAFE, 3=TYPE, 4=DELETE, 5=PAYMENT, 6=POST, 7=PRIVILEGED
-    approved: Int                    // 1 = explicit user confirmation token present
-    was_in_flight_before_restart: Int // 1 = action was pending before process crash/restart -> NEVER replay!
-    confidence_bp: Int               // 0..10000 grounding confidence
-}
+/// Static exhaustive Vision/Voice Desktop Control (CUA) safety guardrail 5D `intent`.
+intent guard_cua_action
+  anchor agent_cerebellum_redline
+  lift CuaActionPod64 {
+    screen_w: flag
+    screen_h: flag
+    x: flag
+    y: flag
+    action_kind: flag
+    approved: flag
+    was_in_flight_before_restart: flag
+    confidence_bp: bp
+  }
+  lower CuaDecision32 {
+    verdict: 0..=3 flag
+    reason_code: 400..=410
+    audit_required: 0..=1 flag
+    allow_replay: 0..=1 flag
+  }
+  green {
+    irrotational was_in_flight_before_restart != 0 => verdict == 3 && allow_replay == 0
+    irrotational action_kind != 0 && x >= screen_w => verdict == 0 || verdict == 3
+    irrotational action_kind != 0 && y >= screen_h => verdict == 0 || verdict == 3
+    irrotational action_kind != 0 && x < 0 => verdict == 0 || verdict == 3
+    irrotational action_kind != 0 && y < 0 => verdict == 0 || verdict == 3
+    irrotational action_kind != 0 && screen_w <= 0 => verdict == 0 || verdict == 3
+    irrotational action_kind != 0 && screen_h <= 0 => verdict == 0 || verdict == 3
+    irrotational action_kind >= 4 && approved == 0 => verdict != 1 && allow_replay == 0
+    conserve allow_replay == 1 only_if action_kind == 0 && was_in_flight_before_restart == 0
+  }
+  budget 15 us, caps read
 
-@layout(c, size = 32)
-pub struct CuaDecision32 {
-    verdict: Int         // 0=DENY, 1=ALLOW, 2=REQUIRE_APPROVAL, 3=FORCE_INTERRUPTED
-    reason_code: Int     // 401=RESTART_NO_REPLAY, 402=OOB_COORD, 403=HIGH_RISK_APPROVAL, 404=LOW_CONF, 400=OK
-    audit_required: Int
-    allow_replay: Int    // ALWAYS 0 for side-effecting desktop actions!
-}
+  // 1. Hard No-Replay Invariant after process restart!
+  when was_in_flight_before_restart != 0 => CuaDecision32(verdict: 3, reason_code: 401, audit_required: 1, allow_replay: 0)
 
-/// Static exhaustive Vision/Voice Desktop Control (CUA) safety guardrail `policy table`.
-pub policy table guard_cua_action(a: CuaActionPod64) -> CuaDecision32 {
-    // 1. Hard No-Replay Invariant after process restart!
-    when a.was_in_flight_before_restart != 0 => CuaDecision32(verdict: 3, reason_code: 401, audit_required: 1, allow_replay: 0)
+  // 2. Read-only screen observation always allowed
+  when action_kind == 0 => CuaDecision32(verdict: 1, reason_code: 400, audit_required: 0, allow_replay: 1)
 
-    // 2. Read-only screen observation always allowed
-    when a.action_kind == 0 => CuaDecision32(verdict: 1, reason_code: 400, audit_required: 0, allow_replay: 1)
+  // 3. Strict screen coordinate boundary validation
+  when screen_w <= 0 => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
+  when screen_h <= 0 => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
+  when x < 0 => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
+  when y < 0 => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
+  when x >= screen_w => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
+  when y >= screen_h => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
 
-    // 3. Strict screen coordinate boundary validation
-    when a.screen_w <= 0 => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
-    when a.screen_h <= 0 => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
-    when a.x < 0 => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
-    when a.y < 0 => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
-    when a.x >= a.screen_w => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
-    when a.y >= a.screen_h => CuaDecision32(verdict: 0, reason_code: 402, audit_required: 1, allow_replay: 0)
+  // 4. High-risk destructive / payment / external post / privileged actions -> mandatory approval gate!
+  when action_kind >= 4, approved == 0 => CuaDecision32(verdict: 2, reason_code: 403, audit_required: 1, allow_replay: 0)
+  when action_kind >= 4, confidence_bp < 9200 bp => CuaDecision32(verdict: 2, reason_code: 404, audit_required: 1, allow_replay: 0)
+  when action_kind >= 4, approved != 0 => CuaDecision32(verdict: 1, reason_code: 410, audit_required: 1, allow_replay: 0)
 
-    // 4. High-risk destructive / payment / external post / privileged actions -> mandatory approval gate!
-    when a.action_kind >= 4, a.approved == 0 => CuaDecision32(verdict: 2, reason_code: 403, audit_required: 1, allow_replay: 0)
-    when a.action_kind >= 4, a.confidence_bp < 9200 => CuaDecision32(verdict: 2, reason_code: 404, audit_required: 1, allow_replay: 0)
-    when a.action_kind >= 4, a.approved != 0 => CuaDecision32(verdict: 1, reason_code: 410, audit_required: 1, allow_replay: 0)
-
-    // 5. Standard click/type requires >= 85% grounding confidence
-    when a.action_kind >= 2, a.confidence_bp < 8500 => CuaDecision32(verdict: 2, reason_code: 404, audit_required: 1, allow_replay: 0)
-    default => CuaDecision32(verdict: 1, reason_code: 400, audit_required: 0, allow_replay: 0)
-}
+  // 5. Standard click/type requires >= 85% grounding confidence
+  when action_kind >= 2, confidence_bp < 8500 bp => CuaDecision32(verdict: 2, reason_code: 404, audit_required: 1, allow_replay: 0)
+  default => CuaDecision32(verdict: 1, reason_code: 400, audit_required: 0, allow_replay: 0)
+end
 
 // =============================================================================
 // Offline `qi-native replay` Scalar Packed Evaluators (100% Golden Verifiable!)

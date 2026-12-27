@@ -4074,7 +4074,7 @@ func fix_source_in_memory(src_in: Bytes, out_meta32: Buffer, out_fixes_buf: Buff
         last_err = augment_diag_structured_json(res_s)
         var progressed: Bool = false
         var try_idx: Int = 0
-        while try_idx < 5 do
+        while try_idx < 6 do
             var bit_t: Int = bit_shl(1, try_idx)
             if bit_and(struct_mask, bit_t) == 0 then
                 store_int(cnt_box, 0, 0)
@@ -4099,6 +4099,10 @@ func fix_source_in_memory(src_in: Bytes, out_meta32: Buffer, out_fixes_buf: Buff
                 if try_idx == 4 then
                     cand_s = qfix.fix_missing_zh_end(cur_src, res_s, cnt_box)
                     rname = "missing_zh_end"
+                end
+                if try_idx == 5 then
+                    cand_s = qfix.fix_v4_constructs(cur_src, res_s, cnt_box)
+                    rname = "v4_constructs"
                 end
                 var rc_cnt: Int = load_int(cnt_box, 0)
                 if rc_cnt > 0 and not str_eq(cand_s, cur_src) then

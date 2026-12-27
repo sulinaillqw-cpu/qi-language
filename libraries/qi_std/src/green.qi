@@ -42,7 +42,7 @@ pub fun apw1_ring_has(slots: List<Int>, fp: Int) -> Bool {
 
 pub fun apw1_ring_push(slots: List<Int>, cap: Int, writes: Int, fp: Int) -> List<Int> {
     let eff_cap = if cap <= 0 { 16 } else if cap > 256 { 256 } else { cap }
-    if apw1_ring_has(slots, fp) {
+    if slots | any(x => x == fp) {
         return slots
     }
     if list_length(slots) < eff_cap {

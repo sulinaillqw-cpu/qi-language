@@ -1552,7 +1552,7 @@ New-Item -ItemType Directory -Force -Path $TmpG30 | Out-Null
 try {
     # 30.1 spec --ai --json unified version + media + v4 format check
     $sp30 = (& $QiNative spec --ai --json 2>&1 | Out-String) | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or $sp30.version -ne "4.0.0-native" -or ($sp30.cartridge_formats -notcontains "v4-binary-cap64")) {
+    if ($LASTEXITCODE -ne 0 -or $sp30.version -ne "4.1.0-native" -or ($sp30.cartridge_formats -notcontains "v4-binary-cap64")) {
         throw "Gate 30 spec --ai --json version/v4 mismatch: ver=$($sp30.version)"
     }
 
@@ -1667,7 +1667,7 @@ try {
     $piStrF = $piOutSt.fields | Where-Object { $_.name -eq "强度万分比" }
     $piRcSt = $piMan31.structs | Where-Object { $_.name -eq "参考音兼容裁决48" }
     $piRcF = $piRcSt.fields | Where-Object { $_.name -eq "原因码" }
-    if ($piMan31.compiler_version -ne "4.0.0-native" -or $piOutSt.bytes -ne 48 -or $piOutSt.align -ne 8 -or $piEmoF.min -ne 0 -or $piEmoF.max -ne 7 -or $piStrF.min -ne 0 -or $piStrF.max -ne 10000 -or $piRcF.min -ne 9300 -or $piRcF.max -ne 9399) {
+    if ($piMan31.compiler_version -ne "4.1.0-native" -or $piOutSt.bytes -ne 48 -or $piOutSt.align -ne 8 -or $piEmoF.min -ne 0 -or $piEmoF.max -ne 7 -or $piStrF.min -ne 0 -or $piStrF.max -ne 10000 -or $piRcF.min -ne 9300 -or $piRcF.max -ne 9399) {
         throw "Gate 31 A1 prosody_intent @范围 manifest check failed: $($piOutSt | ConvertTo-Json -Compress)"
     }
     $piRep31 = (& $QiNative policy-report $piQi31 --json --strict | ConvertFrom-Json)
@@ -1814,9 +1814,9 @@ pub fun main() -> Int {
     $rMan  = ($mcpResp | Where-Object { $_.id -eq 9 }).result.content[0].text | ConvertFrom-Json
     $rCok  = ($mcpResp | Where-Object { $_.id -eq 10 }).result.content[0].text | ConvertFrom-Json
     $rCbad = ($mcpResp | Where-Object { $_.id -eq 11 }).result.content[0].text | ConvertFrom-Json
-    if ($rInit.result.serverInfo.version -ne "4.0.0-native") { throw "Gate 31 MCP init version mismatch" }
+    if ($rInit.result.serverInfo.version -ne "4.1.0-native") { throw "Gate 31 MCP init version mismatch" }
     if ($rList.result.tools.Count -ne 10) { throw "Gate 31 MCP expected 10 tools, got $($rList.result.tools.Count)" }
-    if ($rSpec.version -ne "4.0.0-native" -or $rSpec.mcp_tools.Count -ne 10) { throw "Gate 31 MCP qi_spec mismatch" }
+    if ($rSpec.version -ne "4.1.0-native" -or $rSpec.mcp_tools.Count -ne 10) { throw "Gate 31 MCP qi_spec mismatch" }
     if (-not $rFix.ok -or $rFix.fixes_count -lt 3) { throw "Gate 31 MCP qi_fix failed: $($rFix | ConvertTo-Json -Compress)" }
     if ($rRep.tables_count -ne 1 -or $rRep.invariant_violations_count -ne 0 -or $rRep.tables[0].invariant_checked -lt 2) { throw "Gate 31 MCP qi_policy_report failed" }
     if ($rFmt -notmatch "pub fun main") { throw "Gate 31 MCP qi_fmt_to_qi failed: $rFmt" }
@@ -2103,16 +2103,16 @@ try {
     Remove-Item -Recurse -Force $TmpG35 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [36/36] Qi v4.0 Phase 4.4 Finale Gate (4.0.0-native + Five-Family Stdlib + Promoted Production Libraries + qi-native new --v4 + qi.toml Dir Runner) ==="
+Write-Host "=== [36/38] Qi v4.0 Phase 4.4 Finale Gate (Five-Family Stdlib + Promoted Production Libraries + qi-native new --v4 + qi.toml Dir Runner) ==="
 $TmpG36 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g36-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpG36 | Out-Null
 try {
-    # 36.1 Version graduation & v4.0 spec card verification
+    # 36.1 Version graduation & v4.1 spec card verification
     $v36 = (& $QiNative --version 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $v36 -notmatch "^qi 4\.0\.0-native ") { throw "Gate 36 version banner mismatch: $v36" }
+    if ($LASTEXITCODE -ne 0 -or $v36 -notmatch "^qi 4\.1\.0-native ") { throw "Gate 36 version banner mismatch: $v36" }
     $sp36 = (& $QiNative spec --ai --json 2>&1 | Out-String) | ConvertFrom-Json
-    if ($sp36.version -ne "4.0.0-native" -or $sp36.v4_paradigm -ne "lift_5d_bulk_green_lower" -or $sp36.five_families.Count -ne 5 -or -not ($sp36.core_pillars -contains "five_family_stdlib") -or -not ($sp36.core_pillars -contains "qi_toml_v4_project")) {
-        throw "Gate 36 spec --ai --json v4.0 fields mismatch"
+    if ($sp36.version -ne "4.1.0-native" -or $sp36.v4_paradigm -ne "lift_5d_bulk_green_lower" -or $sp36.five_families.Count -ne 5 -or -not ($sp36.core_pillars -contains "five_family_stdlib") -or -not ($sp36.core_pillars -contains "qi_toml_v4_project")) {
+        throw "Gate 36 spec --ai --json v4 fields mismatch"
     }
 
     # 36.2 Promoted production libraries (rel_query_guard & gen_stop_guard) carry active 5D Bulk Anchors + Green Curl = 0 + bit-exact DLUT1
@@ -2150,9 +2150,126 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not $pk36.ok -or $pk36.cap_mask -ne 1 -or $pk36.timeout_ms -ne 1) {
         throw "Gate 36 scaffolded v4 project .qicart v4 pack failed"
     }
-    Write-Host "  [V40_PHASE44_FINALE_GATE_OK] version=4.0.0-native five_families=5 qlib=19 qi_std=37/37 promoted_prod=rel_query+gen_stop new_v4_dir_runner=PASS"
+    Write-Host "  [V40_PHASE44_FINALE_GATE_OK] version=4.1.0-native five_families=5 qlib=19 qi_std=37/37 promoted_prod=rel_query+gen_stop new_v4_dir_runner=PASS"
 } finally {
     Remove-Item -Recurse -Force $TmpG36 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 36/36 ZERO-RUST ZERO-PYTHON QI V4.0.0-NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [37/38] Qi v4.1 Phase 4.1-A Deep Compiler Gate (4D Full-Stmt Pipe Lifting + take_while/sum/min/max + Cursor Reset/Steps + 5D COL-op-COL & Linear Sum Prover) ==="
+$TmpG37 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g37-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG37 | Out-Null
+try {
+    $ex37 = Join-Path $Root "examples\v41_flow_green_deep_test.qi"
+    $run37 = (& $QiNative run --no-cache $ex37 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $run37 -notmatch "V41_PHASE41A_DEEP_OK") { throw "Gate 37 v41_flow_green_deep_test.qi run failed rc=$LASTEXITCODE out=$run37" }
+    $pr37 = (& $QiNative policy-report $ex37 --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $pr37.green_curl.irrotational -or $pr37.green_curl.curl_vortices -ne 0 -or $pr37.green_curl.laws_checked -ne 7) {
+        throw "Gate 37 v41_flow_green_deep_test.qi policy-report failed"
+    }
+    $neg37 = @(
+        @{ name = "col_op_col";  exp = "QI4903"; src = "意图 坏功耗`n  升维 帧 { 实测: 毫瓦`n 上限: 毫瓦 }`n  降维 决 { 动作: 0..=2 }`n  格林 { 无旋 实测 > 上限 => 动作 != 1 }`n  预算 10微秒，权限 只读`n  其余 => 决(动作: 1)`n结束" },
+        @{ name = "linear_sum";  exp = "QI4903"; src = "意图 坏和`n  升维 帧 { 模式: 0..=1 }`n  降维 决 { 甲: 0..=100`n 乙: 0..=100`n 丙: 0..=100 }`n  格林 { 守恒 甲 + 乙 + 丙 == 100 }`n  预算 10微秒，权限 纯计算`n  若 模式 == 1 => 决(甲: 40, 乙: 40, 丙: 30)`n  其余 => 决(甲: 30, 乙: 30, 丙: 40)`n结束" },
+        @{ name = "sym_sum";     exp = "QI4903"; src = "意图 坏符号和`n  升维 帧 { 请求: 0..=50 }`n  降维 决 { 甲: 0..=100`n 乙: 0..=100 }`n  格林 { 守恒 甲 + 乙 == 100 }`n  预算 10微秒，权限 纯计算`n  若 请求 <= 50 => 决(甲: 请求, 乙: 101 - 请求)`n  其余 => 决(甲: 50, 乙: 50)`n结束" },
+        @{ name = "unit_cross";  exp = "QI4901"; src = "意图 坏量纲`n  升维 帧 { 温度: 摄氏度`n 功耗: 毫瓦 }`n  降维 决 { 动作: 0..=1 }`n  预算 10微秒，权限 纯计算`n  若 温度 > 功耗 => 决(动作: 0)`n  其余 => 决(动作: 1)`n结束" },
+        @{ name = "min_no_fb";   exp = "QI4904"; src = "公开 函数 主函数() -> 整数 {`n  令 xs = [1, 2, 3]`n  返回 xs | 最小()`n}" }
+    )
+    foreach ($nc37 in $neg37) {
+        $nf37 = Join-Path $TmpG37 ("neg37_" + $nc37.name + ".qi")
+        [System.IO.File]::WriteAllText($nf37, $nc37.src, [System.Text.UTF8Encoding]::new($false))
+        $nr37 = (& $QiNative check --json --no-cache $nf37 2>&1 | Out-String) | ConvertFrom-Json
+        if ($nr37.ok -or $nr37.code -ne $nc37.exp) {
+            throw "Gate 37 negative $($nc37.name) expected $($nc37.exp), got ok=$($nr37.ok) code=$($nr37.code)"
+        }
+    }
+    Write-Host "  [V41_PHASE41A_GATE_OK] pipes_if_while_assert+new_stages+cursor_reset=PASS col_op_col+linear_sum=7laws neg_probes=5/5"
+} finally {
+    Remove-Item -Recurse -Force $TmpG37 -ErrorAction SilentlyContinue
+}
+
+Write-Host "=== [38/38] Qi v4.1 Phase 4.1-B/C Gate (3 Promoted Prod Libs + Jin 2.0 phys_guard Fusion + green_5d/phys_guard Baremetal x64==arm64 AOT + v4 fix/MCP + Legacy SDK Archive) ==="
+$TmpG38 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g38-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG38 | Out-Null
+try {
+    # 38.1 Promoted phys_guard (13 laws, 939B DLUT1), agent_core (4 intents / 1 anchor / 24 laws), guardrails (6 laws, 747B DLUT1, AC_FLAG_ASCII_CI=2)
+    $pgSrc = Join-Path $Root "libraries\qi_ext\phys_guard\src\lib.qi"
+    $acSrc = Join-Path $Root "libraries\qi_ext\agent_core\src\lib.qi"
+    $grSrc = Join-Path $Root "libraries\qi_ext\guardrails\src\lib.qi"
+    $prPg38 = (& $QiNative policy-report $pgSrc --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    $prAc38 = (& $QiNative policy-report $acSrc --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    $prGr38 = (& $QiNative policy-report $grSrc --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if (-not $prPg38.green_curl.irrotational -or $prPg38.green_curl.laws_checked -ne 13 -or $prPg38.green_curl.bulk_anchors_count -ne 1) { throw "Gate 38 phys_guard green_curl failed" }
+    if (-not $prAc38.green_curl.irrotational -or $prAc38.green_curl.intents_count -ne 4 -or $prAc38.green_curl.laws_checked -ne 24 -or $prAc38.green_curl.bulk_anchors_count -ne 1) { throw "Gate 38 agent_core green_curl failed" }
+    if (-not $prGr38.green_curl.irrotational -or $prGr38.green_curl.laws_checked -ne 6 -or $prGr38.green_curl.bulk_anchors_count -ne 1) { throw "Gate 38 guardrails green_curl failed" }
+
+    # 38.2 Live Jin 2.0 `contract import` zero-copy POD fusion on promoted `phys_guard` (.qicart v4 auto-inherited cap_mask=1, timeout_ms=1)!
+    $jinRoot38 = & (Join-Path $Root "scripts\resolve-jin.ps1") -ProjectRoot $Root
+    $lyi38 = Join-Path $jinRoot38 "bin\lyi.exe"
+    $priv38 = Join-Path $TmpG38 "p38.priv"
+    $pub38  = Join-Path $TmpG38 "p38.pub"
+    $cart38 = Join-Path $TmpG38 "phys_guard_contract.qicart"
+    $man38  = Join-Path $TmpG38 "phys_guard_contract.manifest.json"
+    & $QiNative cartridge keygen --private $priv38 --public $pub38 --force | Out-Null
+    $pk38 = (& $QiNative cartridge pack --format v4 --id g38-phys --version 4.1.0 --version-seq 1 --revocation-epoch 1 --source $pgSrc --entry decide_phys_guard --sign-key $priv38 --out $cart38 --force --json 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $pk38.ok -or $pk38.cap_mask -ne 1 -or $pk38.timeout_ms -ne 1) { throw "Gate 38 phys_guard .qicart v4 pack failed" }
+    $man38Raw = (& $QiNative bindgen $pgSrc --lang manifest --policy-version 4.1.0 2>&1 | Out-String).Trim()
+    [System.IO.File]::WriteAllText($man38, $man38Raw, [System.Text.UTF8Encoding]::new($false))
+    $jinHost38 = Join-Path $TmpG38 "phys_host38.lyi"
+    $jinExe38  = Join-Path $TmpG38 "phys_host38.exe"
+    [System.IO.File]::WriteAllText($jinHost38, "module phys_host38 version 1`ncontract import `"phys_guard_contract.qicart`"`n@domain(ram)`n@forbid_domain(dgpu)`nfunc eval_pg(ib: Buffer, ob: Buffer, temp: Int, pw: Int, cap: Int, thr: Int, mod4k: Int, reg: Int, wr: Int, ppm: Int) -> Int`n    store_int(ib, 0, temp)`n    store_int(ib, 8, pw)`n    store_int(ib, 16, cap)`n    store_int(ib, 24, thr)`n    store_int(ib, 32, mod4k)`n    store_int(ib, 40, reg)`n    store_int(ib, 48, wr)`n    store_int(ib, 56, ppm)`n    var _r: Int = qi_fused_decide_phys_guard_pod(ib, 0, ob, 0)`n    return load_int(ob, 0) * 10000 + load_int(ob, 24)`nend`nfunc main() -> Int`n    var ib: Buffer = buffer_new(64)`n    var ob: Buffer = buffer_new(32)`n    if eval_pg(ib, ob, 66, 115000, 140000, 0, 0, 0, 0, 500) != 19210 then return 1 end`n    if eval_pg(ib, ob, 70, 150000, 140000, 0, 0, 0, 0, 0) != 29206 then return 2 end`n    if eval_pg(ib, ob, 95, 100000, 140000, 0, 0, 0, 0, 0) != 9204 then return 3 end`n    if eval_pg(ib, ob, 60, 90000, 140000, 0, 0, 1, 0, 0) != 9201 then return 4 end`n    write_stdout(`"PHYS_GUARD_JIN2_FUSION_OK\n`")`n    return 0`nend`n", [System.Text.UTF8Encoding]::new($false))
+    Push-Location $jinRoot38
+    try {
+        & $lyi38 build $jinHost38 --opt=2 -o $jinExe38 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Gate 38 Jin 2.0 phys_guard fusion build failed" }
+    } finally { Pop-Location }
+    $jinRun38 = (& $jinExe38 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $jinRun38 -notmatch "PHYS_GUARD_JIN2_FUSION_OK") { throw "Gate 38 phys_guard Jin 2.0 run failed: $jinRun38" }
+
+    # 38.3 Baremetal-x64 == Baremetal-arm64 zero-import Ring-0 AOT for green_5d (64B->48B, 32B->24B) & phys_guard (64B->32B)
+    $bmDir38 = Join-Path $TmpG38 "bm"
+    New-Item -ItemType Directory -Force -Path $bmDir38 | Out-Null
+    $g5Src38 = Join-Path $Root "libraries\qi_ext\green_5d\src\lib.qi"
+    foreach ($bmT in @(
+        @($g5Src38, "裁决格林闭环", "g5_loop"),
+        @($g5Src38, "裁决反相免疫槽", "g5_slot"),
+        @($pgSrc,   "decide_phys_guard", "pg_dec")
+    )) {
+        $bx = Join-Path $bmDir38 ($bmT[2] + "_x64.lyi")
+        $ba = Join-Path $bmDir38 ($bmT[2] + "_arm64.lyi")
+        & $QiNative build $bmT[0] --target baremetal-x64 --entry $bmT[1] -o $bx | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Gate 38 baremetal-x64 build failed: $($bmT[2])" }
+        & $QiNative build $bmT[0] --target baremetal-arm64 --entry $bmT[1] -o $ba | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Gate 38 baremetal-arm64 build failed: $($bmT[2])" }
+        if ((Get-FileHash $bx -Algorithm SHA256).Hash -ne (Get-FileHash $ba -Algorithm SHA256).Hash) {
+            throw "Gate 38 baremetal x64!=arm64 mismatch on $($bmT[2])"
+        }
+        $impCnt = (Select-String -Path $bx -Pattern "^import |^extern " | Measure-Object).Count
+        $bufCnt = (Select-String -Path $bx -Pattern "qi_bm_invoke_buf" | Measure-Object).Count
+        if ($impCnt -ne 0 -or $bufCnt -lt 1) { throw "Gate 38 baremetal purity failed on $($bmT[2]): imports=$impCnt buf=$bufCnt" }
+    }
+    if ((Get-ChildItem $bmDir38 -Filter "*slim*").Count -ne 0) { throw "Gate 38 stray qi_aot_runtime_slim.lyi emitted in baremetal dir!" }
+
+    # 38.4 v4.0/v4.1 `qi-native fix --apply --json` (epistemic/bulk_anchor typo + missing `结束`) & MCP `qi_policy_report` `green_curl`
+    $fixFile38 = Join-Path $TmpG38 "v4_broken.qi"
+    [System.IO.File]::WriteAllText($fixFile38, "体锚点 红线 {`n    预算上限 30微秒`n    允许权限 只读`n}`n意图 测修复`n  锚定 红线`n  升维 帧 { 态: 五态 }`n  降维 决 { 动作: 0..=1 }`n  预算 10微秒，权限 只读`n  若 态 == 实证态 => 决(动作: 1)`n  其余 => 决(动作: 0)`n", [System.Text.UTF8Encoding]::new($false))
+    $fixRes38 = (& $QiNative fix $fixFile38 --apply --json 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $fixRes38.ok -or -not $fixRes38.applied -or $fixRes38.fixes_count -lt 1) {
+        throw "Gate 38 qi-native fix v4 failed: $($fixRes38 | ConvertTo-Json -Compress)"
+    }
+    $fixedCode38 = [System.IO.File]::ReadAllText($fixFile38, [System.Text.UTF8Encoding]::new($false))
+    $mcpIn38 = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qi_policy_report","arguments":{"code":' + ($fixedCode38 | ConvertTo-Json) + "}}}`n"
+    $mcpOut38 = ($mcpIn38 | & $QiNative mcp 2>&1 | Out-String).Trim() | ConvertFrom-Json
+    $mcpPr38 = $mcpOut38.result.content[0].text | ConvertFrom-Json
+    if ($mcpOut38.result.isError -or -not $mcpPr38.green_curl.irrotational -or $mcpPr38.green_curl.bulk_anchors_count -ne 1) {
+        throw "Gate 38 MCP qi_policy_report green_curl failed"
+    }
+
+    # 38.5 Legacy v1.9 Rust C ABI `sdk/` archived cleanly
+    if (Test-Path (Join-Path $Root "sdk")) { throw "Gate 38 root sdk/ still exists (expected archived under archive/legacy-sdk-v1.9-readonly)" }
+    if (-not (Test-Path (Join-Path $Root "archive\legacy-sdk-v1.9-readonly\README.md"))) { throw "Gate 38 archive/legacy-sdk-v1.9-readonly/README.md missing" }
+
+    Write-Host "  [V41_PHASE41BC_GATE_OK] prod_promoted=phys+agent4+guardrails(43laws) phys_jin2_fusion=LIVE_OK baremetal_x64eqarm64=3/3(0imp,0slim) fix_v4+mcp_green=PASS legacy_sdk_archived=OK"
+} finally {
+    Remove-Item -Recurse -Force $TmpG38 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 38/38 ZERO-RUST ZERO-PYTHON QI V4.1.0-NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

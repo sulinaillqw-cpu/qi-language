@@ -1,4 +1,4 @@
-# Qi 奇语言 · 4.0.0-native
+# Qi 奇语言 · 4.1.0-native
 
 Qi 用于编写**人/AI 意图 ↔ 计算系统**之间的确定性桥梁程序：从中文整句、规则与策略表，到 **Qi v4.0 5D 意图/体锚/格林闭环、4D 有界流演与五族标准原语**，直达零开销硬件与金语言（Jin 2.0）孪生融合。
 
@@ -27,13 +27,13 @@ Windows x64 的解压包可直接使用 `bin/qi.exe`。在源码仓库中，构�
 
 - Qi 编译器由 Qi 编写，可以用上一代编译器编译自身（`C2 == C3` SHA-256 固定点）。Jin 提供原生 CLI、运行时、JIT 和生成机器码所需的工具链。
 - 本版本原生构建、编译、自举、门禁验证与规则执行 **0% Rust、0% Python、0% CRT**，仅依赖已锁定的 Jin 工具链与 PowerShell。
-- [原生构建说明](native_bootstrap/README.md) 包含工具链锁定方式、生成文件、门禁与交付包。当前已实跑验证的目标：**Windows x64**（主栈、`36/36` 门禁 + `177` 正确性 + `37/37` `qi_std` + `19/19` `qi_ext`）、**WSL2 Ubuntu 6.6 x86_64**（`127` 导出 + R3 无锁并发 + Qi v4.0 Phase 4.1–4.4 + `qi_std 37/37` + AVX-512F `DLUT1` + `.qicart v3/v4` + `media` + `fix`/`mcp`）、以及 **baremetal AOT** 在 `lianyiOS` `QEMU x86-64 q35` 与 `QEMU ARM64 virt cortex-a72` 双架构的仿真验收。非 WSL 裸机 Linux、ARM64 Linux、物理 ARM64/Android 16 KiB 与 macOS/iOS 尚未在本机实跑验证。
-- **Qi v4.0 5D 意图 × 4D 流演 × 五族标准原语 × Jin 2.0 孪生融合**：
-  - **5D 意图与格林无旋证明（`QI4901`–`QI4905`）**：双语 `体锚`/`bulk_anchor` + `锚定`/`anchor` 跨意图预算/权限/定律传播、`意图`/`intent`（`升维`/`降维`/`格林` 无旋守恒/`预算`/`权限`）、开放可扩展 `量纲`/`unit`、原生 `五态`/`Epistemic` 与 `相位`/`phase` 通道；`qi.manifest/1` 导出 `green_curl_ok`/`vortices`/`caps_mask`/`bulk_anchors`/`intents_5d`，实盘直连 Jin 2.0 `contract import "*.qicart"` 零拷贝 POD 融合与篡改拒载（`D_FUSE_QI`）；
-  - **4D 有界流演与必停状态机（`QI4904`）**：单循环零分配集合管道（`| 筛 | 映 | 归约 | 取前 | 计数 | 任一 | 全部`）、O(1) 声明式流式 `游标`/`cursor`（强制正整数 `上限 N 步`）、确定性 `平行试探`/`explore` 坍缩与 `兜底`/`fallback`；
-  - **五族标准原语与运行期闭环**：`标准库.{感知,量纲,格林,流演,降维}`（EN `sense`/`units`/`green`/`flow`/`lower`，全部预编进 `qi_std.qlib` `19` 模块）与官方 `libraries/qi_ext/green_5d/`（`GreenLoopFrame64 -> GreenVerdict48` + `APW1` 反相账本），以及经 A/B 实证原地升级的 `rel_query_guard` 与 `gen_stop_guard`（代码 `-32.2%`、`DLUT1` 逐比特等价）；
-  - **AI-Native 工程闭环**：`@范围(lo..=hi)` / `@range(lo..=hi)` 直通 `qi.manifest/1` 与 `QI4803`；`含任意【...】（忽略大小写）` / `contains_ascii_ci` 直发 `AC_FLAG_ASCII_CI=2`；`qi-native fix --apply --json` 零猜想自修复；`qi-native explain QI4801..QI4905`；10 工具 `qi-native mcp` 沙箱。
-- `qi_runtime_jin.h` 由 `build-native.ps1` 通过 `lyi.exe header` 自动生成并与 [qi_runtime_jin_rt.h](native_bootstrap/jin_runtime/qi_runtime_jin_rt.h) 强校验，完整覆盖 `127` 导出（`72` 旧导出 + `55` `qi_runtime_rt_*`）。原生宿主直接对接纯金桥接（`qi-native bindgen --lang jin-bridge`）或 C ABI（`qi_runtime_jin.h`）；其他历史宿主目录（`sdk/dotnet`、`sdk/go`、`sdk/java`、`sdk/node`）仍面向归档的 v1.9 Rust C ABI，使用前需单独迁移与验证。
+- [原生构建说明](native_bootstrap/README.md) 包含工具链锁定方式、生成文件、门禁与交付包。当前已实跑验证的目标：**Windows x64**（主栈、`38/38` 门禁 + `177` 正确性 + `37/37` `qi_std` + `19/19` `qi_ext`）、**WSL2 Ubuntu 6.6 x86_64**（`127` 导出 + R3 无锁并发 + Qi v4.0–v4.1 + `qi_std 37/37` + AVX-512F `DLUT1` + `.qicart v3/v4` + `media` + `fix`/`mcp`）、以及 **baremetal AOT** 在 `lianyiOS` `QEMU x86-64 q35` 与 `QEMU ARM64 virt cortex-a72` 双架构的仿真验收（含 `green_5d` / `phys_guard` `x64 == arm64` 零导入校验）。非 WSL 裸机 Linux、ARM64 Linux、物理 ARM64/Android 16 KiB 与 macOS/iOS 尚未在本机实跑验证。
+- **Qi v4.1 5D 关系格林证明 × 4D 全语句流演 × 五族标准原语 × Jin 2.0 孪生融合**：
+  - **5D 意图、体锚与关系格林证明（`QI4901`–`QI4905`）**：双语 `体锚`/`bulk_anchor` + `锚定`/`anchor` 跨意图预算/权限/定律传播、`意图`/`intent`（`升维`/`降维`/`格林` 无旋守恒/`预算`/`权限`）、开放可扩展 `量纲`/`unit`（内置 `ppm`/`bp`/`pct`、`mW`/`W`、`degC`）、跨列不等式（`COL op COL` 含同族换算）、通用任意项线性求和与符号消去守恒（`a + b + c + d == 100`）、区间减法与优先臂覆盖消去证明；`qi.manifest/1` 实盘直连 Jin 2.0 `contract import "*.qicart"` 零拷贝 POD 融合（`green_5d` + `phys_guard`）与篡改拒载（`D_FUSE_QI`）；
+  - **4D 全语句有界流演与必停状态机（`QI4904`）**：单循环零分配集合管道（`| 筛 | 映 | 归约 | 取前 | 取当 | 计数 | 求和 | 最小 | 最大 | 任一 | 全部`）支持在 `let`/`return`/`assign`/`if`/`else if`/`while`/`assert` 与复合表达式中自动提升；O(1) 声明式流式 `游标`/`cursor`（强制正整数 `上限 N 步` + 自动生成 `_已步进`/`_重置`）、确定性 `平行试探`/`explore` 坍缩与 `兜底`/`fallback`；
+  - **五族标准原语、5 座实证升级生产库与裸机 Ring-0 AOT**：`标准库.{感知,量纲,格林,流演,降维}`（预编进 `19` 模块 `qi_std.qlib`）、`libraries/qi_ext/green_5d/`（`GreenLoopFrame64 -> GreenVerdict48` + `APW1` 反相账本），以及经 A/B 实证原地升级的 `rel_query_guard`、`gen_stop_guard`（`-32.2%`）、`phys_guard`（`13` 律）、`agent_core`（1 体锚统领 4 意图 `24` 律）与 `guardrails`（`6` 律 + `AC_FLAG_ASCII_CI=2`），全部 `DLUT1` 零字节退化；`green_5d` 与 `phys_guard` 已验通 `baremetal-x64 == baremetal-arm64` 零导入 AOT；
+  - **AI-Native 工程闭环**：`@范围(lo..=hi)` / `@range(lo..=hi)` 直通 `qi.manifest/1` 与 `QI4803`；`含任意【...】（忽略大小写）` / `contains_ascii_ci` 直发 `AC_FLAG_ASCII_CI=2`；`qi-native fix --apply --json` 零猜想自修复（含 v4.0 五态/体锚错拼与缺失 `结束` 补齐）；`qi-native explain QI4801..QI4905`；10 工具 `qi-native mcp` 沙箱（含 `green_curl` 报告）。
+- `qi_runtime_jin.h` 由 `build-native.ps1` 通过 `lyi.exe header` 自动生成并与 [qi_runtime_jin_rt.h](native_bootstrap/jin_runtime/qi_runtime_jin_rt.h) 强校验，完整覆盖 `127` 导出（`72` 旧导出 + `55` `qi_runtime_rt_*`）。原生宿主直接对接纯金桥接（`qi-native bindgen --lang jin-bridge`）、Jin 2.0 `contract import` 或 C ABI（`qi_runtime_jin.h`）；面向归档 v1.9 Rust C ABI 的历史绑定已迁入 [archive/legacy-sdk-v1.9-readonly/](archive/legacy-sdk-v1.9-readonly/README.md)。
 - 严格回放要求每行含 `args` 数组和 `expected`，按名称核对所有对象字段并保留列表顺序。仅测执行时可显式加 `--execute-only`。退出码非零表示命令失败。
 - `.qicart v3` / `.qicart v4` 二进制零拷贝卡带验签与加载默认 **fail-closed**：空信任公钥拒收（`rc=8`）、支持逗号分隔多钥轮换与 `--revoked-key-ids` 吊销（`rc=9`）；v3（320B 头）在请求 `--allow-permission` 时拒收（`rc=10`），**v4（384B 头）**支持 64 位 `cap_mask`（含自动继承 `意图`/`体锚` 的 `预算`/`权限`、高位十六进制 `0x...`、`--allow-cap-mask` / `--allow-permission` 累加合并，越权拒收 `rc=11`）与 `--min-revocation-epoch` 吊销纪元门禁（`rc=12`）。
 - 原生优先媒体工具 `qi-native media inspect|verify <file>` 优先按 CRC-32C + SHA-256 严格验签无相（`WXLYR1`/`WXPRG1`/`WXV1`）与无影（`WYF1`/`WYF2`）封装（篡改退出 `6`），兼容只读识别外部 `PNG`/`MP4`（`verify` 返回 `3`）。

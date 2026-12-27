@@ -1,4 +1,4 @@
-# Qi v4.0 (`4.0.0-native`) 原生工具链
+# Qi v4.1 (`4.1.0-native`) 原生工具链
 
 ## 从干净源码构建
 
@@ -12,7 +12,7 @@
 
 - `qi_compiler/src/*.qi`（11 个文件：含 `02d_intent_5d_green.qi` 5D 意图/体锚/格林证明器与 `02e_flow_4d_cursor_collapse.qi` 4D 管道/游标/平行试探降级器，原 `03_compiler_core.qi` 已拆分为 `03a`/`03b`/`03c`/`03d`）按文件名以单个 LF 连接，生成 `qi_compiler/qic_v2.qi`。源码变更后执行 `./native_bootstrap/build-native.ps1 -RefreshCompiler -Verify` 同步合并源码与生成的 AOT 源码，提交时包含两者。
 - 从仓库中跟踪的 `jin_runtime/qic_v2_native_aot.lyi` 构建种子编译器。CLI 生成 C1，runner 用相同的原始合并源码分别自编译出 C2 和 C3，强制核对 C2 与 C3 的 SHA-256，再生成并构建新的 AOT (`qic_v2_aot.dll/.so`) 与预编译标准库 (`qi_std.qlib`，`19` 模块含五族 `sense`/`units`/`green`/`flow`/`lower`)。
-- 常规构建还会检查生成源码是否与仓库一致。单独编译可用 `-CompilerOnly`（注意重编 `qic_v2.lybc` 时会同步重建 `qi_std.qlib` 或失效旧包）或 `-RuntimeOnly`。完整验收使用 `verify_zero_rust_v20.ps1`（`36/36` 门禁）、`verify_correctness.ps1`（`177` 断言）和 `verify_linux_wsl.ps1`（WSL2 Ubuntu 6.6 x86_64）。
+- 常规构建还会检查生成源码是否与仓库一致。单独编译可用 `-CompilerOnly`（注意重编 `qic_v2.lybc` 时会同步重建 `qi_std.qlib` 或失效旧包）或 `-RuntimeOnly`。完整验收使用 `verify_zero_rust_v20.ps1`（`38/38` 门禁）、`verify_correctness.ps1`（`177` 断言）和 `verify_linux_wsl.ps1`（WSL2 Ubuntu 6.6 x86_64）。
 - 槽位 `8/9/10/11/12/30/31` 懒初始化已全部切换为原子 `raw_global_cas`（槽位 `31` 已在 Jin `1c9e748` `docs/RAW_GLOBAL_REGISTRY.md` 登记为双语义，后续奇侧新槽位请从 `32..63` 分配）。
 - `qi_runtime_jin.dll` / `libqi_runtime_jin.so` 导出 `127` 个符号（`72` 旧导出 + `55` `qi_runtime_rt_*` 内部 C ABI，含 R3 硬件原子 Pin + Seqlock `OFF_REG_FAST` + `OFF_REG_JIT[32]` RX 回收 + 无锁多核 `NodeVault`）；`qi_runtime_jin.h` 由 `build-native.ps1` 通过 `lyi.exe header` 自动生成并强校验导出数；`qi-native` 静态零 `std/qi_*` 依赖，通过 `qi_rt_client.lyi` 动态调度。
 - 旧 Rust 相关流程保存在 `_ci/legacy-rust/workflows`，不参与当前分支的原生验收。
