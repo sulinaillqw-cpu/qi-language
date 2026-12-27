@@ -2310,7 +2310,8 @@ end
     $jinRun38 = (& $jinExe38 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $jinRun38 -notmatch "PHYS_GUARD_JIN2_FUSION_OK") { throw "Gate 38 phys_guard Jin 2.0 run failed: $jinRun38" }
 
-    # 38.3 Baremetal-x64 == Baremetal-arm64 zero-import Ring-0 AOT for green_5d (64B->48B, 32B->24B) & phys_guard (64B->32B)
+    # 38.3 Baremetal-x64 == Baremetal-arm64 zero-import/zero-heap Ring-0 AOT for green_5d (64B->48B, 32B->24B) & phys_guard (64B->32B)
+    #      + LIVE execution of all 52 Ring-0 vectors (18 green_5d + 6 apw1_slot + 16 phys_guard + 12 boundary/sandbox/fuel invariants)
     $bmDir38 = Join-Path $TmpG38 "bm"
     New-Item -ItemType Directory -Force -Path $bmDir38 | Out-Null
     $g5Src38 = Join-Path $Root "libraries\qi_ext\green_5d\src\lib.qi"
@@ -2328,11 +2329,165 @@ end
         if ((Get-FileHash $bx -Algorithm SHA256).Hash -ne (Get-FileHash $ba -Algorithm SHA256).Hash) {
             throw "Gate 38 baremetal x64!=arm64 mismatch on $($bmT[2])"
         }
-        $impCnt = (Select-String -Path $bx -Pattern "^import |^extern " | Measure-Object).Count
-        $bufCnt = (Select-String -Path $bx -Pattern "qi_bm_invoke_buf" | Measure-Object).Count
-        if ($impCnt -ne 0 -or $bufCnt -lt 1) { throw "Gate 38 baremetal purity failed on $($bmT[2]): imports=$impCnt buf=$bufCnt" }
+        $bmTxt = [System.IO.File]::ReadAllText($bx, [System.Text.UTF8Encoding]::new($false))
+        $bmCode = [regex]::Replace($bmTxt, '(?m)#.*$', '')
+        $impCnt = ([regex]::Matches($bmCode, '(?m)^\s*(import|extern)\b')).Count
+        $heapCnt = ([regex]::Matches($bmCode, '\bbuffer_new\b')).Count
+        $sysCnt = ([regex]::Matches($bmCode, '\b(syscall|c_call|c_open|w32_|posix_|write_stdout|VirtualAlloc)\b')).Count
+        $nonAsciiFn = ([regex]::Matches($bmCode, '(?m)^\s*(?:export\s+)?func\s+([^\(]+)') | ForEach-Object { $_.Groups[1].Value.Trim() } | Where-Object { $_ -match '[^\x00-\x7F]' }).Count
+        $qfCnt = ([regex]::Matches($bmCode, '(?m)^\s*func\s+qf_\d+\(')).Count
+        $bufCnt = ([regex]::Matches($bmCode, '\bexport\s+func\s+qi_bm_invoke_buf\b')).Count
+        if ($impCnt -ne 0 -or $heapCnt -ne 0 -or $sysCnt -ne 0 -or $nonAsciiFn -ne 0 -or $qfCnt -ne 1 -or $bufCnt -ne 1) {
+            throw "Gate 38 baremetal purity failed on $($bmT[2]): imports=$impCnt buffer_new=$heapCnt syscalls=$sysCnt non_ascii_fn=$nonAsciiFn qf_cnt=$qfCnt buf=$bufCnt"
+        }
     }
     if ((Get-ChildItem $bmDir38 -Filter "*slim*").Count -ne 0) { throw "Gate 38 stray qi_aot_runtime_slim.lyi emitted in baremetal dir!" }
+
+    $bmHost38 = Join-Path $bmDir38 "bm_v41_vectors.lyi"
+    $bmExe38  = Join-Path $bmDir38 "bm_v41_vectors.exe"
+    $bmHostSrc38 = @'
+module bm_v41_vectors version 1
+import g5l from "g5_loop_x64.lyi"
+import g5s from "g5_slot_x64.lyi"
+import pg  from "pg_dec_x64.lyi"
+
+func chk_g5l(sc: Buffer, ib: Buffer, ob: Buffer,
+             c0: Int, c1: Int, c2: Int, c3: Int, c4: Int, c5: Int, c6: Int, c7: Int,
+             e0: Int, e1: Int, e2: Int, e3: Int, e4: Int, e5: Int) -> Int
+    store_int(ib, 0, c0)
+    store_int(ib, 8, c1)
+    store_int(ib, 16, c2)
+    store_int(ib, 24, c3)
+    store_int(ib, 32, c4)
+    store_int(ib, 40, c5)
+    store_int(ib, 48, c6)
+    store_int(ib, 56, c7)
+    if g5l.qi_bm_invoke_buf(sc, ib, 0, 64, ob, 0, 48) != 48 then return 100 end
+    if load_int(ob, 0) != e0 or load_int(ob, 8) != e1 or load_int(ob, 16) != e2 then return 101 end
+    if load_int(ob, 24) != e3 or load_int(ob, 32) != e4 or load_int(ob, 40) != e5 then return 102 end
+    return 0
+end
+
+func chk_g5s(sc: Buffer, ib: Buffer, ob: Buffer,
+             c0: Int, c1: Int, c2: Int, c3: Int, e0: Int, e1: Int, e2: Int) -> Int
+    store_int(ib, 0, c0)
+    store_int(ib, 8, c1)
+    store_int(ib, 16, c2)
+    store_int(ib, 24, c3)
+    if g5s.qi_bm_invoke_buf(sc, ib, 0, 32, ob, 0, 24) != 24 then return 200 end
+    if load_int(ob, 0) != e0 or load_int(ob, 8) != e1 or load_int(ob, 16) != e2 then return 201 end
+    return 0
+end
+
+func chk_pg(sc: Buffer, ib: Buffer, ob: Buffer,
+            c0: Int, c1: Int, c2: Int, c3: Int, c4: Int, c5: Int, c6: Int, c7: Int,
+            e0: Int, e1: Int, e2: Int, e3: Int) -> Int
+    store_int(ib, 0, c0)
+    store_int(ib, 8, c1)
+    store_int(ib, 16, c2)
+    store_int(ib, 24, c3)
+    store_int(ib, 32, c4)
+    store_int(ib, 40, c5)
+    store_int(ib, 48, c6)
+    store_int(ib, 56, c7)
+    if pg.qi_bm_invoke_buf(sc, ib, 0, 64, ob, 0, 32) != 32 then return 300 end
+    if load_int(ob, 0) != e0 or load_int(ob, 8) != e1 or load_int(ob, 16) != e2 or load_int(ob, 24) != e3 then return 301 end
+    return 0
+end
+
+func main() -> Int
+    var n1: Int = g5l.qi_bm_scratch_bytes(0)
+    var n2: Int = g5s.qi_bm_scratch_bytes(0)
+    var n3: Int = pg.qi_bm_scratch_bytes(0)
+    if n1 != 196928 or n2 != 196928 or n3 != 196928 then return 1 end
+    if g5l.qi_bm_in_bytes() != 64 or g5l.qi_bm_out_bytes() != 48 or g5l.qi_bm_in_stride() != 0 or g5l.qi_bm_out_stride() != 0 then return 2 end
+    if g5s.qi_bm_in_bytes() != 32 or g5s.qi_bm_out_bytes() != 24 or g5s.qi_bm_in_stride() != 0 or g5s.qi_bm_out_stride() != 0 then return 3 end
+    if pg.qi_bm_in_bytes() != 64 or pg.qi_bm_out_bytes() != 32 or pg.qi_bm_in_stride() != 0 or pg.qi_bm_out_stride() != 0 then return 4 end
+
+    var sc: Buffer = buffer_new(196928)
+    var tiny_sc: Buffer = buffer_new(256)
+    var ib: Buffer = buffer_new(64)
+    var ob: Buffer = buffer_new(48)
+
+    # 1. green_5d :: 裁决格林闭环 (18/18 golden_green_5d + boundary -10/-14/-15 + sandbox 13/10/12 + O(1) fuel=1)
+    if g5l.qi_bm_sandbox_init(sc, 196928, 0, 0, 262144, 100000, 1) != 13 then return 8 end
+    if g5l.qi_bm_sandbox_init(sc, 196928, 0, 101, 100000, 100000, 1) != 10 then return 9 end
+    if g5l.qi_bm_sandbox_init(sc, 196928, 0, 101, 262144, 1, 1) != 0 then return 10 end
+    if g5l.qi_bm_cap_check(sc, 2) != 0 or g5l.qi_bm_error_code(sc) != 12 then return 10 end
+    if chk_g5l(sc, ib, ob, 0, 120, 80, 1, 0, 0, 0, 0,        1, 9500, 1, 0, 0, 0) != 0 then return 11 end
+    if g5l.qi_bm_fuel_used(sc) != 1 or g5l.qi_bm_fuel_remaining(sc) != 0 then return 11 end
+    if chk_g5l(sc, ib, ob, 1, 200, 100, 1, 0, 0, 0, 0,       1, 9505, 1, 1, 0, 1) != 0 then return 12 end
+    if chk_g5l(sc, ib, ob, 2, 100, 50, 1, 0, 0, 0, 0,        2, 9540, 0, 2, 0, 1) != 0 then return 13 end
+    if chk_g5l(sc, ib, ob, 3, 50, 50, 1, 0, 0, 0, 0,         2, 9522, 0, 3, 0, 2) != 0 then return 14 end
+    if chk_g5l(sc, ib, ob, 4, 50, 50, 1, 0, 0, 0, 0,         2, 9521, 0, 4, 0, 2) != 0 then return 15 end
+    if chk_g5l(sc, ib, ob, 0, 0, 0, 1, 0, 0, 0, 1,           0, 9501, 0, 4, 0, 4) != 0 then return 16 end
+    if chk_g5l(sc, ib, ob, 0, 0, 0, 1, 0, 0, 0, 2,           0, 9502, 0, 4, 1, 4) != 0 then return 17 end
+    if chk_g5l(sc, ib, ob, 0, 0, 0, 1, 0, 0, 0, 4,           0, 9503, 0, 4, 1, 4) != 0 then return 18 end
+    if chk_g5l(sc, ib, ob, 0, 0, 0, 1, 0, 0, 0, 8,           0, 9504, 0, 4, 0, 4) != 0 then return 19 end
+    if chk_g5l(sc, ib, ob, 0, 0, 0, 1, 0, 65536, 0, 0,       5, 9510, 0, 4, 1, 4) != 0 then return 20 end
+    if chk_g5l(sc, ib, ob, 0, 0, 0, 1, 0, 131072, 0, 0,      5, 9511, 0, 4, 1, 4) != 0 then return 21 end
+    if chk_g5l(sc, ib, ob, 0, 10, 10, 1, 1, 0, 0, 0,         3, 9520, 0, 4, 0, 3) != 0 then return 22 end
+    if chk_g5l(sc, ib, ob, 0, 100, 50, 0, 0, 0, 0, 0,        4, 9530, 0, 4, 1, 3) != 0 then return 23 end
+    if chk_g5l(sc, ib, ob, 0, 501, 50, 1, 0, 0, 0, 0,        4, 9531, 0, 2, 1, 3) != 0 then return 24 end
+    if chk_g5l(sc, ib, ob, 0, 500, 250, 1, 0, 0, 0, 0,       1, 9500, 1, 0, 0, 0) != 0 then return 25 end
+    if chk_g5l(sc, ib, ob, 0, 200, 251, 1, 0, 0, 0, 0,       4, 9532, 0, 2, 0, 2) != 0 then return 26 end
+    if chk_g5l(sc, ib, ob, 0, 100, 50, 1, 0, 0, 3, 0,        0, 9533, 0, 4, 1, 4) != 0 then return 27 end
+    if chk_g5l(sc, ib, ob, 99, 10, 10, 1, 0, 0, 0, 0,        2, 9549, 0, 4, 0, 2) != 0 then return 28 end
+    if g5l.qi_bm_invoke_buf(tiny_sc, ib, 0, 64, ob, 0, 48) != -10 then return 29 end
+    if g5l.qi_bm_invoke_buf(sc, ib, 0, 56, ob, 0, 48) != -14 then return 30 end
+    if g5l.qi_bm_invoke_buf(sc, ib, 0, 64, ob, 0, 40) != -15 then return 31 end
+
+    # 2. green_5d :: 裁决反相免疫槽 (6/6 arms 9550..9555 + -10/-14/-15 + O(1) fuel=1)
+    if g5s.qi_bm_sandbox_init(sc, 196928, 0, 102, 262144, 1, 1) != 0 then return 40 end
+    if chk_g5s(sc, ib, ob, 0, 0, 1000, 1,    3, 9551, 0) != 0 then return 41 end
+    if g5s.qi_bm_fuel_used(sc) != 1 or g5s.qi_bm_fuel_remaining(sc) != 0 then return 41 end
+    if chk_g5s(sc, ib, ob, 4, 0, 1000, 0,    2, 9552, 0) != 0 then return 42 end
+    if chk_g5s(sc, ib, ob, 3, 0, 1000, 0,    2, 9553, 0) != 0 then return 43 end
+    if chk_g5s(sc, ib, ob, 0, 3, 1000, 0,    3, 9554, 0) != 0 then return 44 end
+    if chk_g5s(sc, ib, ob, 0, 1, 8000, 0,    2, 9555, 0) != 0 then return 45 end
+    if chk_g5s(sc, ib, ob, 0, 2, 7999, 0,    1, 9550, 1) != 0 then return 46 end
+    if g5s.qi_bm_invoke_buf(tiny_sc, ib, 0, 32, ob, 0, 24) != -10 then return 47 end
+    if g5s.qi_bm_invoke_buf(sc, ib, 0, 24, ob, 0, 24) != -14 then return 48 end
+    if g5s.qi_bm_invoke_buf(sc, ib, 0, 32, ob, 0, 16) != -15 then return 49 end
+
+    # 3. phys_guard :: decide_phys_guard (16 arms incl. signed -41/-40 temp + DMA + thermal/power/prec + -10/-14/-15/-11)
+    if pg.qi_bm_sandbox_init(sc, 196928, 0, 103, 262144, 100000, 1) != 0 then return 60 end
+    if chk_pg(sc, ib, ob, -41, 100000, 140000, 0, 0, 0, 0, 0,     0, 0, 0, 9200) != 0 then return 61 end
+    if chk_pg(sc, ib, ob, -40, 100000, 140000, 0, 0, 0, 0, 0,     1, 3, 1, 9210) != 0 then return 62 end
+    if chk_pg(sc, ib, ob, 60,  90000,  140000, 0, 0, 1, 0, 0,     0, 0, 0, 9201) != 0 then return 63 end
+    if chk_pg(sc, ib, ob, 60,  90000,  140000, 0, 1, 0, 0, 0,     0, 0, 0, 9202) != 0 then return 64 end
+    if chk_pg(sc, ib, ob, 60,  90000,  140000, 0, 0, 0, -1, 0,    0, 0, 0, 9203) != 0 then return 65 end
+    if chk_pg(sc, ib, ob, 60,  90000,  140000, 0, 0, 0, 2, 0,     0, 0, 0, 9203) != 0 then return 66 end
+    if chk_pg(sc, ib, ob, 60,  -1,     140000, 0, 0, 0, 0, 0,     0, 0, 0, 9200) != 0 then return 67 end
+    if chk_pg(sc, ib, ob, 60,  90000,  0,      0, 0, 0, 0, 0,     0, 0, 0, 9200) != 0 then return 68 end
+    if chk_pg(sc, ib, ob, 90,  100000, 140000, 0, 0, 0, 0, 0,     0, 0, 0, 9204) != 0 then return 69 end
+    if chk_pg(sc, ib, ob, 82,  100000, 140000, 0, 0, 0, 0, 0,     2, 1, 0, 9205) != 0 then return 70 end
+    if chk_pg(sc, ib, ob, 70,  150000, 140000, 0, 0, 0, 0, 0,     2, 1, 0, 9206) != 0 then return 71 end
+    if chk_pg(sc, ib, ob, 70,  100000, 140000, 1, 0, 0, 0, 0,     4, 2, 0, 9207) != 0 then return 72 end
+    if chk_pg(sc, ib, ob, 66,  100000, 140000, 0, 0, 0, 0, -1,    0, 0, 0, 9200) != 0 then return 73 end
+    if chk_pg(sc, ib, ob, 66,  100000, 140000, 0, 0, 0, 0, 10001, 3, 2, 3, 9208) != 0 then return 74 end
+    if chk_pg(sc, ib, ob, 66,  100000, 140000, 0, 0, 0, 0, 1001,  3, 2, 2, 9209) != 0 then return 75 end
+    if chk_pg(sc, ib, ob, 66,  115000, 140000, 0, 0, 0, 0, 500,   1, 3, 1, 9210) != 0 then return 76 end
+    if pg.qi_bm_invoke_buf(tiny_sc, ib, 0, 64, ob, 0, 32) != -10 then return 77 end
+    if pg.qi_bm_invoke_buf(sc, ib, 0, 56, ob, 0, 32) != -14 then return 78 end
+    if pg.qi_bm_invoke_buf(sc, ib, 0, 64, ob, 0, 24) != -15 then return 79 end
+    if pg.qi_bm_sandbox_init(sc, 196928, 0, 103, 262144, 1, 1) != 0 then return 80 end
+    if pg.qi_bm_invoke_buf(sc, ib, 0, 64, ob, 0, 32) != -11 or pg.qi_bm_error_code(sc) != 11 then return 81 end
+
+    var _ok: Int = write_stdout("BAREMETAL_V41_LIVE_53VECTORS_OK scratch=196928 g5l=18 g5s=6 pg=16 bounds=13\n")
+    return 0
+end
+'@
+    [System.IO.File]::WriteAllText($bmHost38, $bmHostSrc38, [System.Text.UTF8Encoding]::new($false))
+    Push-Location $jinRoot38
+    try {
+        & $lyi38 build $bmHost38 --opt=2 -o $bmExe38 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Gate 38 baremetal live vector harness build failed" }
+    } finally { Pop-Location }
+    $bmRun38 = (& $bmExe38 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $bmRun38 -notmatch "BAREMETAL_V41_LIVE_53VECTORS_OK") {
+        throw "Gate 38 baremetal live vectors failed (rc=$LASTEXITCODE): $bmRun38"
+    }
 
     # 38.4 v4.0/v4.1 `qi-native fix --apply --json` (epistemic/bulk_anchor typo + missing `结束`) & MCP `qi_policy_report` `green_curl`
     $fixFile38 = Join-Path $TmpG38 "v4_broken.qi"
@@ -2353,7 +2508,7 @@ end
     if (Test-Path (Join-Path $Root "sdk")) { throw "Gate 38 root sdk/ still exists (expected archived under archive/legacy-sdk-v1.9-readonly)" }
     if (-not (Test-Path (Join-Path $Root "archive\legacy-sdk-v1.9-readonly\README.md"))) { throw "Gate 38 archive/legacy-sdk-v1.9-readonly/README.md missing" }
 
-    Write-Host "  [V41_PHASE41BC_GATE_OK] prod_promoted=phys+agent4+guardrails(43laws,teddy4+ci) phys_jin2_fusion=LIVE_OK baremetal_x64eqarm64=3/3(0imp,0slim) fix_v4+mcp_green=PASS legacy_sdk_archived=OK"
+    Write-Host "  [V41_PHASE41BC_GATE_OK] prod_promoted=phys+agent4+guardrails(43laws,teddy4+ci) phys_jin2_fusion=LIVE_OK baremetal_x64eqarm64=3/3(0imp,0heap,0slim,53vec,196928B) fix_v4+mcp_green=PASS legacy_sdk_archived=OK"
 } finally {
     Remove-Item -Recurse -Force $TmpG38 -ErrorAction SilentlyContinue
 }
