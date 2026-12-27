@@ -16,3 +16,4 @@
 {"id":"g5d_16_err_ball_over_250bp","function":"裁决格林闭环回放","args":[0,200,251,1,0,0,0,0],"expected":4009532}
 {"id":"g5d_17_persistent_vortex_3steps","function":"裁决格林闭环回放","args":[0,100,50,1,0,0,3,0],"expected":9533}
 {"id":"g5d_18_oob_epistemic_fail_closed","function":"裁决格林闭环回放","args":[99,10,10,1,0,0,0,0],"expected":2009549}
+{"id":"g5d_19_storage_tier_violation","function":"裁决格林闭环回放","args":[0,0,0,1,0,262144,0,0],"expected":5009512}

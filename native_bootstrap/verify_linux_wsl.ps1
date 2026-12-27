@@ -236,9 +236,9 @@ echo "LINUX_V40_PHASE42=OK"
 /tmp/qi-native-linux test --no-cache libraries/qi_ext/green_5d | grep -q 'passed=1 failed=0'
 /tmp/qi-native-linux run --no-cache examples/green_5d_twin_fusion_v4.qi | grep -q 'GREEN_5D_TWIN_FUSION_V4_OK cases=6/6'
 /tmp/qi-native-linux policy-report libraries/qi_ext/green_5d/src/lib.qi --json --strict | grep -q '"bulk_anchors_count":1'
-/tmp/qi-native-linux replay --source libraries/qi_ext/green_5d/src/lib.qi --dataset libraries/qi_ext/green_5d/golden_green_5d.jsonl --json | grep -q '"passed":18'
+/tmp/qi-native-linux replay --source libraries/qi_ext/green_5d/src/lib.qi --dataset libraries/qi_ext/green_5d/golden_green_5d.jsonl --json | grep -q '"passed":19'
 /tmp/qi-native-linux bindgen examples/green_5d_twin_fusion_v4.qi --lang manifest | grep -q '"green_curl_ok":true'
-/tmp/qi-native-linux pcc-bench libraries/qi_ext/green_5d/src/lib.qi --fn 裁决格林闭环 --items 2048 | grep -q 'witness_arms=17/17 witness_parity=17/17'
+/tmp/qi-native-linux pcc-bench libraries/qi_ext/green_5d/src/lib.qi --fn 裁决格林闭环 --items 2048 | grep -q 'witness_arms=18/18 witness_parity=18/18'
 sed 's/预算 20微秒，权限 只读/预算 80微秒，权限 只读/' libraries/qi_ext/green_5d/src/lib.qi > /tmp/qi_v43_neg1.qi
 (/tmp/qi-native-linux check --json /tmp/qi_v43_neg1.qi || true) | grep -q '"code":"QI4905"'
 sed 's/预算 20微秒，权限 只读/预算 20微秒，权限 只读, 显卡/' libraries/qi_ext/green_5d/src/lib.qi > /tmp/qi_v43_neg2.qi

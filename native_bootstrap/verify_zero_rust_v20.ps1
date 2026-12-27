@@ -2025,9 +2025,9 @@ try {
     if ($LASTEXITCODE -ne 0 -or $pr35.green_curl.bulk_anchors_count -ne 1 -or $pr35.green_curl.intents_count -ne 2 -or $pr35.green_curl.laws_checked -ne 10 -or $pr35.green_curl.curl_vortices -ne 0 -or -not $pr35.green_curl.irrotational) {
         throw "Gate 35 green_5d policy-report failed"
     }
-    Assert-QiReplay 'libraries\qi_ext\green_5d\src\lib.qi' 'libraries\qi_ext\green_5d\golden_green_5d.jsonl' 18 1
+    Assert-QiReplay 'libraries\qi_ext\green_5d\src\lib.qi' 'libraries\qi_ext\green_5d\golden_green_5d.jsonl' 19 1
     $pcc35 = (& $QiNative pcc-bench $g5Lib --fn 裁决格林闭环 --items 2048 --iters 20 2>&1 | Out-String)
-    if ($LASTEXITCODE -ne 0 -or $pcc35 -notmatch "DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]" -or $pcc35 -notmatch "tamper_3of3=PASS parity_3way=73/73 witness_arms=17/17 witness_parity=17/17") {
+    if ($LASTEXITCODE -ne 0 -or $pcc35 -notmatch "DLUT1_PCC_OK.*avx512=1 code_bytes=[1-9]" -or $pcc35 -notmatch "tamper_3of3=PASS parity_3way=73/73 witness_arms=18/18 witness_parity=18/18") {
         throw "Gate 35 green_5d DLUT1/PCC failed: $pcc35"
     }
 
@@ -2098,7 +2098,7 @@ try {
             throw "Gate 35 poisoned manifest MUST fail-closed with D_FUSE_QI (rc=$LASTEXITCODE out=$bad35Out)"
         }
     } finally { Pop-Location }
-    Write-Host "  [V40_PHASE43_GATE_OK] green_5d_test=PASS replay_18=PASS dlut1_17arms=PASS neg_qi4905=5/5 jin2_contract_import_pod=LIVE_OK poisoned_manifest=D_FUSE_QI"
+    Write-Host "  [V40_PHASE43_GATE_OK] green_5d_test=PASS replay_19=PASS dlut1_18arms=PASS neg_qi4905=5/5 jin2_contract_import_pod=LIVE_OK poisoned_manifest=D_FUSE_QI"
 } finally {
     Remove-Item -Recurse -Force $TmpG35 -ErrorAction SilentlyContinue
 }
@@ -2426,6 +2426,7 @@ func main() -> Int
     if chk_g5l(sc, ib, ob, 0, 0, 0, 1, 0, 0, 0, 8,           0, 9504, 0, 4, 0, 4) != 0 then return 19 end
     if chk_g5l(sc, ib, ob, 0, 0, 0, 1, 0, 65536, 0, 0,       5, 9510, 0, 4, 1, 4) != 0 then return 20 end
     if chk_g5l(sc, ib, ob, 0, 0, 0, 1, 0, 131072, 0, 0,      5, 9511, 0, 4, 1, 4) != 0 then return 21 end
+    if chk_g5l(sc, ib, ob, 0, 0, 0, 1, 0, 262144, 0, 0,      5, 9512, 0, 4, 1, 4) != 0 then return 33 end
     if chk_g5l(sc, ib, ob, 0, 10, 10, 1, 1, 0, 0, 0,         3, 9520, 0, 4, 0, 3) != 0 then return 22 end
     if chk_g5l(sc, ib, ob, 0, 100, 50, 0, 0, 0, 0, 0,        4, 9530, 0, 4, 1, 3) != 0 then return 23 end
     if chk_g5l(sc, ib, ob, 0, 501, 50, 1, 0, 0, 0, 0,        4, 9531, 0, 2, 1, 3) != 0 then return 24 end
@@ -2474,7 +2475,7 @@ func main() -> Int
     if pg.qi_bm_sandbox_init(sc, 196928, 0, 103, 262144, 1, 1) != 0 then return 80 end
     if pg.qi_bm_invoke_buf(sc, ib, 0, 64, ob, 0, 32) != -11 or pg.qi_bm_error_code(sc) != 11 then return 81 end
 
-    var _ok: Int = write_stdout("BAREMETAL_V41_LIVE_53VECTORS_OK scratch=196928 g5l=18 g5s=6 pg=16 bounds=13\n")
+    var _ok: Int = write_stdout("BAREMETAL_V41_LIVE_54VECTORS_OK scratch=196928 g5l=19 g5s=6 pg=16 bounds=13\n")
     return 0
 end
 '@
@@ -2485,7 +2486,7 @@ end
         if ($LASTEXITCODE -ne 0) { throw "Gate 38 baremetal live vector harness build failed" }
     } finally { Pop-Location }
     $bmRun38 = (& $bmExe38 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $bmRun38 -notmatch "BAREMETAL_V41_LIVE_53VECTORS_OK") {
+    if ($LASTEXITCODE -ne 0 -or $bmRun38 -notmatch "BAREMETAL_V41_LIVE_54VECTORS_OK") {
         throw "Gate 38 baremetal live vectors failed (rc=$LASTEXITCODE): $bmRun38"
     }
 
@@ -2508,7 +2509,7 @@ end
     if (Test-Path (Join-Path $Root "sdk")) { throw "Gate 38 root sdk/ still exists (expected archived under archive/legacy-sdk-v1.9-readonly)" }
     if (-not (Test-Path (Join-Path $Root "archive\legacy-sdk-v1.9-readonly\README.md"))) { throw "Gate 38 archive/legacy-sdk-v1.9-readonly/README.md missing" }
 
-    Write-Host "  [V41_PHASE41BC_GATE_OK] prod_promoted=phys+agent4+guardrails(43laws,teddy4+ci) phys_jin2_fusion=LIVE_OK baremetal_x64eqarm64=3/3(0imp,0heap,0slim,53vec,196928B) fix_v4+mcp_green=PASS legacy_sdk_archived=OK"
+    Write-Host "  [V41_PHASE41BC_GATE_OK] prod_promoted=phys+agent4+guardrails(43laws,teddy4+ci) phys_jin2_fusion=LIVE_OK baremetal_x64eqarm64=3/3(0imp,0heap,0slim,54vec,196928B) fix_v4+mcp_green=PASS legacy_sdk_archived=OK"
 } finally {
     Remove-Item -Recurse -Force $TmpG38 -ErrorAction SilentlyContinue
 }
